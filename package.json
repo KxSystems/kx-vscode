@@ -188,6 +188,13 @@
           "markdownDescription": "Allow AI agents to query kdb connections through the extension's MCP server. Each connection must still be allowed and connected. Turning this off stops the server and refuses all MCP access, keeping each connection's choice.",
           "scope": "application"
         },
+        "kdb.mcp.maxOutputChars": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 1000,
+          "markdownDescription": "The most characters of q output an agent gets back from one run_q call. Longer output is cut short, with a note telling the agent to narrow the query.",
+          "scope": "application"
+        },
         "kdb.mcp.port": {
           "type": "number",
           "default": 7464,
@@ -618,7 +625,7 @@
       {
         "category": "KX",
         "command": "kdb.mcp.allowAccess",
-        "title": "Allow MCP access (read only)"
+        "title": "Allow MCP access"
       },
       {
         "category": "KX",
@@ -634,6 +641,11 @@
         "category": "KX",
         "command": "kdb.mcp.generateConfig",
         "title": "Generate MCP config"
+      },
+      {
+        "category": "KX",
+        "command": "kdb.mcp.showServers",
+        "title": "Show MCP servers"
       }
     ],
     "keybindings": [
@@ -1660,7 +1672,6 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
-    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/fs-extra": "11.0.4",
     "@types/jsdom": "30.0.0",
     "@types/mocha": "10.0.10",
@@ -1713,7 +1724,10 @@
     "vscode-languageserver": "9.0.1",
     "vscode-languageserver-textdocument": "1.0.16",
     "vscode-uri": "3.2.0",
-    "ws": "8.23.0",
+    "ws": "8.23.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "zod": "4.6.7"
   }
 }
