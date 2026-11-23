@@ -1149,19 +1149,19 @@
         },
         {
           "command": "kdb.mcp.removeAllAccess",
-          "when": "false"
+          "when": "true"
         },
         {
           "command": "kdb.mcp.generateConfig",
-          "when": "false"
+          "when": "true"
         },
         {
           "command": "kdb.mcp.showServers",
-          "when": "false"
+          "when": "true"
         },
         {
           "command": "kdb.mcp.regenerateToken",
-          "when": "false"
+          "when": "true"
         }
       ],
       "debug/variables/context": [
