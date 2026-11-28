@@ -135,6 +135,14 @@ export function registerDebugger(context: vscode.ExtensionContext) {
     }),
     vscode.debug.registerDebugConfigurationProvider(DEBUG_TYPE, {
       async resolveDebugConfiguration(_folder, configuration) {
+        if (process.platform === "win32") {
+          notify(
+            "Debugging q files on Windows requires Windows Subsystem for Linux (WSL). Connect to a WSL instance and try again.",
+            MessageKind.WARNING,
+            { logger: "debugCommand", telemetry: "Debug.win32.fail" },
+          );
+          return undefined;
+        }
         if (!configuration.type && !configuration.request) {
           const document = vscode.window.activeTextEditor?.document;
           if (document?.languageId !== "q") {

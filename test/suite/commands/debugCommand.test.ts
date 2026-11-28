@@ -185,6 +185,7 @@ describe("debugCommand", () => {
     let started: (session: vscode.DebugSession) => void;
     let terminated: (session: vscode.DebugSession) => void;
     let running: vscode.DebugSession[];
+    let platform: sinon.SinonStub;
 
     function launch(program = "/p.q") {
       return provider.resolveDebugConfiguration!(undefined, {
@@ -209,6 +210,7 @@ describe("debugCommand", () => {
 
     beforeEach(() => {
       running = [];
+      platform = sinon.stub(process, "platform").value("linux");
       sinon.stub(vscode.debug, "onDidStartDebugSession").callsFake(((
         listener: (session: vscode.DebugSession) => void,
       ) => {
@@ -384,6 +386,31 @@ describe("debugCommand", () => {
         { type: "", request: "", name: "" },
       );
       assert.strictEqual(configuration, undefined);
+    });
+
+    describe("KXI-75415", () => {
+      it("should not debug on native Windows and point to WSL", async () => {
+        platform.value("win32");
+        const notify = sinon.stub(notifications, "notify");
+        assert.strictEqual(await launch(), undefined);
+        sinon.assert.calledOnceWithExactly(
+          notify,
+          "Debugging q files on Windows requires Windows Subsystem for Linux (WSL). Connect to a WSL instance and try again.",
+          notifications.MessageKind.WARNING,
+          { logger: "debugCommand", telemetry: "Debug.win32.fail" },
+        );
+      });
+
+      it("should not debug the active q file on native Windows", async () => {
+        platform.value("win32");
+        sinon.stub(notifications, "notify");
+        editor(document("/tmp/prog.q"));
+        const configuration = await provider.resolveDebugConfiguration!(
+          undefined,
+          { type: "", request: "", name: "" },
+        );
+        assert.strictEqual(configuration, undefined);
+      });
     });
 
     it("should create an inline adapter and notify the start", () => {
