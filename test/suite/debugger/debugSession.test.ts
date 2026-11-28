@@ -85,6 +85,7 @@ const TOP_TRAP_CALLER_FIXTURE = fixture("topTrapCaller.q");
 const PRINTED_MARKER_FIXTURE = fixture("printedMarker.q");
 const PRINTED_TRAP_FIXTURE = fixture("printedTrap.q");
 const VALUES_FIXTURE = fixture("values.q");
+const MODULE_LOCALS_FIXTURE = fixture("moduleLocals.q");
 
 interface StackFrame {
   id: number;
@@ -2105,6 +2106,52 @@ describe("QDebugSession", function () {
         }
       });
     }
+  });
+
+  describe("KXI-75430", () => {
+    it("shows the locals of each module function stepped into", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, MODULE_LOCALS_FIXTURE, [6]);
+        assert.deepStrictEqual(
+          await stopsWithLocals(client, "stepIn", threadId),
+          [
+            "<top level>:6",
+            ".m.math.cube:6 x=10",
+            ".m.math.square:5 x=10",
+            ".m.math.cube:6 x=10",
+            ".m.math.square:5 x=100",
+            ".m.math.cube:6 x=10",
+          ],
+        );
+        await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+
+    it("hovers a local of a module function stepped into, then steps over", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, MODULE_LOCALS_FIXTURE, [6]);
+        assert.strictEqual(await step(client, "stepIn", threadId), "stopped");
+        assert.strictEqual(await step(client, "stepIn", threadId), "stopped");
+        const [frame] = await stackFrames(client, threadId);
+        const hover = await client.request<{ result: string }>("evaluate", {
+          expression: "x",
+          frameId: frame.id,
+          context: "hover",
+        });
+        assert.strictEqual(hover.result, "10");
+        assert.deepStrictEqual(
+          await stopsWithLocals(client, "next", threadId),
+          [".m.math.square:5 x=10", ".m.math.cube:6 x=10"],
+        );
+        await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
   });
 
   describe("stepping through a call that has a breakpoint", () => {

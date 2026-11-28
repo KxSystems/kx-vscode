@@ -45,7 +45,9 @@
      $[count paths; first paths iasc count each paths; ""]]];
   .dbg.out res };
 
-.dbg.bs:{[nm;path] .Q.bs[.dbg.nested[nm;path]; 0] };
+.dbg.bs:{[nm;path]
+  f:.dbg.nested[nm;path];
+  if[not 0xff = first (value f) 0; .Q.bs[f; 0]] };
 
 .dbg.bu:{[nm;path] .Q.bu[.dbg.nested[nm;path]; 0] };
 
