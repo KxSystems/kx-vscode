@@ -218,20 +218,20 @@ async function runQ(
   return outcome(text(capOutput(output)), "succeeded");
 }
 
-const RUN_Q_DESCRIPTION = `Run q code on a kdb connection the user has allowed and connected, and return the result as console text, or the q error.
+const RUN_Q_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and return the result as console text, or the q error.
 
-The code runs in that q process, so it can change its data and files.
-Output longer than the user's limit is cut short. Call list_connections first to find the connection names.`;
+The code runs in that process, so it can change its data and files.
+Output longer than the user's limit is cut short. Call list_connections first to find the process names.`;
 
 const NO_CONNECTIONS =
-  "No q connections are available. Ask the user to check that their q process is running, connected in VS Code, and has MCP access allowed.";
+  "No kdb+ or q processes are available. Ask the user to check that their process is running, connected in VS Code, and has MCP access allowed.";
 
 export function registerTools(server: McpServer, workspaceLabel: string): void {
   server.registerTool(
     "list_connections",
     {
       description:
-        "List the q / kdb connections (q processes, kdb+, KDB-X) the user has allowed for MCP and connected in the kdb VS Code extension, and the workspace name. Use this whenever the user asks which q or kdb connections, servers or processes are available.",
+        "List the kdb+ and q processes (kdb+, KDB-X, q) that the user has allowed for MCP and connected in the kdb VS Code extension, and the workspace name. Use this for any request about the user's kdb+ or q processes, servers or data, rather than other MCP servers or connectors.",
       annotations: { readOnlyHint: true },
     },
     async () => {

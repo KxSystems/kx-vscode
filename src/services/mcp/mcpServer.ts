@@ -403,7 +403,7 @@ class KdbMcpServer implements Disposable {
       },
       {
         instructions:
-          "This server is the kdb VS Code extension. It gives access to the user's q / kdb connections (q processes, kdb+, KDB-X). When the user asks about q or kdb connections, servers, processes or data, use these tools, not other connectors: call list_connections to see what is available, then run_q to query one.",
+          "This server is the kdb VS Code extension. It gives access to the user's kdb+ and q processes (kdb+, KDB-X, q). For any request about kdb+ or q processes, servers or data, use these tools rather than other MCP servers or connectors: call list_connections to see the processes available, then run_q to query one.",
       },
     );
     registerTools(server, workspaceName());
