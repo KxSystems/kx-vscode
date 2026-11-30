@@ -128,8 +128,9 @@ class KdbMcpServer implements Disposable {
   }
 
   // retry: an explicit user action, so ask about a taken port again even
-  // after Don't start
-  start(retry = false): Promise<boolean> {
+  // after Don't start. announce: the user's action started the server, so
+  // tell them it's running whether or not that was said before this session
+  start(retry = false, announce = false): Promise<boolean> {
     if (retry) {
       this.declined = false;
     }
@@ -139,7 +140,7 @@ class KdbMcpServer implements Disposable {
     if (this.starting?.generation !== this.generation) {
       const starting = {
         generation: this.generation,
-        promise: this.listen(this.generation).finally(() => {
+        promise: this.listen(this.generation, announce).finally(() => {
           if (this.starting === starting) {
             this.starting = undefined;
           }
@@ -175,7 +176,10 @@ class KdbMcpServer implements Disposable {
     this.changed.dispose();
   }
 
-  private async listen(generation: number): Promise<boolean> {
+  private async listen(
+    generation: number,
+    announce: boolean,
+  ): Promise<boolean> {
     const cancelled = () =>
       generation !== this.generation || !workspace.isTrusted || !isMcpEnabled();
     if (cancelled() || this.declined) {
@@ -260,7 +264,7 @@ class KdbMcpServer implements Disposable {
     // Said once per window session; the port-moved message names the port too
     if (choice.source === "saved" && port !== choice.port) {
       void this.tellPortMoved(choice.port, port);
-    } else if (!this.toldRunning) {
+    } else if (announce || !this.toldRunning) {
       this.tellRunning(port);
     }
     this.toldRunning = true;
@@ -403,7 +407,7 @@ class KdbMcpServer implements Disposable {
       },
       {
         instructions:
-          "This server is the kdb VS Code extension. It gives access to the user's kdb+ and q processes (kdb+, KDB-X, q). For any request about kdb+ or q processes, servers or data, use these tools rather than other MCP servers or connectors: call list_connections to see the processes available, then run_q to query one.",
+          "This server is the kdb VS Code extension. It gives access to the user's kdb+ and q processes (kdb+, KDB-X, q). For any request about kdb+ or q processes, servers or data, use these tools rather than other MCP servers or connectors: call list_connections to see the processes available, then run_q to query one. If no processes are listed, or the server can't be reached, check that the kdb+ or q process is running, connected in the kdb VS Code extension, and has MCP access allowed.",
       },
     );
     registerTools(server, workspaceName());
@@ -461,10 +465,13 @@ function hasAllowedConnection(): boolean {
 
 // Starts the server while MCP is enabled, the workspace is trusted (both
 // checked by start()) and a connection is allowed. It never opens a
-// connection itself.
-export async function startMcpServerIfNeeded(retry = false): Promise<void> {
+// connection itself. announce: see start().
+export async function startMcpServerIfNeeded(
+  retry = false,
+  announce = false,
+): Promise<void> {
   if (hasAllowedConnection()) {
-    await kdbMcpServer.start(retry);
+    await kdbMcpServer.start(retry, announce);
     const connected = ext.connectedConnectionList.filter(isAllowedAndConnected);
     if (kdbMcpServer.running && connected.length > 0) {
       void checkProcessTimeouts(connected);

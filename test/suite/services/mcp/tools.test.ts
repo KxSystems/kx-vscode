@@ -186,7 +186,22 @@ describe("MCP tools", () => {
 
       const result = await runQ(nodeName("local-q"), "1+1");
 
-      assert.match(result.content[0].text, /allowed but not connected/);
+      assert.match(result.content[0].text, /isn't connected/);
+    });
+
+    // A process that drops is taken out of the connected list, as
+    // disconnectBehaviour does, rather than left with connected = false. The
+    // answer should say the process may have stopped, not that the server is down.
+    it("says the process may have stopped, not the server, once a dropped connection is gone", async () => {
+      addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      ext.connectedConnectionList.length = 0;
+
+      const result = await runQ(nodeName("local-q"), "1+1");
+
+      assert.strictEqual(result.isError, true);
+      assert.match(result.content[0].text, /q process may have stopped/);
+      assert.doesNotMatch(result.content[0].text, /server/i);
     });
 
     it("refuses a label that an Insights connection shares", async () => {
