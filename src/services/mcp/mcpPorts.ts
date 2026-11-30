@@ -92,6 +92,30 @@ function portsClaimedByOthers(key: string | undefined): Set<number> {
   );
 }
 
+// Ports the user has been offered an agent config for, or made one for. The
+// token is shared by every workspace, so a config made for a port works for
+// whichever workspace serves on it, including one made with no folder open
+// before a folder was added. The config is offered once per port, ever.
+const OFFERED_KEY = "kdb.mcp.offeredPorts";
+
+// A port is known once it has been offered, or any workspace has saved it: a
+// saved port has run a server before, so its config was offered then. Check
+// before saving this workspace's claim.
+export function isKnownPort(port: number): boolean {
+  return (
+    (ext.context?.globalState?.get<number[]>(OFFERED_KEY) ?? []).includes(
+      port,
+    ) || Object.values(getPortClaims()).includes(port)
+  );
+}
+
+export async function markPortOffered(port: number): Promise<void> {
+  const ports = ext.context?.globalState?.get<number[]>(OFFERED_KEY) ?? [];
+  if (!ports.includes(port)) {
+    await ext.context.globalState.update(OFFERED_KEY, [...ports, port]);
+  }
+}
+
 // The name workspaceName() gives the workspace a claim belongs to
 export function claimName(key: string): string {
   try {
@@ -248,7 +272,7 @@ export async function askForAnotherPort(
   );
 
   const picked = await window.showWarningMessage(
-    `Port ${port} ${reason}, so the kdb MCP server for this window can't start there.`,
+    `Port ${port} ${reason}. Select another port for the kdb MCP server in this window.`,
     ...items,
   );
   if (picked === useNext) {

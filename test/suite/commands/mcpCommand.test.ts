@@ -67,6 +67,10 @@ describe("MCP commands", () => {
       if (!vscode.workspace.isTrusted) {
         this.skip();
       }
+      // Allowing access starts the server. These tests are about the dialog,
+      // so don't bind a port: one held elsewhere (say by the developer's own
+      // VS Code on 7464) would wait on the port-in-use prompt.
+      sinon.stub(kdbMcpServer, "start").resolves(true);
     });
 
     it("asks the first time, with the credentials warning, and allows on accept", async () => {
@@ -164,7 +168,7 @@ describe("MCP commands", () => {
       await regenerateMcpToken();
 
       assert.notStrictEqual(await kdbMcpServer.getToken(), before);
-      assert.match(notify.firstCall.args[0], /was replaced/);
+      assert.match(notify.firstCall.args[0], /old one no longer works/);
     });
   });
 
@@ -187,7 +191,7 @@ describe("MCP commands", () => {
       sinon.stub(kdbMcpServer, "running").get(() => true);
       sinon.stub(kdbMcpServer, "currentPort").get(() => 7464);
       sinon.stub(kdbMcpServer, "getToken").resolves("token");
-      // Codex, then the first token choice
+      // Codex has a single config, so only the agent is asked for
       sinon
         .stub(vscode.window, "showQuickPick")
         .callsFake(async (items: any) => {
@@ -200,8 +204,47 @@ describe("MCP commands", () => {
       await generateMcpConfig();
 
       const toml = await vscode.env.clipboard.readText();
-      assert.match(toml, /^\[mcp_servers\.kdb-/);
+      // kdb-<workspace>, or kdb with no folder open, as in the test window
+      assert.match(toml, /^\[mcp_servers\.kdb(-.+)?\]$/m);
       assert.match(toml, /^tool_timeout_sec = 72$/m);
+    });
+
+    it("copies a Claude Desktop entry that runs mcp-remote with the token in env", async () => {
+      sinon.stub(kdbMcpServer, "running").get(() => true);
+      sinon.stub(kdbMcpServer, "currentPort").get(() => 7464);
+      sinon.stub(kdbMcpServer, "getToken").resolves("secret-token");
+      // Claude Desktop has a single config, so only the agent is asked for
+      const pick = sinon
+        .stub(vscode.window, "showQuickPick")
+        .callsFake(async (items: any) => {
+          const list = await items;
+          return list.find((item: any) => item.label === "Claude Desktop");
+        });
+      await vscode.env.clipboard.writeText("");
+
+      await generateMcpConfig();
+
+      assert.strictEqual(pick.callCount, 1);
+      const config = JSON.parse(await vscode.env.clipboard.readText());
+      const names = Object.keys(config.mcpServers);
+      assert.strictEqual(names.length, 1);
+      assert.match(names[0], /^kdb/);
+      const entry = config.mcpServers[names[0]];
+      assert.strictEqual(entry.command, "npx");
+      assert.deepStrictEqual(entry.args.slice(0, 3), [
+        "-y",
+        "mcp-remote",
+        "http://127.0.0.1:7464/mcp",
+      ]);
+      // No space in the header arg, which Claude Desktop on Windows breaks;
+      // the value comes from env
+      assert.ok(entry.args.includes("Authorization:${KDB_MCP_AUTH}"));
+      assert.ok(entry.args.every((arg: string) => !arg.includes(" ")));
+      assert.ok(entry.args.every((arg: string) => !arg.includes("secret")));
+      assert.deepStrictEqual(entry.env, {
+        KDB_MCP_AUTH: "Bearer secret-token",
+      });
+      assert.match(notify.lastCall.args[0], /config file in Claude Desktop/);
     });
 
     it("asks the user to allow and connect when the server isn't running", async () => {
@@ -290,10 +333,10 @@ describe("MCP commands", () => {
       await showMcpServers();
 
       const copied = await vscode.env.clipboard.readText();
-      assert.ok(copied.includes('"url": "http://127.0.0.1:7500/mcp"'));
-      // The default is the environment variable, so the token stays out
-      assert.ok(copied.includes("${KDB_MCP_TOKEN}"));
-      assert.ok(!copied.includes("secret-token"));
+      // The first choice adds the server for every project
+      assert.ok(copied.startsWith("claude mcp add --scope user "));
+      assert.ok(copied.includes("http://127.0.0.1:7500/mcp"));
+      assert.ok(copied.includes("Bearer secret-token"));
     });
   });
 });
