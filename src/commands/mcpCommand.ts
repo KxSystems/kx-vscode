@@ -111,8 +111,10 @@ export async function allowMcpAccess(viewItem?: KdbNode): Promise<void> {
     logger,
     telemetry: "MCP.AllowAccess",
   });
-  // Starts the server if this connection is already connected
-  await startMcpServerIfNeeded(true);
+  // Starts the server if it isn't running. The server stays up while any
+  // connection is allowed, connected or not. If it starts here, the user is
+  // told it's running.
+  await startMcpServerIfNeeded(true, true);
 }
 
 export async function removeMcpAccess(viewItem?: KdbNode): Promise<void> {

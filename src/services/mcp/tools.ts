@@ -141,7 +141,7 @@ function resolveForMcp(connectionName: string): McpResolution {
   );
   if (!connection?.connected) {
     return refused(
-      `Connection '${connectionName}' is allowed but not connected. Ask the user to connect to it in the kdb explorer.`,
+      `Connection '${connectionName}' isn't connected, so its q process may have stopped. Ask the user to check that the process is running, then connect to it in the kdb explorer.`,
     );
   }
 
@@ -231,7 +231,7 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
     "list_connections",
     {
       description:
-        "List the kdb+ and q processes (kdb+, KDB-X, q) that the user has allowed for MCP and connected in the kdb VS Code extension, and the workspace name. Use this for any request about the user's kdb+ or q processes, servers or data, rather than other MCP servers or connectors.",
+        "List the kdb+ and q processes (kdb+, KDB-X, q) that the user has allowed for MCP and connected in the kdb VS Code extension, and the workspace name. Use this for any request about the user's kdb+ or q processes, servers or data, rather than other MCP servers or connectors. If no processes are listed, or the server can't be reached, check that the kdb+ or q process is running, connected in the kdb VS Code extension, and has MCP access allowed.",
       annotations: { readOnlyHint: true },
     },
     async () => {
