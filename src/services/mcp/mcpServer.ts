@@ -37,10 +37,12 @@ import {
   choosePort,
   claimName,
   describePortHolder,
+  isKnownPort,
   MCP_HOST,
   McpHealth,
   probeHealth,
   keyHash,
+  markPortOffered,
   savePortClaim,
   workspaceKey,
 } from "./mcpPorts";
@@ -242,7 +244,7 @@ class KdbMcpServer implements Disposable {
       notify(`MCP port ${port} is used by ${holder}`, MessageKind.DEBUG, {
         logger,
       });
-      const next = await askForAnotherPort(port, `is used by ${holder}`);
+      const next = await askForAnotherPort(port, `is in use by ${holder}`);
       if (next === undefined) {
         this.declined = true;
         return false;
@@ -251,6 +253,8 @@ class KdbMcpServer implements Disposable {
     }
 
     this.port = port;
+    // Before saving the claim, which would make every port look known
+    const known = isKnownPort(port);
     if (key && choice.source !== "setting") {
       await savePortClaim(key, port);
     } else if (!key && !this.toldSessionOnly) {
@@ -265,7 +269,7 @@ class KdbMcpServer implements Disposable {
     if (choice.source === "saved" && port !== choice.port) {
       void this.tellPortMoved(choice.port, port);
     } else if (announce || !this.toldRunning) {
-      this.tellRunning(port);
+      this.tellRunning(port, announce, known);
     }
     this.toldRunning = true;
     notify(
@@ -277,11 +281,22 @@ class KdbMcpServer implements Disposable {
     return true;
   }
 
-  // Codex and Claude Code need the port in their configs, which Copilot doesn't
-  private tellRunning(port: number): void {
+  // Codex and Claude Code need the port in their configs, which Copilot
+  // doesn't. The extension can't see whether an agent is set up (a Claude Code
+  // .mcp.json lives in the folder it's started from), so allowing access always
+  // offers the config. On a known port the wording says a config made before
+  // still works, so it doesn't read as needed every time. A start the user
+  // didn't ask for (load, folder opened, focus) on a known port says nothing.
+  private tellRunning(port: number, announce: boolean, known: boolean): void {
+    if (known && !announce) {
+      return;
+    }
+    void markPortOffered(port);
     const copy = "Generate MCP config";
     void notify(
-      `kdb MCP server is running on port ${port}. AI agents can now connect.`,
+      known
+        ? `kdb MCP server is running on port ${port}. Agents already set up for port ${port} can connect. To set one up, generate its config.`
+        : `kdb MCP server is running on port ${port}. To connect an AI agent, generate its config.`,
       MessageKind.INFO,
       { logger },
       copy,
@@ -297,7 +312,7 @@ class KdbMcpServer implements Disposable {
   private async tellPortMoved(from: number, to: number): Promise<void> {
     const generate = "Generate MCP config";
     const picked = await notify(
-      `The kdb MCP server for this workspace moved from port ${from} to ${to}. Codex and Claude Code configs made for port ${from} need generating again. Copilot updates by itself.`,
+      `The kdb MCP server for this workspace moved from port ${from} to ${to}. Agent configs made for port ${from} need generating again. Copilot updates by itself.`,
       MessageKind.INFO,
       { logger },
       generate,

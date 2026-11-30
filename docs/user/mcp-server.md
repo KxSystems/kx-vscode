@@ -140,10 +140,13 @@ start its own.
 - The first time a workspace's server starts, it uses `kdb.mcp.port` (default
   `7464`). The port is then saved for the workspace, on this machine only; it
   never appears in `.vscode/settings.json`.
-- The first time the server starts in a window, a notification says which port
-  it's running on and offers **Generate MCP config**. Later starts in that
-  window, for example after you remove and allow access again, don't show it
-  again.
+- When you allow access and the server starts, a notification says which port
+  it's running on and offers **Generate MCP config**. Your token is the same in
+  every workspace, so a config made for a port keeps working for whichever
+  workspace's server uses it, for example one made with no folder open, before
+  you added a folder. Generate one only for an agent that isn't set up yet.
+- Starts you didn't ask for, such as VS Code opening or a folder being added,
+  are quiet unless the server is on a port it hasn't used before.
 - If the default is held by another workspace's saved port, or by another
   program, a notification says what holds it and offers **Use port N**, **Choose
   port…** or **Don't start**. Suggested ports start 10 above the taken one, to
@@ -162,8 +165,7 @@ start its own.
   setting.
 - With no folder open, the port lasts for the session only.
 
-Changing a saved port tells you the Codex and Claude Code configs need
-generating again.
+Changing a saved port tells you the agent configs need generating again.
 
 ### Copilot
 
@@ -174,28 +176,54 @@ first time it's used.
 ### Claude Code
 
 Claude Code reads its own config, so it needs the server's address and token.
-Run **KX: Generate MCP config** and pick one:
+Run **KX: Generate MCP config**, pick **Claude Code**, then one of:
 
-- **Claude Code: command**: a `claude mcp add` command to run in a terminal.
-- **Claude Code: .mcp.json entry**: to paste into `.mcp.json` in the project
-  folder.
+- **Command to run in a terminal**: `claude mcp add --scope user`. Claude Code
+  then sees the server in every project and window, like other MCP servers
+  you've added for yourself.
+- **This project only, command to run in a terminal**:
+  `claude mcp add --scope local`, run in the project folder. Claude Code only
+  sees the server in that project.
 
-Both contain the token, so keep them out of source control. Each workspace has
-its own entry (`kdb-<workspace>`). After **KX: Regenerate MCP token**, generate
-the config again.
+Both save the server and token in `~/.claude.json` in your home directory, never
+in the project folder, so the token can't be committed by mistake. Each
+workspace has its own entry (`kdb-<workspace>`), since each has its own port;
+with no folder open it's `kdb`. After **KX: Regenerate MCP token**, run the
+command again.
 
-### Choosing the config
+### Claude Desktop
 
-Run **KX: Generate MCP config**, pick the agent, then pick where the token comes
-from. **Token from environment variable** is recommended:
+Run **KX: Generate MCP config** and pick **Claude Desktop**. Add the copied
+`kdb-<workspace>` entry to `mcpServers` in Claude Desktop's config file,
+`claude_desktop_config.json`. If the file doesn't exist yet, create it and paste
+the copied text as the whole file. Then quit Claude Desktop fully (on Windows,
+from the system tray too) and reopen it.
 
-1. Paste the config into `.mcp.json` (Claude Code) or `~/.codex/config.toml`
-   (Codex). It doesn't contain the token, so it doesn't change when the token is
-   regenerated.
-2. Click **Copy export line** on the notification and add the line to
-   `~/.bashrc` (WSL or Linux), or set `KDB_MCP_TOKEN` as a Windows user
-   environment variable.
-3. Restart the terminal or agent so it sees the variable.
+Where the file is:
 
-After **KX: Regenerate MCP token**, copy a new export line, replace the old one,
-and restart the terminal or agent. The config files stay as they are.
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`. If Claude Desktop was
+  installed from the Microsoft Store, it's in the app's own folder instead:
+  `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\claude_desktop_config.json`.
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`.
+
+Claude Desktop may also have a button that opens the file; where it sits in the
+app changes between versions.
+
+- Claude Desktop's config only starts local programs, so the entry runs
+  [`mcp-remote`](https://github.com/geelen/mcp-remote) with `npx` to reach the
+  server. It needs Node.js on the machine running Claude Desktop.
+- The token is written into `claude_desktop_config.json`, in your user profile,
+  so keep that file out of source control. After **KX: Regenerate MCP token**,
+  generate it again and replace the entry.
+- If VS Code runs in WSL, Claude Desktop on Windows reaches the server through
+  WSL's localhost forwarding, which is on by default.
+- Claude in a browser (claude.ai) can't use the server: its connectors run on
+  Anthropic's servers, which can't reach your machine.
+
+### Codex
+
+Run **KX: Generate MCP config** and pick **Codex**. Paste the copied block into
+`~/.codex/config.toml`, which Codex reads in every project, then restart Codex.
+It contains the token, so keep that file out of source control. Each workspace
+has its own entry (`kdb-<workspace>`). After **KX: Regenerate MCP token**,
+generate it again and replace the old block.
