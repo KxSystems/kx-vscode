@@ -1383,9 +1383,36 @@ describe("QDebugSession methods", () => {
       sinon.assert.calledOnce(run);
     });
 
-    it("aborts an exception and continues", async () => {
+    it("aborts an exception and ends the run", async () => {
       driver.promptDepth = 2;
       driver.stopReason = "exception";
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.resume();
+      assert.ok(driver.commands.includes("\\"));
+      sinon.assert.notCalled(run);
+      assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("aborts an exception without ending a cancelled run", async () => {
+      driver.promptDepth = 2;
+      driver.stopReason = "exception";
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      s.cancelled = true;
+      await s.resume();
+      assert.ok(driver.commands.includes("\\"));
+      assert.strictEqual(events("terminated").length, 0);
+    });
+
+    it("aborts a stop with no reason and continues", async () => {
+      driver.promptDepth = 2;
+      driver.stopReason = undefined;
       driver.on2(/^\\$/, () => {
         driver.promptDepth = 1;
         return "";
