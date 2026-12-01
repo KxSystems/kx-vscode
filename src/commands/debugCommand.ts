@@ -34,6 +34,16 @@ function programOf(session: vscode.DebugSession) {
     : undefined;
 }
 
+function unsupportedPlatform() {
+  if (process.platform !== "win32") return false;
+  notify(
+    "Debugging q files on Windows requires Windows Subsystem for Linux (WSL). Connect to a WSL instance and try again.",
+    MessageKind.WARNING,
+    { logger: "debugCommand", telemetry: "Debug.win32.fail" },
+  );
+  return true;
+}
+
 export async function debugFile(uri?: vscode.Uri) {
   const editor = vscode.window.activeTextEditor;
   const document = uri
@@ -43,6 +53,7 @@ export async function debugFile(uri?: vscode.Uri) {
     vscode.window.showErrorMessage("No active q file to debug.");
     return;
   }
+  if (unsupportedPlatform()) return;
   if (document.isDirty) {
     await document.save();
   }
@@ -135,14 +146,6 @@ export function registerDebugger(context: vscode.ExtensionContext) {
     }),
     vscode.debug.registerDebugConfigurationProvider(DEBUG_TYPE, {
       async resolveDebugConfiguration(_folder, configuration) {
-        if (process.platform === "win32") {
-          notify(
-            "Debugging q files on Windows requires Windows Subsystem for Linux (WSL). Connect to a WSL instance and try again.",
-            MessageKind.WARNING,
-            { logger: "debugCommand", telemetry: "Debug.win32.fail" },
-          );
-          return undefined;
-        }
         if (!configuration.type && !configuration.request) {
           const document = vscode.window.activeTextEditor?.document;
           if (document?.languageId !== "q") {
@@ -153,6 +156,7 @@ export function registerDebugger(context: vscode.ExtensionContext) {
           configuration.name = "q: Debug File";
           configuration.program = document.uri.fsPath;
         }
+        if (unsupportedPlatform()) return undefined;
         configuration.internalConsoleOptions = "neverOpen";
         return (await stopRunningSessions(configuration))
           ? configuration
