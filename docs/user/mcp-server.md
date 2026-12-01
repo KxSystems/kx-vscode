@@ -165,7 +165,11 @@ start its own.
   setting.
 - With no folder open, the port lasts for the session only.
 
-Changing a saved port tells you the agent configs need generating again.
+Agent configs are named after the port, not the folder: `kdb` on the default
+port 7464, `kdb-<port>` on any other. The token is the same in every workspace,
+so a config made for a port works for every folder served on it, and adding or
+switching folders doesn't need a new one. Changing a saved port tells you the
+agent configs need generating again.
 
 ### Copilot
 
@@ -176,25 +180,19 @@ first time it's used.
 ### Claude Code
 
 Claude Code reads its own config, so it needs the server's address and token.
-Run **KX: Generate MCP config**, pick **Claude Code**, then one of:
+Run **KX: Generate MCP config** and pick **Claude Code**. It copies a
+`claude mcp add --scope user` command: run it in any terminal, and Claude Code
+sees the server in every project and window, like other MCP servers you've added
+for yourself.
 
-- **Command to run in a terminal**: `claude mcp add --scope user`. Claude Code
-  then sees the server in every project and window, like other MCP servers
-  you've added for yourself.
-- **This project only, command to run in a terminal**:
-  `claude mcp add --scope local`, run in the project folder. Claude Code only
-  sees the server in that project.
-
-Both save the server and token in `~/.claude.json` in your home directory, never
-in the project folder, so the token can't be committed by mistake. Each
-workspace has its own entry (`kdb-<workspace>`), since each has its own port;
-with no folder open it's `kdb`. After **KX: Regenerate MCP token**, run the
-command again.
+The command saves the server and token in `~/.claude.json` in your home
+directory, never in the project folder, so the token can't be committed by
+mistake. After **KX: Regenerate MCP token**, run the command again.
 
 ### Claude Desktop
 
 Run **KX: Generate MCP config** and pick **Claude Desktop**. Add the copied
-`kdb-<workspace>` entry to `mcpServers` in Claude Desktop's config file,
+`kdb` entry to `mcpServers` in Claude Desktop's config file,
 `claude_desktop_config.json`. If the file doesn't exist yet, create it and paste
 the copied text as the whole file. Then quit Claude Desktop fully (on Windows,
 from the system tray too) and reopen it.
@@ -224,6 +222,5 @@ app changes between versions.
 
 Run **KX: Generate MCP config** and pick **Codex**. Paste the copied block into
 `~/.codex/config.toml`, which Codex reads in every project, then restart Codex.
-It contains the token, so keep that file out of source control. Each workspace
-has its own entry (`kdb-<workspace>`). After **KX: Regenerate MCP token**,
-generate it again and replace the old block.
+It contains the token, so keep that file out of source control. After **KX:
+Regenerate MCP token**, generate it again and replace the old block.

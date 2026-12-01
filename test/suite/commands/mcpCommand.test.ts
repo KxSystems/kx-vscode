@@ -173,16 +173,12 @@ describe("MCP commands", () => {
   });
 
   describe("mcpServerName", () => {
-    it("builds a name from the workspace label", () => {
-      assert.strictEqual(mcpServerName("Taxi Analysis"), "kdb-taxi-analysis");
+    it("is kdb on the default port", () => {
+      assert.strictEqual(mcpServerName(7464), "kdb");
     });
 
-    it("drops characters that agents can't use in a server name", () => {
-      assert.strictEqual(mcpServerName("  ¡Hola!! Q  "), "kdb-hola-q");
-    });
-
-    it("falls back to kdb when nothing is left", () => {
-      assert.strictEqual(mcpServerName("!!!"), "kdb");
+    it("names any other port", () => {
+      assert.strictEqual(mcpServerName(7500), "kdb-7500");
     });
   });
 
@@ -204,7 +200,7 @@ describe("MCP commands", () => {
       await generateMcpConfig();
 
       const toml = await vscode.env.clipboard.readText();
-      // kdb-<workspace>, or kdb with no folder open, as in the test window
+      // kdb on the default port, kdb-<port> on any other
       assert.match(toml, /^\[mcp_servers\.kdb(-.+)?\]$/m);
       assert.match(toml, /^tool_timeout_sec = 72$/m);
     });
@@ -327,14 +323,17 @@ describe("MCP commands", () => {
         (items) => items[0],
         () => ({ label: "Generate MCP config", action: "copy" }),
         (items) => items.find((item) => item.agent === "claude"),
-        (items) => items[0],
       );
 
       await showMcpServers();
 
       const copied = await vscode.env.clipboard.readText();
-      // The first choice adds the server for every project
-      assert.ok(copied.startsWith("claude mcp add --scope user "));
+      // Added for every project, named after the port
+      assert.ok(
+        copied.startsWith(
+          "claude mcp add --scope user --transport http kdb-7500 ",
+        ),
+      );
       assert.ok(copied.includes("http://127.0.0.1:7500/mcp"));
       assert.ok(copied.includes("Bearer secret-token"));
     });
