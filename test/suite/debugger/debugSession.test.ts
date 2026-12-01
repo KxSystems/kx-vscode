@@ -86,6 +86,8 @@ const PRINTED_MARKER_FIXTURE = fixture("printedMarker.q");
 const PRINTED_TRAP_FIXTURE = fixture("printedTrap.q");
 const VALUES_FIXTURE = fixture("values.q");
 const MODULE_LOCALS_FIXTURE = fixture("moduleLocals.q");
+const MODULE_BREAKPOINT_FIXTURE = fixture("moduleBreakpoint.q");
+const MATH_MODULE_FIXTURE = fixture("math/init.q");
 
 interface StackFrame {
   id: number;
@@ -2147,6 +2149,52 @@ describe("QDebugSession", function () {
           await stopsWithLocals(client, "next", threadId),
           [".m.math.square:5 x=10", ".m.math.cube:6 x=10"],
         );
+        await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+
+    it("keeps a module breakpoint after stepping into it through an alias", async () => {
+      const client = DapClient.start();
+      try {
+        await client.request("initialize", {
+          adapterID: "q",
+          pathFormat: "path",
+          linesStartAt1: true,
+          columnsStartAt1: true,
+        });
+        await client.waitForEvent("initialized");
+        await client.request("launch", { program: MODULE_BREAKPOINT_FIXTURE });
+        await client.request("setBreakpoints", {
+          source: { path: MODULE_BREAKPOINT_FIXTURE },
+          breakpoints: [{ line: 6 }, { line: 8 }],
+        });
+        await client.request("setBreakpoints", {
+          source: { path: MATH_MODULE_FIXTURE },
+          breakpoints: [{ line: 6 }],
+        });
+        await client.request("setExceptionBreakpoints", {
+          filters: ["uncaught"],
+        });
+        await client.request("configurationDone", {});
+        await client.waitForEvent("stopped");
+        const threadId = 1;
+        const where = async () => {
+          const [frame] = await stackFrames(client, threadId);
+          const locals =
+            frame.name === "<top level>"
+              ? []
+              : (await localsOf(client, frame.id)).map(
+                  (v) => `${v.name}=${v.value}`,
+                );
+          return [`${frame.name}:${frame.line}`, ...locals].join(" ");
+        };
+        assert.strictEqual(await where(), "<top level>:6");
+        assert.strictEqual(await step(client, "stepIn", threadId), "stopped");
+        assert.strictEqual(await where(), ".m.math.cube:6 x=10");
+        assert.strictEqual(await step(client, "continue", threadId), "stopped");
+        assert.strictEqual(await where(), ".m.math.cube:6 x=3");
         await client.request("disconnect", {});
       } finally {
         client.close();

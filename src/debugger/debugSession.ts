@@ -1564,13 +1564,18 @@ class QDebugSession extends DebugSession {
     );
     if (res.errored || res.output.trim() !== "1b") return undefined;
 
-    return {
-      name,
-      descentPath: [],
-      backtraceName: await this.evaluateName(
-        dbgCall("traceName", { name, descentPath: [] }),
-      ),
-    };
+    const backtraceName = await this.evaluateName(
+      dbgCall("traceName", { name, descentPath: [] }),
+    );
+    if (backtraceName && backtraceName !== name) {
+      const same = await this.evaluate(
+        `(get\`${name})~@[get;\`${backtraceName};::]`,
+      );
+      if (!same.errored && same.output.trim() === "1b") {
+        return { name: backtraceName, descentPath: [], backtraceName };
+      }
+    }
+    return { name, descentPath: [], backtraceName };
   }
 
   private async evaluateJson(expr: string): Promise<unknown> {
