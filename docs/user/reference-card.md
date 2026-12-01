@@ -162,6 +162,7 @@ whole file run.
 | Repl.Start                        |              | src/commands/workspaceCommand.ts         |
 | Repl.StartFolder                  |              | src/commands/workspaceCommand.ts         |
 | Debug.Start                       |              | src/commands/debugCommand.ts             |
+| Debug.win32.fail                  |              | src/commands/debugCommand.ts             |
 | ¦                                 |              |                                          |
 | Connection.Create.kdb             |              | src/commands/serverCommand.ts            |
 | Connection.Edit.kdb               |              | src/commands/serverCommand.ts            |

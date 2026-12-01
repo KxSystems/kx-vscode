@@ -42,8 +42,10 @@ describe("debugCommand", () => {
 
   let startDebugging: sinon.SinonStub;
   let showErrorMessage: sinon.SinonStub;
+  let platform: sinon.SinonStub;
 
   beforeEach(() => {
+    platform = sinon.stub(process, "platform").value("linux");
     startDebugging = sinon.stub(vscode.debug, "startDebugging").resolves(true);
     showErrorMessage = sinon.stub(vscode.window, "showErrorMessage");
   });
@@ -97,6 +99,28 @@ describe("debugCommand", () => {
       await debugFile();
       sinon.assert.notCalled(startDebugging);
       sinon.assert.calledOnce(showErrorMessage);
+    });
+
+    describe("KXI-75415", () => {
+      it("should warn on native Windows before saving", async () => {
+        platform.value("win32");
+        const notify = sinon.stub(notifications, "notify");
+        const doc = document("/tmp/prog.q", "q", true);
+        editor(doc);
+        await debugFile();
+        sinon.assert.calledOnce(notify);
+        sinon.assert.notCalled(doc.save as sinon.SinonStub);
+        sinon.assert.notCalled(startDebugging);
+      });
+
+      it("should refuse a file that is not q on native Windows without the WSL warning", async () => {
+        platform.value("win32");
+        const notify = sinon.stub(notifications, "notify");
+        editor(document("/tmp/prog.py", "python"));
+        await debugFile();
+        sinon.assert.notCalled(notify);
+        sinon.assert.calledOnce(showErrorMessage);
+      });
     });
 
     it("should debug a workbook", async () => {
@@ -384,6 +408,43 @@ describe("debugCommand", () => {
         { type: "", request: "", name: "" },
       );
       assert.strictEqual(configuration, undefined);
+    });
+
+    describe("KXI-75415", () => {
+      it("should not debug on native Windows and point to WSL", async () => {
+        platform.value("win32");
+        const notify = sinon.stub(notifications, "notify");
+        assert.strictEqual(await launch(), undefined);
+        sinon.assert.calledOnceWithExactly(
+          notify,
+          "Debugging q files on Windows requires Windows Subsystem for Linux (WSL). Connect to a WSL instance and try again.",
+          notifications.MessageKind.WARNING,
+          { logger: "debugCommand", telemetry: "Debug.win32.fail" },
+        );
+      });
+
+      it("should not debug the active q file on native Windows", async () => {
+        platform.value("win32");
+        sinon.stub(notifications, "notify");
+        editor(document("/tmp/prog.q"));
+        const configuration = await provider.resolveDebugConfiguration!(
+          undefined,
+          { type: "", request: "", name: "" },
+        );
+        assert.strictEqual(configuration, undefined);
+      });
+
+      it("should not warn about Windows for a file that is not q", async () => {
+        platform.value("win32");
+        const notify = sinon.stub(notifications, "notify");
+        editor(document("/tmp/prog.py", "python"));
+        const configuration = await provider.resolveDebugConfiguration!(
+          undefined,
+          { type: "", request: "", name: "" },
+        );
+        assert.strictEqual(configuration, undefined);
+        sinon.assert.notCalled(notify);
+      });
     });
 
     it("should create an inline adapter and notify the start", () => {
