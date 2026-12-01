@@ -88,6 +88,7 @@ const VALUES_FIXTURE = fixture("values.q");
 const MODULE_LOCALS_FIXTURE = fixture("moduleLocals.q");
 const MODULE_BREAKPOINT_FIXTURE = fixture("moduleBreakpoint.q");
 const MATH_MODULE_FIXTURE = fixture("math/init.q");
+const CONTINUE_AFTER_ERROR_FIXTURE = fixture("continueAfterError.q");
 
 interface StackFrame {
   id: number;
@@ -229,7 +230,7 @@ describe("QDebugSession", function () {
     terminals.restore();
   });
 
-  it("stops on an uncaught error, reports a real stack trace/variables, evaluates in frame, and resumes to completion", async () => {
+  it("stops on an uncaught error, reports a real stack trace/variables, evaluates in frame, and ends the run on continue", async () => {
     const client = DapClient.start();
     try {
       const threadId = await launch(client, THROWS_FIXTURE);
@@ -257,6 +258,11 @@ describe("QDebugSession", function () {
       await client.request("continue", { threadId: threadId });
       await client.waitForEvent("terminated");
       await client.request("disconnect", {});
+      await (QDebugSession as any).releasing;
+      assert.doesNotMatch(
+        terminals.outputOf(terminals.latest),
+        /^after error\r?$/m,
+      );
     } finally {
       client.close();
     }
@@ -590,6 +596,38 @@ describe("QDebugSession", function () {
     }
   });
 
+  it("ends the run on continue from an error instead of running the statements after it", async () => {
+    const client = DapClient.start();
+    try {
+      const threadId = await launch(
+        client,
+        CONTINUE_AFTER_ERROR_FIXTURE,
+        [2, 3],
+      );
+      const frames = await stackFrames(client, threadId);
+      assert.strictEqual(frames[0].line, 2);
+
+      await client.request("next", { threadId });
+      const stopped = await client.waitForEvent("stopped");
+      assert.strictEqual(stopped.reason, "exception");
+
+      await client.request("continue", { threadId });
+      await client.waitForEvent("terminated");
+      await client.request("disconnect", {});
+      await (QDebugSession as any).releasing;
+
+      assert.strictEqual(
+        client.events.filter((e) => e.event === "stopped").length,
+        2,
+      );
+      assert.ok(
+        !terminals.outputOf(terminals.latest).includes("after error: data"),
+      );
+    } finally {
+      client.close();
+    }
+  });
+
   it("starts the error report on a fresh line even when the previous statement left the cursor mid-line", async () => {
     const client = DapClient.start();
     try {
@@ -662,11 +700,6 @@ describe("QDebugSession", function () {
       assert.doesNotMatch(out, /^>$/m);
 
       await client.request("continue", { threadId: 1 });
-      const second = (await client.waitForEvent("stopped")) as {
-        reason: string;
-      };
-      assert.strictEqual(second.reason, "exception");
-      await client.request("continue", { threadId: 1 });
       await client.waitForEvent("terminated");
       await client.request("disconnect", {});
     } finally {
@@ -721,11 +754,6 @@ describe("QDebugSession", function () {
       assert.strictEqual(reportLines[frameIdx + 1]?.trim(), "^");
       assert.ok(!out.includes("qlangx-debug-"));
 
-      await client.request("continue", { threadId: 1 });
-      const second = (await client.waitForEvent("stopped")) as {
-        reason: string;
-      };
-      assert.strictEqual(second.reason, "exception");
       await client.request("continue", { threadId: 1 });
       await client.waitForEvent("terminated");
       await client.request("disconnect", {});
@@ -836,14 +864,14 @@ describe("QDebugSession", function () {
     }
   });
 
-  it("runs release() cleanup when the q process exits unexpectedly, with no disconnect", async () => {
+  it("runs release() cleanup when the q process exits on its own, with no disconnect", async () => {
     const client = DapClient.start();
     try {
-      const threadId = await launch(client, THROWS_FIXTURE);
+      const threadId = await launch(client, BREAKPOINTS_FIXTURE, [7]);
       assert.notStrictEqual((QDebugSession as any).current, undefined);
 
       await client.request("continue", { threadId });
-      await client.waitForEvent("terminated");
+      await client.waitForEvent("exited");
       assert.strictEqual((QDebugSession as any).current, undefined);
     } finally {
       client.close();

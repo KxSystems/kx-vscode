@@ -97,6 +97,10 @@ expression again: both use the value read when it was shown. Copying anything
 else, such as an assignment in the Watch view or a result in the Debug Console,
 copies the text shown.
 
+Continuing from an uncaught error ends the session, as q stops loading a script
+at its first error: the statements after it, and any breakpoints in them, do not
+run.
+
 ## Settings
 
 | Setting                                            | Scope               | Type      | Default       |

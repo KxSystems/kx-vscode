@@ -1294,24 +1294,31 @@ class QDebugSession extends DebugSession {
     }
     await this.resetFramePointer();
     if (this.driver.stopReason === "breakpoint") {
-      const resumeLine = await this.pausedLambdaLine();
-      if (resumeLine !== undefined) {
-        const outcome = await this.advanceToBreakpoint(resumeLine);
-        if (outcome === "exited") {
-          await this.runStatements();
-        } else {
-          await this.reportStopped(outcome);
-        }
-        return;
-      }
-
-      await this.continueFromBreakpoint();
-      if (this.driver.suspended && (await this.handleSuspension())) return;
-      await this.runStatements();
+      await this.resumeFromBreakpoint();
+    } else if (this.driver.stopReason === "exception") {
+      await this.abortToTop();
+      if (!this.cancelled) this.sendEvent(new TerminatedEvent());
     } else {
       await this.abortToTop();
       await this.runStatements();
     }
+  }
+
+  private async resumeFromBreakpoint(): Promise<void> {
+    const resumeLine = await this.pausedLambdaLine();
+    if (resumeLine !== undefined) {
+      const outcome = await this.advanceToBreakpoint(resumeLine);
+      if (outcome === "exited") {
+        await this.runStatements();
+      } else {
+        await this.reportStopped(outcome);
+      }
+      return;
+    }
+
+    await this.continueFromBreakpoint();
+    if (this.driver?.suspended && (await this.handleSuspension())) return;
+    await this.runStatements();
   }
 
   private async pausedLambdaLine(): Promise<number | undefined> {

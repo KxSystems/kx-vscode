@@ -203,7 +203,6 @@ export namespace ext {
   export const functions: Array<string> = [];
   export const variables: Array<string> = [];
   export const tables: Array<string> = [];
-  // eslint-disable-next-line prefer-const
 
   export const qObjectCategories = [
     "Dictionaries",
