@@ -26,7 +26,7 @@ const PORTS_KEY = "kdb.mcp.ports";
 
 export const MCP_HOST = "127.0.0.1";
 // The port used when neither a workspace setting nor a saved port applies
-const DEFAULT_MCP_PORT = 7464;
+export const DEFAULT_MCP_PORT = 7464;
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
 const SCAN_LIMIT = 100;

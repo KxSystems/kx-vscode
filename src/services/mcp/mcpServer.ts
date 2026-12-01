@@ -295,7 +295,7 @@ class KdbMcpServer implements Disposable {
     const copy = "Generate MCP config";
     void notify(
       known
-        ? `kdb MCP server is running on port ${port}. Agents already set up for port ${port} can connect. To set one up, generate its config.`
+        ? `kdb MCP server is running on port ${port}. Agents already set up for port ${port} can connect.`
         : `kdb MCP server is running on port ${port}. To connect an AI agent, generate its config.`,
       MessageKind.INFO,
       { logger },

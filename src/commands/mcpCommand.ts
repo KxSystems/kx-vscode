@@ -23,6 +23,7 @@ import {
 } from "../services/mcp/mcpAccess";
 import {
   claimName,
+  DEFAULT_MCP_PORT,
   forgetPortClaim,
   getPortClaims,
   markPortOffered,
@@ -33,7 +34,6 @@ import {
   kdbMcpServer,
   startMcpServerIfNeeded,
   stopMcpServerIfUnused,
-  workspaceName,
 } from "../services/mcp/mcpServer";
 import { agentToolTimeoutSeconds } from "../services/mcp/qTimeout";
 import { MessageKind, notify } from "../utils/notifications";
@@ -145,15 +145,12 @@ export async function removeAllMcpAccessCommand(): Promise<void> {
   });
 }
 
-// The agent-side server name, e.g. kdb-taxi-analysis
-export function mcpServerName(workspaceLabel: string): string {
-  const slug = workspaceLabel
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-/, "")
-    .replace(/-$/, "");
-  return slug ? `kdb-${slug}` : "kdb";
+// The agent-side server name follows the port, not the folder: every
+// workspace shares the token, so a config made for a port works for whichever
+// workspace serves on it. One window on the default port needs one entry,
+// named kdb, however many folders it opens.
+export function mcpServerName(port: number): string {
+  return port === DEFAULT_MCP_PORT ? "kdb" : `kdb-${port}`;
 }
 
 export async function generateMcpConfig(): Promise<void> {
@@ -172,28 +169,19 @@ export async function generateMcpConfig(): Promise<void> {
     );
     return;
   }
-  // With no folder open the name says nothing about a folder: the config keeps
-  // working if a folder is added later and its server lands on the same port
-  await copyMcpConfig(
-    workspaceKey() ? mcpServerName(workspaceName()) : "kdb",
-    port,
-    await kdbMcpServer.getToken(),
-  );
+  await copyMcpConfig(port, await kdbMcpServer.getToken());
 }
 
-// Asks for the agent, and for Claude Code whether the server is for every
-// project or this one, then copies the config for the server at that port.
-// Every config has the token written in, and goes only into files in the
-// user's home directory, never a project folder.
-async function copyMcpConfig(
-  name: string,
-  port: number,
-  token: string,
-): Promise<void> {
+// Asks for the agent, then copies the config for the server at that port.
+// Every config has the token written in, applies to every project, and goes
+// only into files in the user's home directory, never a project folder.
+async function copyMcpConfig(port: number, token: string): Promise<void> {
+  const name = mcpServerName(port);
   const url = `http://${MCP_HOST}:${port}/mcp`;
   const bearer = `Bearer ${token}`;
-  const claudeAdd = (scope: "user" | "local") =>
-    `claude mcp add --scope ${scope} --transport http ${name} ${url} --header "Authorization: ${bearer}"`;
+  // User scope: stored in ~/.claude.json, never in the project folder, so the
+  // token can't be committed, and seen in every project
+  const claudeAdd = `claude mcp add --scope user --transport http ${name} ${url} --header "Authorization: ${bearer}"`;
   // tool_timeout_sec outlasts the extension's own deadline, which Codex's
   // default of 60 seconds would cut short
   const codexToml = (...lines: string[]) =>
@@ -231,13 +219,23 @@ async function copyMcpConfig(
     2,
   );
 
-  // Step 1: which agent. Step 2, Claude Code only: every project or this one.
-  // Claude Desktop and Codex each have a single config.
   const agent = await window.showQuickPick(
     [
-      { label: "Claude Code", agent: "claude" as const },
-      { label: "Claude Desktop", agent: "desktop" as const },
-      { label: "Codex", agent: "codex" as const },
+      {
+        label: "Claude Code",
+        description: "Copies a claude mcp add command to run in a terminal",
+        agent: "claude" as const,
+      },
+      {
+        label: "Claude Desktop",
+        description: "Copies an entry for claude_desktop_config.json",
+        agent: "desktop" as const,
+      },
+      {
+        label: "Codex",
+        description: "Copies an entry for ~/.codex/config.toml",
+        agent: "codex" as const,
+      },
     ],
     { title: "Generate MCP config", placeHolder: "Which agent?" },
   );
@@ -245,56 +243,23 @@ async function copyMcpConfig(
     return;
   }
 
-  const choicesFor = {
-    claude: [
-      // Both are stored in ~/.claude.json, never in the project folder, so
-      // the token can't be committed. User scope is seen in every project,
-      // like other MCP servers people add; local scope only in the project
-      // the command is run in.
-      {
-        label: "Command to run in a terminal",
-        description: "claude mcp add --scope user, for every project",
-        text: claudeAdd("user"),
-        copied: `Copied. Paste into a terminal to add the server to Claude Code for every project, then restart it or run /mcp. The token is saved in ~/.claude.json, outside your projects.`,
-      },
-      {
-        label: "This project only, command to run in a terminal",
-        description: "claude mcp add --scope local, run in the project folder",
-        text: claudeAdd("local"),
-        copied: `Copied. Paste into a terminal in the project folder to add the server to Claude Code for that project only, then restart it or run /mcp. The token is saved in ~/.claude.json, outside your projects.`,
-      },
-    ],
-    desktop: [
-      {
-        label: "Claude Desktop",
-        description: "claude_desktop_config.json, through mcp-remote",
-        text: desktopJson,
-        copied: `Copied. Update the config file in Claude Desktop with it, then quit and reopen Claude Desktop. It contains your MCP token, so keep that file out of source control.`,
-      },
-    ],
-    codex: [
-      {
-        label: "Codex",
-        description: "~/.codex/config.toml",
-        text: codexToml(
-          `http_headers = { Authorization = ${JSON.stringify(bearer)} }`,
-        ),
-        copied: `Copied. Paste into ~/.codex/config.toml, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
-      },
-    ],
+  const configs = {
+    claude: {
+      text: claudeAdd,
+      copied: `Copied a claude mcp add command. Run it in any terminal to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.`,
+    },
+    desktop: {
+      text: desktopJson,
+      copied: `Copied an entry for claude_desktop_config.json. Add it to mcpServers in that file to add the kdb MCP server to Claude Desktop, then quit and reopen Claude Desktop. It needs Node.js, and contains your MCP token, so keep that file out of source control.`,
+    },
+    codex: {
+      text: codexToml(
+        `http_headers = { Authorization = ${JSON.stringify(bearer)} }`,
+      ),
+      copied: `Copied an entry for ~/.codex/config.toml. Paste it into that file to add the kdb MCP server to Codex, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
+    },
   };
-  const choices = choicesFor[agent.agent];
-
-  const picked =
-    choices.length === 1
-      ? choices[0]
-      : await window.showQuickPick(choices, {
-          title: `Generate MCP config for ${agent.label}`,
-          placeHolder: "How should the server be added?",
-        });
-  if (!picked) {
-    return;
-  }
+  const picked = configs[agent.agent];
 
   await env.clipboard.writeText(picked.text);
   await markPortOffered(port);
@@ -348,11 +313,7 @@ export async function showMcpServers(): Promise<void> {
   }
 
   if (action.action === "copy") {
-    await copyMcpConfig(
-      mcpServerName(server.label),
-      server.port,
-      await kdbMcpServer.getToken(),
-    );
+    await copyMcpConfig(server.port, await kdbMcpServer.getToken());
     return;
   }
   // This window's own port is in use, so it stays saved
