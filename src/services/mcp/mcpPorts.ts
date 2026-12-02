@@ -11,6 +11,7 @@
  * specific language governing permissions and limitations under the License.
  */
 
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { request } from "http";
 import { createServer } from "net";
 import { posix } from "path";
@@ -107,6 +108,27 @@ type McpHealth = {
   pid?: number;
 };
 
+// What a probe found on the port: a kdb MCP server that proved it holds the
+// token, a program that says it's one but couldn't prove it, or neither
+export type HealthProbe =
+  { kind: "kdb"; health: McpHealth } | { kind: "unproven" } | { kind: "other" };
+
+const CHALLENGE = /^[0-9a-f]{64}$/;
+
+export function isHealthChallenge(challenge: unknown): challenge is string {
+  return typeof challenge === "string" && CHALLENGE.test(challenge);
+}
+
+// The answer to a /health challenge. Only a server holding the token can work
+// it out, and the token itself never leaves. The port is part of it, so a
+// program on this port can't pass the challenge on to a kdb server on another
+// port and return its answer.
+export function healthProof(token: string, port: number, challenge: string) {
+  return createHmac("sha256", token)
+    .update(`kdb-mcp-health:${port}:${challenge}`)
+    .digest("hex");
+}
+
 function call(
   port: number,
   path: string,
@@ -135,24 +157,48 @@ function call(
   });
 }
 
-// Another window's kdb MCP server answers /health without the token, so
-// probing never sends the secret to a foreign program. Undefined means
-// another program holds the port.
+// Every OS user shares 127.0.0.1, so on a shared machine another account's
+// program can hold the port and claim to be a kdb MCP server. The probe sends
+// a fresh random challenge and accepts the answer only with the right proof for
+// the token, so the token is never sent and a recorded answer can't be
+// replayed.
 export async function probeHealth(
   port: number,
-): Promise<McpHealth | undefined> {
-  const res = await call(port, "/health");
+  token: string,
+): Promise<HealthProbe> {
+  const challenge = randomBytes(32).toString("hex");
+  const res = await call(port, `/health?challenge=${challenge}`);
   if (res?.status !== 200) {
-    return undefined;
+    return { kind: "other" };
   }
+  let health: (McpHealth & { proof?: unknown }) | undefined;
   try {
-    const health = JSON.parse(res.body);
-    return health?.server === "kdb-mcp" && typeof health.workspace === "string"
-      ? { ...health, workspace: windowLabel(health.workspace) }
-      : undefined;
+    health = JSON.parse(res.body);
   } catch {
-    return undefined;
+    return { kind: "other" };
   }
+  if (health?.server !== "kdb-mcp") {
+    return { kind: "other" };
+  }
+  const expected = Buffer.from(healthProof(token, port, challenge));
+  const given = Buffer.from(
+    typeof health.proof === "string" ? health.proof : "",
+  );
+  if (
+    typeof health.workspace !== "string" ||
+    given.length !== expected.length ||
+    !timingSafeEqual(given, expected)
+  ) {
+    return { kind: "unproven" };
+  }
+  return {
+    kind: "kdb",
+    health: {
+      server: "kdb-mcp",
+      workspace: windowLabel(health.workspace),
+      pid: typeof health.pid === "number" ? health.pid : undefined,
+    },
+  };
 }
 
 // Whatever holds the port can claim to be a kdb MCP server, so the window name

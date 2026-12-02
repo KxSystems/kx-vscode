@@ -166,6 +166,13 @@ themselves.
   **Choose port…** or **Don't start**. Suggested ports start 10 above the taken
   one, to stay clear of the ports next to it. The port you pick is saved in
   `kdb.mcp.port`, and agent configs need generating again for it.
+- Every user on a machine shares `127.0.0.1`, so on a shared Linux server or
+  SSH host another account's program could hold the port. A window only treats
+  the port as served by another of your windows when that server proves it
+  holds your MCP token (without sending it). If a program claims to be the kdb
+  MCP server and can't prove it, a warning says so and offers **Regenerate
+  token**: agents set up for that port may already have sent it the token. Stop
+  them, regenerate the token, then generate their configs again.
 - When you allow access and the server starts, a notification says which port
   it's running on and whether an agent is already set up for it. The extension
   reads the Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`) and
