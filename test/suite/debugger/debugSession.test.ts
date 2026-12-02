@@ -89,6 +89,13 @@ const MODULE_LOCALS_FIXTURE = fixture("moduleLocals.q");
 const MODULE_BREAKPOINT_FIXTURE = fixture("moduleBreakpoint.q");
 const MATH_MODULE_FIXTURE = fixture("math/init.q");
 const CONTINUE_AFTER_ERROR_FIXTURE = fixture("continueAfterError.q");
+const PASSED_FN_FIXTURE = fixture("passedFn.q");
+const PASSED_FN_BREAKPOINT_FIXTURE = fixture("passedFnBreakpoint.q");
+const PASSED_FN_NAMESPACE_FIXTURE = fixture("passedFnNamespace.q");
+const PASSED_FN_SHADOW_FIXTURE = fixture("passedFnShadow.q");
+const PASSED_FN_K_FIXTURE = fixture("passedFnK.q");
+const PASSED_FN_PROJECTION_FIXTURE = fixture("passedFnProjection.q");
+const PASSED_FN_RECURSIVE_FIXTURE = fixture("passedFnRecursive.q");
 
 interface StackFrame {
   id: number;
@@ -2224,6 +2231,132 @@ describe("QDebugSession", function () {
         assert.strictEqual(await step(client, "continue", threadId), "stopped");
         assert.strictEqual(await where(), ".m.math.cube:6 x=3");
         await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+  });
+
+  describe("KXI-75472", () => {
+    it("steps into functions passed as arguments", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, PASSED_FN_FIXTURE, [13]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          [
+            "<top level>:13",
+            "callFunction:2",
+            "double:5",
+            "callFunction:2",
+            "<top level>:14",
+            "callFunction2:8",
+            "add:11",
+            "callFunction2:8",
+            "<top level>:15",
+            "callFunction:2",
+            "add:11",
+            "callFunction:2",
+            "<top level>:16",
+          ],
+        );
+      } finally {
+        client.close();
+      }
+    });
+
+    it("keeps a breakpoint in a passed function after stepping in elsewhere", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(
+          client,
+          PASSED_FN_BREAKPOINT_FIXTURE,
+          [5, 8],
+        );
+        const stops: string[] = [];
+        for (const command of ["stepIn", "continue", "continue"]) {
+          assert.strictEqual(await step(client, command, threadId), "stopped");
+          const [frame] = await stackFrames(client, threadId);
+          stops.push(`${frame.name}:${frame.line}`);
+        }
+        assert.deepStrictEqual(stops, ["prep:2", "callFunction:8", "double:5"]);
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps into a root function passed into a namespace", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, PASSED_FN_NAMESPACE_FIXTURE, [9]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          [".util.apply:9", "double:2", ".util.apply:9", "<top level>:13"],
+        );
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps into the function a parameter holds, not a global of its name", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, PASSED_FN_SHADOW_FIXTURE, [8]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          ["apply:8", "g:5", "apply:8", "<top level>:11"],
+        );
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps over a k function passed as an argument", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, PASSED_FN_K_FIXTURE, [3]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          ["callFunction:3", "callFunction:4", "<top level>:7"],
+        );
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps into a projection of a projection", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(
+          client,
+          PASSED_FN_PROJECTION_FIXTURE,
+          [5],
+        );
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          ["callFunction:5", "add3:2", "callFunction:5", "<top level>:8"],
+        );
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps over a recursive call to a function stepped into", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, PASSED_FN_RECURSIVE_FIXTURE, [2]);
+        const stops: string[] = [];
+        for (const command of ["stepIn", "next", "next", "next"]) {
+          assert.strictEqual(await step(client, command, threadId), "stopped");
+          const frames = await stackFrames(client, threadId);
+          stops.push(`${frames[0].name}:${frames[0].line} ${frames.length}`);
+        }
+        assert.deepStrictEqual(stops, [
+          "walk:5 4",
+          "walk:5 4",
+          "callFunction:2 5",
+          "walk:5 4",
+        ]);
       } finally {
         client.close();
       }

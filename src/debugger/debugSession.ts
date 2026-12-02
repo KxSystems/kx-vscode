@@ -271,7 +271,7 @@ function qIdentVector(names: string[]): string {
 }
 
 function trapKeyOf(target: QLambdaTarget): string {
-  return `${target.name}#${target.descentPath.join(",")}`;
+  return `${stripLeadingDots(target.name)}#${target.descentPath.join(",")}`;
 }
 
 function dbgCall(fn: string, target: QLambdaTarget): string {
@@ -1373,6 +1373,7 @@ class QDebugSession extends DebugSession {
   private async enterTrap(
     pos: QPosition,
     mode: StepMode,
+    startIndex?: number,
   ): Promise<"stopped" | "ignored" | number> {
     const file = this.mapToProgram(pos.file);
     if (this.isBreakpointLine(file, pos.line)) {
@@ -1387,7 +1388,10 @@ class QDebugSession extends DebugSession {
       if (
         lambda &&
         pos.index !== undefined &&
-        this.armedTraps.has(trapKeyOf(lambda))
+        (this.armedTraps.has(trapKeyOf(lambda)) ||
+          (this.stepInTraps.has(trapKeyOf(lambda)) &&
+            startIndex !== undefined &&
+            pos.index > startIndex))
       ) {
         return pos.index;
       }
@@ -1401,6 +1405,7 @@ class QDebugSession extends DebugSession {
     stops: (pos: QPosition | undefined) => boolean,
     skipPhantoms = true,
     mode: StepMode = "over",
+    startIndex?: number,
   ): Promise<boolean> {
     if (!this.driver) return false;
     let pc = skipPhantoms ? await this.programCounter() : undefined;
@@ -1432,7 +1437,7 @@ class QDebugSession extends DebugSession {
         }
         trapIndex = undefined;
       } else if (trap && pos) {
-        const outcome = await this.enterTrap(pos, mode);
+        const outcome = await this.enterTrap(pos, mode, startIndex);
         if (outcome === "stopped") return true;
         if (typeof outcome === "number") {
           trapIndex = outcome;
@@ -1457,8 +1462,8 @@ class QDebugSession extends DebugSession {
 
   private async stepStatement(): Promise<void> {
     if (!(await this.beginStep((stmt) => this.stepOverTopLevel(stmt)))) return;
-    const { leftStatement } = await this.stepOrigin();
-    if (await this.stepUntil(leftStatement)) return;
+    const { start, leftStatement } = await this.stepOrigin();
+    if (await this.stepUntil(leftStatement, true, "over", start?.index)) return;
     await this.pauseAfterStep();
   }
 
@@ -1521,6 +1526,7 @@ class QDebugSession extends DebugSession {
       if (canon === enclosingFn) continue;
       const target =
         (await this.resolveLocalStepInTarget(enclosingFn, name)) ??
+        (await this.resolveBoundStepInTarget(enclosingFn, name)) ??
         (await this.resolveGlobalStepInTarget(canon));
       if (target) await this.armStepInTrap(target);
     }
@@ -1561,6 +1567,21 @@ class QDebugSession extends DebugSession {
     );
     if (res.errored || !/^\d+$/.test(res.output.trim())) return undefined;
     return { name: enclosingFn, descentPath: [Number(res.output.trim())] };
+  }
+
+  private async resolveBoundStepInTarget(
+    enclosingFn: string | undefined,
+    name: string,
+  ): Promise<QLambdaTarget | undefined> {
+    if (enclosingFn === undefined) return undefined;
+    const bound = await this.evaluateName(`.dbg.bound[${name}]`);
+    if (
+      bound === undefined ||
+      stripLeadingDots(bound) === stripLeadingDots(enclosingFn)
+    ) {
+      return undefined;
+    }
+    return this.resolveGlobalStepInTarget(bound);
   }
 
   private async resolveGlobalStepInTarget(
