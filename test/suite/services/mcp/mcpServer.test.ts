@@ -174,7 +174,7 @@ describe("kdb MCP server", () => {
 
       assert.strictEqual(reply.status, 200);
       assert.match(reply.body, /"serverInfo"/);
-      assert.match(reply.body, /"name":"kdb"/);
+      assert.match(reply.body, /"name":"kdb-vscode"/);
     });
 
     it("refuses POST /mcp while kdb.mcp.enabled is off", async () => {

@@ -133,11 +133,13 @@ keeps its access; changing its host or port, or removing it, clears access.
   allowed connections. Only paste a generated config where it belongs, in a
   terminal or the agent's config file, never in an agent's chat, where it's sent
   with the conversation and saved in its history. **KX: Generate MCP config**
-  puts the token on the clipboard, and clipboard history tools can keep it:
-  Windows clipboard history (Win+V) keeps it, and syncs it to your other devices
-  if clipboard sync is on. Clear the clipboard history after pasting, or turn it
-  off. The `claude mcp add` command is also saved in your shell history. If the
-  token may have leaked, run **KX: Regenerate MCP token**.
+  shows the config in a notification, and its **Copy** button puts the token on
+  the clipboard, where clipboard history tools can keep it: Windows clipboard
+  history (Win+V) keeps it, and syncs it to your other devices if clipboard sync
+  is on. Clear the clipboard history after pasting, or turn it off. A
+  `claude mcp add` command you run yourself is also saved in your shell history;
+  **Add to Claude Code** avoids both. If the token may have leaked, run **KX:
+  Regenerate MCP token**.
 
 ### One window at a time
 
@@ -174,17 +176,19 @@ themselves.
   Regenerate MCP token**, a warning offers **Regenerate config** whenever the
   server starts. It asks which agent to set up, marking the ones with the old
   token, so you can pick the agent you use now. To stop the warning for an agent
-  you no longer use, remove the kdb entry from its config file.
+  you no longer use, remove the kdb-vscode entry from its config file.
 - Starts you didn't ask for, such as VS Code opening, are otherwise quiet unless
   the server is on a port it hasn't used before.
 - Under WSL or SSH remote, the extension reads the remote's home directory, so
   Claude Desktop running on your local machine isn't seen and is offered a
   config as if it weren't set up.
 
-Agent configs are always named `kdb`, on any port, so an agent needs one entry
-whichever folder is open. Generating a config replaces an existing `kdb` entry,
-and any older entry for the port, such as one named after a folder or port by an
-earlier version.
+Agent configs are always named `kdb-vscode`, on any port, so an agent needs one
+entry whichever folder is open. Generating a config replaces an existing
+`kdb-vscode` entry, and any older entry for the port, such as one named `kdb` or
+named after a folder or port by an earlier version. An entry named `kdb` for
+another port is left alone, as it may be another kdb MCP server; remove it
+yourself if it was set up by an earlier version.
 
 ### Copilot
 
@@ -195,24 +199,33 @@ first time it's used.
 ### Claude Code
 
 Claude Code reads its own config, so it needs the server's address and token.
-Run **KX: Generate MCP config** and pick **Claude Code**. It copies a
-`claude mcp add --scope user` command: run it in any terminal, and Claude Code
-sees the server in every project and window, like other MCP servers you've added
-for yourself.
+The CLI and the Claude Code VS Code extension share that config
+(`~/.claude.json`), so one setup serves both. Run **KX: Generate MCP config**
+and pick **Claude Code**, then:
 
-The command saves the server and token in `~/.claude.json` in your home
-directory, never in the project folder, so the token can't be committed by
-mistake. After **KX: Regenerate MCP token**, run the command again. When Claude
-Code already has a `kdb` entry, or one for the port, the copied command removes
-it first, as `claude mcp add` won't replace an entry with the same name.
+- **Add to Claude Code** adds the server for you, for every project and window,
+  like other MCP servers you've added for yourself. It runs
+  `claude mcp add --scope user` itself, with the `claude` on your PATH or, when
+  there's none, the copy the Claude Code extension bundles (the extension
+  doesn't put `claude` on PATH). The token never goes on the clipboard. Then
+  start a new conversation, or run `/mcp`.
+- **Copy** copies the `claude mcp add --scope user` command instead, to run in a
+  terminal where `claude` is installed. It's the only choice when no `claude`
+  can be found, and is offered again if adding fails.
+
+The server and token are saved in `~/.claude.json` in your home directory, never
+in the project folder, so the token can't be committed by mistake. After **KX:
+Regenerate MCP token**, set it up again. When Claude Code already has a
+`kdb-vscode` entry, or one for the port, it's removed first, as `claude mcp add`
+won't replace an entry with the same name.
 
 ### Claude Desktop
 
-Run **KX: Generate MCP config** and pick **Claude Desktop**. Add the copied
-`kdb` entry to `mcpServers` in Claude Desktop's config file,
-`claude_desktop_config.json`. If the file doesn't exist yet, create it and paste
-the copied text as the whole file. Then quit Claude Desktop fully (on Windows,
-from the system tray too) and reopen it.
+Run **KX: Generate MCP config** and pick **Claude Desktop**, then click **Copy**
+on the notification. Add the copied `kdb-vscode` entry to `mcpServers` in Claude
+Desktop's config file, `claude_desktop_config.json`. If the file doesn't exist
+yet, create it and paste the copied text as the whole file. Then quit Claude
+Desktop fully (on Windows, from the system tray too) and reopen it.
 
 Where the file is:
 
@@ -239,7 +252,11 @@ app changes between versions.
 
 ### Codex
 
-Run **KX: Generate MCP config** and pick **Codex**. Paste the copied block into
+Run **KX: Generate MCP config** and pick **Codex**, then click **Copy** on the
+notification, or **Copy and open config.toml** to also open the file in an
+editor (as a new file, when it doesn't exist yet). Paste the copied block into
 `~/.codex/config.toml`, which Codex reads in every project, then restart Codex.
-It contains the token, so keep that file out of source control. After **KX:
-Regenerate MCP token**, generate it again and replace the old block.
+The CLI, the Codex VS Code extension and the Codex app share that file, so one
+entry serves all of them. It contains the token, so keep that file out of source
+control. After **KX: Regenerate MCP token**, generate it again and replace the
+old block.
