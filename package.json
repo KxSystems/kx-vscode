@@ -208,8 +208,8 @@
           "default": 7464,
           "minimum": 1024,
           "maximum": 65535,
-          "markdownDescription": "The port on 127.0.0.1 a workspace's kdb MCP server tries first. If it's taken, the server picks another, and the workspace keeps using that port from then on. Set this in a workspace's settings to always use a specific port for that workspace. Has no effect while `#kdb.mcp.enabled#` is off.",
-          "scope": "window"
+          "markdownDescription": "The port on 127.0.0.1 for the kdb MCP server, the same in every window. Only one VS Code window serves at a time. If another program holds the port, you can pick another, which is saved here. Has no effect while `#kdb.mcp.enabled#` is off.",
+          "scope": "machine"
         }
       }
     },
@@ -649,11 +649,6 @@
         "category": "KX",
         "command": "kdb.mcp.generateConfig",
         "title": "Generate MCP config"
-      },
-      {
-        "category": "KX",
-        "command": "kdb.mcp.showServers",
-        "title": "Show MCP servers"
       }
     ],
     "keybindings": [
@@ -1161,10 +1156,6 @@
         },
         {
           "command": "kdb.mcp.generateConfig",
-          "when": "config.kdb.mcp.enabled"
-        },
-        {
-          "command": "kdb.mcp.showServers",
           "when": "config.kdb.mcp.enabled"
         },
         {

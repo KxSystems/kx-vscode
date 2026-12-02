@@ -27,6 +27,7 @@ import {
   workspace,
 } from "vscode";
 
+import { AGENT_LABELS, findAgentConfigs } from "./agentConfigs";
 import {
   getMcpAllowedLabels,
   isMcpEnabled,
@@ -34,16 +35,14 @@ import {
 } from "./mcpAccess";
 import {
   askForAnotherPort,
-  choosePort,
-  claimName,
-  describePortHolder,
+  configuredPort,
+  folderName,
   isKnownPort,
   MCP_HOST,
-  McpHealth,
-  probeHealth,
-  keyHash,
   markPortOffered,
-  savePortClaim,
+  probeHealth,
+  saveConfiguredPort,
+  windowLabel,
   workspaceKey,
 } from "./mcpPorts";
 import { checkProcessTimeouts } from "./qTimeout";
@@ -53,7 +52,32 @@ import { MessageKind, notify } from "../../utils/notifications";
 
 const logger = "mcp";
 
+// A config with an old token is refused, so the agent can't connect until its
+// config is generated again. The notice names no agent: the user picks the
+// one they use now, and the picker marks the ones with the old token.
+async function tellOldToken(port: number): Promise<void> {
+  const regenerate = "Regenerate config";
+  const picked = await notify(
+    `An agent config for port ${port} has an old kdb MCP token, so that agent can't connect. Regenerate the config for the agent you use to connect it again.`,
+    MessageKind.WARNING,
+    { logger },
+    regenerate,
+  );
+  if (picked === regenerate) {
+    await commands.executeCommand("kdb.mcp.generateConfig");
+  }
+}
+
 const TOKEN_KEY = "kdb.mcp.token";
+// A window asking the serving window to stop so it can serve. SecretStorage is
+// the store whose change event reaches every window.
+const HANDOVER_KEY = "kdb.mcp.handover";
+// How long a window that handed over leaves the port alone, so a focus or
+// connect there doesn't take it back before the asking window binds
+const HANDOVER_GRACE_MS = 10_000;
+// How long the asking window waits for the port to come free
+const HANDOVER_WAIT_MS = 5_000;
+const SERVE_HERE = "Serve from this window";
 
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
@@ -62,7 +86,7 @@ const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 // whether the folder is opened locally or remotely
 export function workspaceName(): string {
   const key = workspaceKey();
-  return key ? claimName(key) : "no folder";
+  return key ? folderName(key) : "no folder";
 }
 
 class KdbMcpServer implements Disposable {
@@ -72,13 +96,16 @@ class KdbMcpServer implements Disposable {
   private generation = 0;
   // The user picked Don't start; cleared by an explicit action
   private declined = false;
-  private toldSessionOnly = false;
   // Said once per window session that the server is running; later starts
   // only log it
   private toldRunning = false;
-  // Said once per window session that another window holds the port; later
-  // connects only log it
-  private toldOtherWindow = false;
+  // The pid of the serving window the user was last told about; later
+  // connects only log it while that window still serves, unless the user
+  // allowed access here
+  private toldOther?: { pid?: number };
+  // Until then, starts the user didn't ask for leave the port to the window
+  // this one handed over to
+  private yieldUntil = 0;
   private port?: number;
   private token?: string;
   private readonly changed = new EventEmitter<void>();
@@ -135,9 +162,13 @@ class KdbMcpServer implements Disposable {
   start(retry = false, announce = false): Promise<boolean> {
     if (retry) {
       this.declined = false;
+      this.yieldUntil = 0;
     }
     if (this.server) {
       return Promise.resolve(true);
+    }
+    if (Date.now() < this.yieldUntil) {
+      return Promise.resolve(false);
     }
     if (this.starting?.generation !== this.generation) {
       const starting = {
@@ -190,35 +221,14 @@ class KdbMcpServer implements Disposable {
     // Load the token before serving: until it is, definition() offers Copilot
     // nothing and every request is refused as unauthorized
     await this.getToken();
-    const key = workspaceKey();
-    const choice = choosePort();
-    let port = choice.port;
+    const configured = configuredPort();
+    let port = configured;
 
     for (;;) {
       if (cancelled()) {
         return false;
       }
       const result = await this.bind(port);
-      let health: McpHealth | undefined;
-      if (!(result instanceof Server) && result.code === "EADDRINUSE") {
-        health = await probeHealth(port);
-        // Another window for this workspace already serves on this port. Leave
-        // it running and don't start here; the next connect or focus tries
-        // again.
-        if (
-          key &&
-          health?.keyHash === keyHash(key) &&
-          health.pid !== process.pid
-        ) {
-          notify(
-            `MCP port ${port} is already used by another VS Code window for workspace '${health.workspace}'. Close that window, or set kdb.mcp.port in this workspace to use another port.`,
-            this.toldOtherWindow ? MessageKind.DEBUG : MessageKind.INFO,
-            { logger },
-          );
-          this.toldOtherWindow = true;
-          return false;
-        }
-      }
       if (result instanceof Server) {
         if (cancelled()) {
           result.close();
@@ -227,24 +237,31 @@ class KdbMcpServer implements Disposable {
         this.server = result;
         break;
       }
-
-      const inUse = result.code === "EADDRINUSE";
-      if (!inUse || choice.source === "setting") {
+      if (result.code !== "EADDRINUSE") {
         notify(
-          inUse
-            ? `Port ${port} is in use, so the kdb MCP server couldn't start. This workspace sets kdb.mcp.port, so choose another port there.`
-            : `The kdb MCP server couldn't start on port ${port}.`,
+          `The kdb MCP server couldn't start on port ${port}.`,
           MessageKind.ERROR,
           { logger, params: result },
         );
         return false;
       }
 
-      const holder = describePortHolder(health);
-      notify(`MCP port ${port} is used by ${holder}`, MessageKind.DEBUG, {
+      const health = await probeHealth(port);
+      // Another VS Code window already serves. Only one window's connections
+      // can be served, so leave it running; the next connect or focus here
+      // tries again, and takes over once that window closes.
+      if (health && health.pid !== process.pid) {
+        this.tellOtherWindow(health.workspace, health.pid, port, announce);
+        return false;
+      }
+
+      notify(`MCP port ${port} is used by another program`, MessageKind.DEBUG, {
         logger,
       });
-      const next = await askForAnotherPort(port, `is in use by ${holder}`);
+      const next = await askForAnotherPort(
+        port,
+        "is in use by another program",
+      );
       if (next === undefined) {
         this.declined = true;
         return false;
@@ -253,27 +270,18 @@ class KdbMcpServer implements Disposable {
     }
 
     this.port = port;
-    // Before saving the claim, which would make every port look known
-    const known = isKnownPort(port);
-    if (key && choice.source !== "setting") {
-      await savePortClaim(key, port);
-    } else if (!key && !this.toldSessionOnly) {
-      this.toldSessionOnly = true;
-      notify(
-        `No folder is open, so the kdb MCP server uses port ${port} for this session only. Agent configs made now may need updating next time.`,
-        MessageKind.INFO,
-        { logger },
-      );
+    // Every window then uses the port picked, and agent configs keep working
+    // next session
+    if (port !== configured) {
+      await saveConfiguredPort(port);
     }
-    // Said once per window session; the port-moved message names the port too
-    if (choice.source === "saved" && port !== choice.port) {
-      void this.tellPortMoved(choice.port, port);
-    } else if (announce || !this.toldRunning) {
-      this.tellRunning(port, announce, known);
+    const known = isKnownPort(port);
+    if (announce || !this.toldRunning) {
+      void this.tellRunning(port, announce, known);
     }
     this.toldRunning = true;
     notify(
-      `MCP server listening on http://${MCP_HOST}:${port}/mcp for workspace '${workspaceName()}'`,
+      `MCP server listening on http://${MCP_HOST}:${port}/mcp for window '${workspaceName()}'`,
       MessageKind.DEBUG,
       { logger },
     );
@@ -281,38 +289,143 @@ class KdbMcpServer implements Disposable {
     return true;
   }
 
+  // Said each time a different window is found serving, and again when the
+  // user allows access in this window, since they then expect the server to
+  // start here
+  private tellOtherWindow(
+    window: string,
+    pid: number | undefined,
+    port: number,
+    announce: boolean,
+  ): void {
+    const shown = announce || !this.toldOther || this.toldOther.pid !== pid;
+    this.toldOther = { pid };
+    const message = `The kdb MCP server is already running in another VS Code window ('${window}'), so agents reach only the connections connected there. One window serves it at a time.`;
+    if (!shown) {
+      notify(message, MessageKind.DEBUG, { logger });
+      return;
+    }
+    void notify(message, MessageKind.INFO, { logger }, SERVE_HERE).then(
+      (picked) => {
+        if (picked === SERVE_HERE) {
+          void this.takeOver(port, window);
+        }
+      },
+    );
+  }
+
+  // Asks the window serving on port to stop, then serves from this one once
+  // the port is free. from names that window for the notice if it doesn't.
+  async takeOver(port: number, from: string): Promise<void> {
+    this.yieldUntil = 0;
+    // at makes every request a change, so the event fires each time
+    await ext.context.secrets.store(
+      HANDOVER_KEY,
+      JSON.stringify({
+        pid: process.pid,
+        workspace: workspaceName(),
+        at: Date.now(),
+      }),
+    );
+    const deadline = Date.now() + HANDOVER_WAIT_MS;
+    while (Date.now() < deadline) {
+      const health = await probeHealth(port);
+      if (!health || health.pid === process.pid) {
+        await startMcpServerIfNeeded(true, true);
+        if (this.running) {
+          notify(
+            `MCP server handed over from window '${from}'`,
+            MessageKind.DEBUG,
+            { logger, telemetry: "MCP.TakeOver" },
+          );
+          return;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    notify(
+      `The VS Code window '${from}' didn't hand over the kdb MCP server. Close that window, then focus this one to serve it here.`,
+      MessageKind.WARNING,
+      { logger },
+    );
+  }
+
+  // Another window asked to serve: stop, and leave the port to it
+  async handOver(): Promise<void> {
+    let request: { pid?: unknown; workspace?: unknown } | undefined;
+    try {
+      request = JSON.parse((await ext.context.secrets.get(HANDOVER_KEY)) ?? "");
+    } catch {
+      return;
+    }
+    const port = this.port;
+    if (
+      !this.running ||
+      port === undefined ||
+      typeof request?.pid !== "number" ||
+      request.pid === process.pid
+    ) {
+      return;
+    }
+    const to =
+      typeof request.workspace === "string"
+        ? windowLabel(request.workspace)
+        : "another window";
+    this.yieldUntil = Date.now() + HANDOVER_GRACE_MS;
+    // This notice says where it went, so the next failed start here only logs
+    // that that window serves
+    this.toldOther = { pid: request.pid };
+    await this.stop();
+    const picked = await notify(
+      `The kdb MCP server is now served from the VS Code window '${to}', so agents reach the connections connected there.`,
+      MessageKind.INFO,
+      { logger },
+      SERVE_HERE,
+    );
+    if (picked === SERVE_HERE) {
+      await this.takeOver(port, to);
+    }
+  }
+
   // Codex and Claude Code need the port in their configs, which Copilot
-  // doesn't. The extension can't see whether an agent is set up (a Claude Code
-  // .mcp.json lives in the folder it's started from), so allowing access always
-  // offers the config. On a known port the wording says a config made before
-  // still works, so it doesn't read as needed every time. A start the user
-  // didn't ask for (load, folder opened, focus) on a known port says nothing.
-  private tellRunning(port: number, announce: boolean, known: boolean): void {
-    if (known && !announce) {
+  // doesn't. Their user-level config files say whether one is set up for this
+  // port, so allowing access offers a config only to agents that need one, and
+  // a config with an old token is reported whenever the server starts. A start
+  // the user didn't ask for (load, folder opened, focus) says nothing more on a
+  // port a config was offered for before, so Copilot users aren't asked each
+  // time.
+  private async tellRunning(
+    port: number,
+    announce: boolean,
+    known: boolean,
+  ): Promise<void> {
+    const configs = await findAgentConfigs(port, await this.getToken());
+    if (configs.some((config) => !config.currentToken)) {
+      return tellOldToken(port);
+    }
+    if (configs.length > 0 && announce) {
+      const generate = "Set up another agent";
+      const all =
+        new Set(configs.map((config) => config.agent)).size ===
+        Object.keys(AGENT_LABELS).length;
+      const picked = await notify(
+        `kdb MCP server is running on port ${port}, and an agent is already set up for it.`,
+        MessageKind.INFO,
+        { logger },
+        ...(all ? [] : [generate]),
+      );
+      if (picked === generate) {
+        await commands.executeCommand("kdb.mcp.generateConfig");
+      }
+      return;
+    }
+    if (configs.length > 0 || (known && !announce)) {
       return;
     }
     void markPortOffered(port);
-    const copy = "Generate MCP config";
-    void notify(
-      known
-        ? `kdb MCP server is running on port ${port}. Agents already set up for port ${port} can connect.`
-        : `kdb MCP server is running on port ${port}. To connect an AI agent, generate its config.`,
-      MessageKind.INFO,
-      { logger },
-      copy,
-    ).then((picked) => {
-      if (picked === copy) {
-        void commands.executeCommand("kdb.mcp.generateConfig");
-      }
-    });
-  }
-
-  // Copilot follows the provider, but Codex and Claude Code configs name the
-  // port
-  private async tellPortMoved(from: number, to: number): Promise<void> {
     const generate = "Generate MCP config";
     const picked = await notify(
-      `The kdb MCP server for this workspace moved from port ${from} to ${to}. Agent configs made for port ${from} need generating again. Copilot updates by itself.`,
+      `kdb MCP server is running on port ${port}. To connect an AI agent, generate its config.`,
       MessageKind.INFO,
       { logger },
       generate,
@@ -360,17 +473,15 @@ class KdbMcpServer implements Disposable {
       const path = new URL(req.url ?? "/", `http://${MCP_HOST}`).pathname;
 
       // Unauthenticated so a port probe never sends the token. It reveals the
-      // workspace name, a hash of the folder and the pid, not the path.
+      // window's folder name and the pid, not the path.
       if (path === "/health") {
         if (req.method !== "GET") {
           res.setHeader("Allow", "GET");
           return reply(res, 405, { error: "Method not allowed" });
         }
-        const key = workspaceKey();
         return reply(res, 200, {
           server: "kdb-mcp",
           workspace: workspaceName(),
-          keyHash: key === undefined ? undefined : keyHash(key),
           pid: process.pid,
         });
       }
@@ -517,6 +628,8 @@ export function registerMcpServer(context: ExtensionContext): void {
     context.secrets.onDidChange((event) => {
       if (event.key === TOKEN_KEY) {
         void kdbMcpServer.reloadToken();
+      } else if (event.key === HANDOVER_KEY) {
+        void kdbMcpServer.handOver();
       }
     }),
     workspace.onDidChangeConfiguration((event) => {
@@ -529,6 +642,14 @@ export function registerMcpServer(context: ExtensionContext): void {
           void kdbMcpServer.stop();
         }
       } else if (event.affectsConfiguration("kdb.mcp.port")) {
+        // Saving a port picked when the configured one was taken lands here
+        // too, with the server already on it
+        if (
+          kdbMcpServer.running &&
+          kdbMcpServer.currentPort === configuredPort()
+        ) {
+          return;
+        }
         // Also retries a start that failed because the port was taken
         void (kdbMcpServer.running
           ? kdbMcpServer.restart()

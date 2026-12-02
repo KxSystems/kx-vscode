@@ -78,7 +78,6 @@ describe("Commands", () => {
         "kdb.debugFile",
         "kdb.mcp.removeAllAccess",
         "kdb.mcp.generateConfig",
-        "kdb.mcp.showServers",
         "kdb.mcp.regenerateToken",
       ];
       const shown = palette.filter(

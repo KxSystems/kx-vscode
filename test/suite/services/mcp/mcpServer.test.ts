@@ -25,6 +25,7 @@ import {
   waitUntil,
 } from "./mcpTestHelpers";
 import { ext } from "../../../../src/extensionVariables";
+import * as agentConfigs from "../../../../src/services/mcp/agentConfigs";
 import * as mcpAccess from "../../../../src/services/mcp/mcpAccess";
 import * as mcpPorts from "../../../../src/services/mcp/mcpPorts";
 import * as mcpServer from "../../../../src/services/mcp/mcpServer";
@@ -39,7 +40,7 @@ describe("kdb MCP server", () => {
   let port: number;
   let reload: sinon.SinonStub;
   let notify: sinon.SinonStub;
-  let choose: sinon.SinonStub;
+  let save: sinon.SinonStub;
   let checkTimeouts: sinon.SinonStub;
 
   // Whether a notification with this text was shown
@@ -57,10 +58,12 @@ describe("kdb MCP server", () => {
     ext.serverProvider = { reload } as any;
     notify = sinon.stub(notifications, "notify").resolves(undefined);
     checkTimeouts = sinon.stub(qTimeout, "checkProcessTimeouts").resolves();
+    // The real agent config files aren't read
+    sinon.stub(agentConfigs, "findAgentConfigs").resolves([]);
     port = await freePort();
-    choose = sinon
-      .stub(mcpPorts, "choosePort")
-      .returns({ port, source: "default" });
+    sinon.stub(mcpPorts, "configuredPort").returns(port);
+    // The real user settings aren't written
+    save = sinon.stub(mcpPorts, "saveConfiguredPort").resolves();
     // start(true) rather than start(): the server remembers a Don't start
     // choice across tests, and only an explicit retry clears it
     assert.strictEqual(
@@ -270,13 +273,8 @@ describe("kdb MCP server", () => {
       sinon.stub(mcpPorts, "workspaceKey").returns(WORKSPACE);
     });
 
-    it("stays off when another window for this workspace holds the port", async () => {
-      const health = {
-        server: "kdb-mcp",
-        workspace: "sales",
-        keyHash: mcpPorts.keyHash(WORKSPACE),
-        pid: 1,
-      };
+    it("stays off and says multiple windows aren't supported when another window holds the port", async () => {
+      const health = { server: "kdb-mcp", workspace: "sales", pid: 1 };
       const other = await serveHttp((_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(health));
@@ -286,7 +284,10 @@ describe("kdb MCP server", () => {
         assert.strictEqual(await kdbMcpServer.start(true), false);
 
         assert.strictEqual(kdbMcpServer.running, false);
-        assert.ok(said(/already used by another VS Code window/));
+        assert.ok(
+          said(/already running in another VS Code window \('sales'\)/),
+        );
+        assert.ok(said(/One window serves it at a time/));
       } finally {
         await other.close();
       }
@@ -305,6 +306,7 @@ describe("kdb MCP server", () => {
 
         assert.strictEqual(kdbMcpServer.currentPort, next);
         assert.ok(ask.calledOnce);
+        assert.ok(save.calledOnceWithExactly(next));
         assert.ok(said(/is used by another program/));
       } finally {
         await other.close();
@@ -327,49 +329,13 @@ describe("kdb MCP server", () => {
       }
     });
 
-    it("does not move a port set in the workspace settings", async () => {
-      choose.returns({ port, source: "setting" });
-      const other = await serveHttp(
-        (_req, res) => res.writeHead(404).end(),
-        port,
-      );
-      const ask = sinon.stub(mcpPorts, "askForAnotherPort");
-
-      try {
-        assert.strictEqual(await kdbMcpServer.start(true), false);
-
-        assert.ok(ask.notCalled);
-        assert.ok(said(/sets kdb\.mcp\.port/));
-      } finally {
-        await other.close();
-      }
-    });
-
-    it("says so when a saved port has to move", async () => {
-      choose.returns({ port, source: "saved" });
-      const other = await serveHttp(
-        (_req, res) => res.writeHead(404).end(),
-        port,
-      );
-      const next = await freePort();
-      sinon.stub(mcpPorts, "askForAnotherPort").resolves(next);
-
-      try {
-        assert.strictEqual(await kdbMcpServer.start(true), true);
-
-        assert.ok(said(new RegExp(`moved from port ${port} to ${next}`)));
-      } finally {
-        await other.close();
-      }
-    });
-
     it("says the server is running once per window, with the agent config", async () => {
       await kdbMcpServer.stop();
       (kdbMcpServer as unknown as { toldRunning: boolean }).toldRunning = false;
 
       assert.strictEqual(await kdbMcpServer.start(true), true);
 
-      assert.ok(said(new RegExp(`is running on port ${port}\\.`)));
+      await waitUntil(() => said(new RegExp(`is running on port ${port}\\.`)));
     });
   });
 
@@ -499,10 +465,22 @@ describe("kdb MCP server", () => {
 
     it("restarts the server when kdb.mcp.port changes", async () => {
       const restart = sinon.spy(kdbMcpServer, "restart");
+      const next = await freePort();
+      (mcpPorts.configuredPort as sinon.SinonStub).returns(next);
 
       configListener(changed("kdb.mcp.port"));
 
       await waitUntil(() => restart.calledOnce && kdbMcpServer.running);
+      assert.strictEqual(kdbMcpServer.currentPort, next);
+    });
+
+    it("keeps running when kdb.mcp.port is saved as the port it's on", async () => {
+      const restart = sinon.spy(kdbMcpServer, "restart");
+
+      configListener(changed("kdb.mcp.port"));
+
+      assert.ok(restart.notCalled);
+      assert.strictEqual(kdbMcpServer.running, true);
     });
 
     it("starts the server when the workspace is trusted", async () => {

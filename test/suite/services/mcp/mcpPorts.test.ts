@@ -20,21 +20,10 @@ import { freePort, serveHttp } from "./mcpTestHelpers";
 import { ext } from "../../../../src/extensionVariables";
 import {
   askForAnotherPort,
-  choosePort,
-  claimName,
-  describePortHolder,
-  forgetPortClaim,
-  getPortClaims,
-  keyHash,
+  folderName,
   nextFreePort,
   probeHealth,
-  savePortClaim,
-  workspaceKey,
 } from "../../../../src/services/mcp/mcpPorts";
-
-// Keys for workspaces that aren't local folders, so their claims are kept
-const REMOTE_KEY = "untitled-claims-test:demo";
-const REMOTE_FORGET_KEY = "untitled-claims-test:forget";
 
 describe("MCP ports", () => {
   beforeEach(() => {
@@ -45,30 +34,16 @@ describe("MCP ports", () => {
     sinon.restore();
   });
 
-  describe("keyHash", () => {
-    it("is stable for the same key", () => {
-      assert.strictEqual(keyHash("file:///a"), keyHash("file:///a"));
-    });
-
-    it("differs between keys and does not contain the key", () => {
-      const hash = keyHash("file:///home/user/secret-project");
-
-      assert.notStrictEqual(hash, keyHash("file:///home/user/other"));
-      assert.match(hash, /^[0-9a-f]{64}$/);
-      assert.ok(!hash.includes("secret-project"));
-    });
-  });
-
-  describe("claimName", () => {
+  describe("folderName", () => {
     it("uses the .code-workspace file name without its extension", () => {
       assert.strictEqual(
-        claimName("file:///home/user/proj/team.code-workspace"),
+        folderName("file:///home/user/proj/team.code-workspace"),
         "team",
       );
     });
 
     it("uses the folder name for a folder key", () => {
-      assert.strictEqual(claimName("file:///home/user/proj"), "proj");
+      assert.strictEqual(folderName("file:///home/user/proj"), "proj");
     });
   });
 
@@ -82,7 +57,6 @@ describe("MCP ports", () => {
           JSON.stringify({
             server: "kdb-mcp",
             workspace: "team",
-            keyHash: "abc",
             pid: 1,
           }),
         );
@@ -91,7 +65,6 @@ describe("MCP ports", () => {
         const health = await probeHealth(server.port);
 
         assert.strictEqual(health?.server, "kdb-mcp");
-        assert.strictEqual(health?.keyHash, "abc");
         assert.strictEqual(authorization, undefined);
       } finally {
         await server.close();
@@ -119,18 +92,6 @@ describe("MCP ports", () => {
     });
   });
 
-  describe("choosePort", () => {
-    it("uses the port saved for this workspace", async function () {
-      const key = workspaceKey();
-      if (key === undefined) {
-        this.skip();
-      }
-      await savePortClaim(key!, 7601);
-
-      assert.deepStrictEqual(choosePort(), { port: 7601, source: "saved" });
-    });
-  });
-
   describe("nextFreePort", () => {
     // A port nothing is using, with the ten below it as the "taken" port
     async function freeBase(): Promise<number> {
@@ -141,15 +102,6 @@ describe("MCP ports", () => {
       const taken = await freeBase();
 
       assert.strictEqual(await nextFreePort(taken), taken + 10);
-    });
-
-    it("skips a port another workspace has claimed", async () => {
-      const taken = await freeBase();
-      await savePortClaim("vscode-remote://other/proj", taken + 10);
-
-      const port = await nextFreePort(taken);
-
-      assert.ok(port !== undefined && port > taken + 10);
     });
 
     it("skips a port that is already bound", async () => {
@@ -165,42 +117,6 @@ describe("MCP ports", () => {
 
     it("returns undefined when there is no room above the taken port", async () => {
       assert.strictEqual(await nextFreePort(65530), undefined);
-    });
-  });
-
-  describe("port claims", () => {
-    it("keeps a claim for a remote workspace", async () => {
-      await savePortClaim(REMOTE_KEY, 7470);
-
-      assert.strictEqual(getPortClaims()[REMOTE_KEY], 7470);
-    });
-
-    it("drops a claim for a local folder that no longer exists", async () => {
-      const gone = "file:///no/such/folder/for/claims-test.code-workspace";
-      await savePortClaim(gone, 7471);
-
-      assert.strictEqual(getPortClaims()[gone], undefined);
-    });
-
-    it("forgets a claim", async () => {
-      await savePortClaim(REMOTE_FORGET_KEY, 7472);
-
-      await forgetPortClaim(REMOTE_FORGET_KEY);
-
-      assert.strictEqual(getPortClaims()[REMOTE_FORGET_KEY], undefined);
-    });
-  });
-
-  describe("describePortHolder", () => {
-    it("names the workspace of another kdb MCP server", () => {
-      assert.strictEqual(
-        describePortHolder({ server: "kdb-mcp", workspace: "sales" }),
-        "the kdb MCP server for workspace 'sales'",
-      );
-    });
-
-    it("says another program when nothing identified itself", () => {
-      assert.strictEqual(describePortHolder(undefined), "another program");
     });
   });
 

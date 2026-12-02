@@ -5,7 +5,7 @@ description:
   How the kdb extension's MCP server lets AI agents in VS Code run q on the
   connections you allow.
 tags: [kdb, vscode, mcp, ai, agents, copilot]
-timestamp: 2026-11-27
+timestamp: 2026-12-02
 ---
 
 # MCP Server
@@ -129,47 +129,62 @@ keeps its access; changing its host or port, or removing it, clears access.
   may need reconnecting; in Claude Code, use `/mcp`.
 - Every request needs a bearer token, which is kept in VS Code's secret storage
   and shared by all windows. **KX: Regenerate MCP token** replaces it.
+- Keep the token secret: anything on your machine that has it can run q on your
+  allowed connections. Only paste a generated config where it belongs, in a
+  terminal or the agent's config file, never in an agent's chat, where it's sent
+  with the conversation and saved in its history. **KX: Generate MCP config**
+  puts the token on the clipboard, and clipboard history tools can keep it:
+  Windows clipboard history (Win+V) keeps it, and syncs it to your other devices
+  if clipboard sync is on. Clear the clipboard history after pasting, or turn it
+  off. The `claude mcp add` command is also saved in your shell history. If the
+  token may have leaked, run **KX: Regenerate MCP token**.
 
-### Ports
+### One window at a time
 
-Each workspace keeps its own port, so an agent config made for a workspace stays
-valid across sessions. A second window on a workspace that already runs the
-server doesn't take its port over: it leaves the server running and doesn't
-start its own.
+Connections belong to the window they're opened in, so only one window serves
+the MCP server at a time, on one port, and agents reach only that window's
+connections. MCP access is saved for every window, like the connections
+themselves.
 
-- The first time a workspace's server starts, it uses `kdb.mcp.port` (default
-  `7464`). The port is then saved for the workspace, on this machine only; it
-  never appears in `.vscode/settings.json`.
+- The first window to start the server serves it. Another window that tries says
+  the server is already running in that window, and offers **Serve from this
+  window**. It says so again whenever a different window is serving; while the
+  same one is, later attempts are only logged. That asks the serving window to
+  stop, and it says the server moved and offers the same button to move it back.
+  Agent configs keep working, since the port and token stay the same.
+- A window that isn't serving also tries again the next time it connects or is
+  focused, so it takes over once the serving window closes.
+- Copilot is told about the server in the window that serves it.
+
+### Port
+
+- The server listens on `kdb.mcp.port` (default `7464`), the same in every
+  window. It's a user (machine) setting; a workspace can't set its own.
+- If another program holds the port, a notification offers **Use port N**,
+  **Choose port…** or **Don't start**. Suggested ports start 10 above the taken
+  one, to stay clear of the ports next to it. The port you pick is saved in
+  `kdb.mcp.port`, and agent configs need generating again for it.
 - When you allow access and the server starts, a notification says which port
-  it's running on and offers **Generate MCP config**. Your token is the same in
-  every workspace, so a config made for a port keeps working for whichever
-  workspace's server uses it, for example one made with no folder open, before
-  you added a folder. Generate one only for an agent that isn't set up yet.
-- Starts you didn't ask for, such as VS Code opening or a folder being added,
-  are quiet unless the server is on a port it hasn't used before.
-- If the default is held by another workspace's saved port, or by another
-  program, a notification says what holds it and offers **Use port N**, **Choose
-  port…** or **Don't start**. Suggested ports start 10 above the taken one, to
-  stay clear of the ports next to it. The port you pick is saved.
-- If another window for the same workspace already serves on the port, this
-  window says so once and doesn't start. AI agents in this window may still
-  reach the other window's server, and then use its connections and access, not
-  this window's. It tries again the next time it connects or is focused, so a
-  window that dropped without closing (WSL or SSH) recovers once its port is
-  free.
-- **KX: Show MCP servers** lists each workspace and its saved port. You can copy
-  a config for any of them, or forget a port. Forget the port for another
-  workspace; a window can't forget the port it's using.
-- Setting `kdb.mcp.port` in the workspace's settings overrides the saved port.
-  If that port is taken, the server doesn't start, and you choose another in the
-  setting.
-- With no folder open, the port lasts for the session only.
+  it's running on and whether an agent is already set up for it. The extension
+  reads the Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`) and
+  Claude Desktop config files in your home directory, only to look for an entry
+  pointing at the port; it never changes them. If none is set up, the
+  notification offers **Generate MCP config**.
+- If an agent's config for the port has an old token, for example after **KX:
+  Regenerate MCP token**, a warning offers **Regenerate config** whenever the
+  server starts. It asks which agent to set up, marking the ones with the old
+  token, so you can pick the agent you use now. To stop the warning for an agent
+  you no longer use, remove the kdb entry from its config file.
+- Starts you didn't ask for, such as VS Code opening, are otherwise quiet unless
+  the server is on a port it hasn't used before.
+- Under WSL or SSH remote, the extension reads the remote's home directory, so
+  Claude Desktop running on your local machine isn't seen and is offered a
+  config as if it weren't set up.
 
-Agent configs are named after the port, not the folder: `kdb` on the default
-port 7464, `kdb-<port>` on any other. The token is the same in every workspace,
-so a config made for a port works for every folder served on it, and adding or
-switching folders doesn't need a new one. Changing a saved port tells you the
-agent configs need generating again.
+Agent configs are always named `kdb`, on any port, so an agent needs one entry
+whichever folder is open. Generating a config replaces an existing `kdb` entry,
+and any older entry for the port, such as one named after a folder or port by an
+earlier version.
 
 ### Copilot
 
@@ -187,7 +202,9 @@ for yourself.
 
 The command saves the server and token in `~/.claude.json` in your home
 directory, never in the project folder, so the token can't be committed by
-mistake. After **KX: Regenerate MCP token**, run the command again.
+mistake. After **KX: Regenerate MCP token**, run the command again. When Claude
+Code already has a `kdb` entry, or one for the port, the copied command removes
+it first, as `claude mcp add` won't replace an entry with the same name.
 
 ### Claude Desktop
 
@@ -209,7 +226,9 @@ app changes between versions.
 
 - Claude Desktop's config only starts local programs, so the entry runs
   [`mcp-remote`](https://github.com/geelen/mcp-remote) with `npx` to reach the
-  server. It needs Node.js on the machine running Claude Desktop.
+  server. It needs Node.js on the machine running Claude Desktop. The version is
+  pinned (`mcp-remote@0.16.6`), so a new npm release isn't fetched and run with
+  your token each time Claude Desktop starts.
 - The token is written into `claude_desktop_config.json`, in your user profile,
   so keep that file out of source control. After **KX: Regenerate MCP token**,
   generate it again and replace the entry.
