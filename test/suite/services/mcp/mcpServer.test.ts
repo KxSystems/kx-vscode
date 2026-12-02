@@ -274,10 +274,20 @@ describe("kdb MCP server", () => {
     });
 
     it("stays off and says multiple windows aren't supported when another window holds the port", async () => {
-      const health = { server: "kdb-mcp", workspace: "sales", pid: 1 };
-      const other = await serveHttp((_req, res) => {
+      const token = await kdbMcpServer.getToken();
+      const other = await serveHttp((req, res) => {
+        const challenge = new URL(req.url ?? "/", "http://x").searchParams.get(
+          "challenge",
+        )!;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(health));
+        res.end(
+          JSON.stringify({
+            server: "kdb-mcp",
+            workspace: "sales",
+            pid: 1,
+            proof: mcpPorts.healthProof(token, port, challenge),
+          }),
+        );
       }, port);
 
       try {

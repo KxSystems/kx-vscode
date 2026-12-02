@@ -41,6 +41,8 @@ import {
   askForAnotherPort,
   configuredPort,
   folderName,
+  healthProof,
+  isHealthChallenge,
   isKnownPort,
   MCP_HOST,
   markPortOffered,
@@ -73,6 +75,24 @@ async function tellOldToken(port: number): Promise<void> {
 }
 
 const TOKEN_KEY = "kdb.mcp.token";
+
+// A program that claims to be the kdb MCP server without knowing the token is
+// most likely another OS user's on a shared machine. Agents configured for the
+// port send it their token, which also works on this window's real server, so
+// say to replace it.
+async function tellImpostor(port: number): Promise<void> {
+  const regenerate = "Regenerate token";
+  const picked = await notify(
+    `Port ${port} is held by a program that claims to be the kdb MCP server but doesn't know its token. On a shared machine this may be another user's program. Agents set up for port ${port} send it their token and queries, so stop them, then regenerate the token and the agent configs.`,
+    MessageKind.WARNING,
+    { logger, telemetry: "MCP.UnprovenServer" },
+    regenerate,
+  );
+  if (picked === regenerate) {
+    await commands.executeCommand("kdb.mcp.regenerateToken");
+  }
+}
+
 // A window asking the serving window to stop so it can serve. SecretStorage is
 // the store whose change event reaches every window.
 const HANDOVER_KEY = "kdb.mcp.handover";
@@ -140,6 +160,13 @@ class KdbMcpServer implements Disposable {
       await ext.context.secrets.store(TOKEN_KEY, this.token);
     }
     return this.token;
+  }
+
+  // Probes with the token as stored now, so a token another window has just
+  // replaced still proves that window is serving
+  private async probe(port: number) {
+    const token = (await ext.context.secrets.get(TOKEN_KEY)) ?? this.token;
+    return probeHealth(port, token ?? (await this.getToken()));
   }
 
   async regenerateToken(): Promise<void> {
@@ -272,22 +299,33 @@ class KdbMcpServer implements Disposable {
         return false;
       }
 
-      const health = await probeHealth(port);
+      const probe = await this.probe(port);
       // Another VS Code window already serves. Only one window's connections
       // can be served, so leave it running; the next connect or focus here
       // tries again, and takes over once that window closes.
-      if (health && health.pid !== process.pid) {
+      if (probe.kind === "kdb" && probe.health.pid !== process.pid) {
+        const { health } = probe;
         this.notStarted = `the VS Code window '${health.workspace}' still serves on port ${port}`;
         this.tellOtherWindow(health.workspace, health.pid, port, announce);
         return false;
       }
 
-      notify(`MCP port ${port} is used by another program`, MessageKind.DEBUG, {
-        logger,
-      });
+      const unproven = probe.kind === "unproven";
+      notify(
+        unproven
+          ? `MCP port ${port} is held by a program that claims to be a kdb MCP server but doesn't know the token`
+          : `MCP port ${port} is used by another program`,
+        MessageKind.DEBUG,
+        { logger },
+      );
+      if (unproven) {
+        void tellImpostor(port);
+      }
       const next = await askForAnotherPort(
         port,
-        "is in use by another program",
+        unproven
+          ? "is held by a program that claims to be the kdb MCP server but can't prove it"
+          : "is in use by another program",
       );
       if (next === undefined) {
         this.declined = true;
@@ -360,8 +398,8 @@ class KdbMcpServer implements Disposable {
     // the notice blames the window that failed
     let stillServed = false;
     while (Date.now() < deadline) {
-      const health = await probeHealth(port);
-      stillServed = health !== undefined && health.pid !== process.pid;
+      const probe = await this.probe(port);
+      stillServed = probe.kind === "kdb" && probe.health.pid !== process.pid;
       if (!stillServed) {
         if (!hasAllowedConnection()) {
           this.notStarted = "no connection has MCP access allowed";
@@ -511,19 +549,25 @@ class KdbMcpServer implements Disposable {
       if (!isLocalOrigin(req.headers.origin)) {
         return reply(res, 403, { error: "Origin not allowed" });
       }
-      const path = new URL(req.url ?? "/", `http://${MCP_HOST}`).pathname;
+      const url = new URL(req.url ?? "/", `http://${MCP_HOST}`);
+      const path = url.pathname;
 
       // Unauthenticated so a port probe never sends the token. It reveals the
-      // window's folder name and the pid, not the path.
+      // window's folder name and the pid, not the path. A probe's challenge
+      // gets the proof that this server holds the token (see probeHealth).
       if (path === "/health") {
         if (req.method !== "GET") {
           res.setHeader("Allow", "GET");
           return reply(res, 405, { error: "Method not allowed" });
         }
+        const challenge = url.searchParams.get("challenge");
         return reply(res, 200, {
           server: "kdb-mcp",
           workspace: workspaceName(),
           pid: process.pid,
+          ...(isHealthChallenge(challenge) && this.token
+            ? { proof: healthProof(this.token, port, challenge) }
+            : {}),
         });
       }
 

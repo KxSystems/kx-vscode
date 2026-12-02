@@ -21,6 +21,7 @@ import { ext } from "../../../../src/extensionVariables";
 import {
   askForAnotherPort,
   folderName,
+  healthProof,
   nextFreePort,
   probeHealth,
 } from "../../../../src/services/mcp/mcpPorts";
@@ -48,24 +49,52 @@ describe("MCP ports", () => {
   });
 
   describe("probeHealth", () => {
-    it("reads a kdb MCP server's health without sending a token", async () => {
+    it("accepts a kdb MCP server that proves the token, without sending it", async () => {
       let authorization: string | undefined = "unset";
+      let url = "";
       const server = await serveHttp((req, res) => {
         authorization = req.headers.authorization;
+        url = req.url ?? "";
+        const challenge = new URL(url, "http://x").searchParams.get(
+          "challenge",
+        )!;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             server: "kdb-mcp",
             workspace: "team",
             pid: 1,
+            proof: healthProof("secret", server.port, challenge),
           }),
         );
       });
       try {
-        const health = await probeHealth(server.port);
+        const probe = await probeHealth(server.port, "secret");
 
-        assert.strictEqual(health?.server, "kdb-mcp");
+        assert.strictEqual(probe.kind, "kdb");
         assert.strictEqual(authorization, undefined);
+        assert.ok(!url.includes("secret"));
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("says unproven when a kdb MCP server can't prove the token", async () => {
+      const server = await serveHttp((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            server: "kdb-mcp",
+            workspace: "team",
+            pid: 1,
+            proof: healthProof("other-token", server.port, "0".repeat(64)),
+          }),
+        );
+      });
+      try {
+        const probe = await probeHealth(server.port, "secret");
+
+        assert.strictEqual(probe.kind, "unproven");
       } finally {
         await server.close();
       }
@@ -77,7 +106,10 @@ describe("MCP ports", () => {
         res.end("<html>not mcp</html>");
       });
       try {
-        assert.strictEqual(await probeHealth(server.port), undefined);
+        assert.strictEqual(
+          (await probeHealth(server.port, "secret")).kind,
+          "other",
+        );
       } finally {
         await server.close();
       }
@@ -88,7 +120,7 @@ describe("MCP ports", () => {
       const port = server.port;
       await server.close();
 
-      assert.strictEqual(await probeHealth(port), undefined);
+      assert.strictEqual((await probeHealth(port, "secret")).kind, "other");
     });
   });
 
