@@ -19,7 +19,7 @@ timestamp: 2026-11-26
 | KX: Export Connections                            | KX: New Workbook (SQL)                             | KX: Focus on Help and Feedback view |
 | KX: Debug File                                    | KX: New Query                                      | KX: Focus on KDB Results view       |
 | KX: Regenerate MCP token                          | KX: Convert datasources to queries                 |                                     |
-| KX: Remove MCP access from all connections        | KX: Generate MCP config                            | KX: Show MCP servers                |
+| KX: Remove MCP access from all connections        | KX: Generate MCP config                            |                                     |
 | KX: Set Notebook Row Limit (not used by the REPL) | KX: Show First or Last Rows (not used by the REPL) |                                     |
 
 ## Keybindings
@@ -119,7 +119,7 @@ run.
 | [kdb.mcp.enabled](mcp-server.md)                   | application         | `boolean` | `true`        |
 | [kdb.mcp.maxOutputChars](mcp-server.md)            | application         | `number`  | `20000`       |
 | [kdb.mcp.queryTimeoutSeconds](mcp-server.md)       | application         | `number`  | `60`          |
-| [kdb.mcp.port](mcp-server.md)                      | window              | `number`  | `7464`        |
+| [kdb.mcp.port](mcp-server.md)                      | machine             | `number`  | `7464`        |
 | kdb.notebookRowLimit                               | machine-overridable | `number`  | `100`         |
 | kdb.notebookRowLimitFrom                           | machine-overridable | `string`  | `"first"`     |
 | [kdb.qHomeDirectoryWorkspace](q-home-directory.md) | resource            | `string`  | `""`          |
@@ -177,6 +177,7 @@ whole file run.
 | MCP.RemoveAllAccess               |              | src/commands/mcpCommand.ts               |
 | MCP.GenerateConfig                |              | src/commands/mcpCommand.ts               |
 | MCP.RegenerateToken               |              | src/commands/mcpCommand.ts               |
+| MCP.TakeOver                      |              | src/services/mcp/mcpServer.ts            |
 | ¦                                 |              |                                          |
 | Connection.Create.kdb             |              | src/commands/serverCommand.ts            |
 | Connection.Edit.kdb               |              | src/commands/serverCommand.ts            |

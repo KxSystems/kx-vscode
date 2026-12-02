@@ -16,20 +16,17 @@ import { env, window, workspace } from "vscode";
 import { ext } from "../extensionVariables";
 import { KdbNode } from "../services/kdbTreeProvider";
 import {
+  AgentId,
+  agentsWithEntry,
+  findAgentConfigs,
+} from "../services/mcp/agentConfigs";
+import {
   EXPLAINED_KEY,
   isMcpEnabled,
   removeAllMcpAccess,
   setMcpAccess,
 } from "../services/mcp/mcpAccess";
-import {
-  claimName,
-  DEFAULT_MCP_PORT,
-  forgetPortClaim,
-  getPortClaims,
-  markPortOffered,
-  MCP_HOST,
-  workspaceKey,
-} from "../services/mcp/mcpPorts";
+import { markPortOffered, MCP_HOST } from "../services/mcp/mcpPorts";
 import {
   kdbMcpServer,
   startMcpServerIfNeeded,
@@ -44,13 +41,26 @@ const logger = "mcpCommand";
 // are refused until they're generated again
 export async function regenerateMcpToken(): Promise<void> {
   await kdbMcpServer.regenerateToken();
-  const generate = "Generate MCP config";
+  // Only the window serving the server knows its port is in use, so only it
+  // can say which agents now have an old token
+  const port = kdbMcpServer.running ? kdbMcpServer.currentPort : undefined;
+  // Configs are read after the new token is saved, so every one counts as old
+  const stale =
+    port === undefined
+      ? []
+      : await findAgentConfigs(port, await kdbMcpServer.getToken());
+  const generate =
+    stale.length > 0 ? "Regenerate config" : "Generate MCP config";
   const picked = await notify(
-    "A new kdb MCP token was generated, and the old one no longer works. Agents set up with Generate MCP config need their config generated again.",
+    stale.length > 0
+      ? `A new kdb MCP token was generated, and the old one no longer works. An agent is set up for port ${port} with the old token, so regenerate the config for the agent you use to connect it again.`
+      : "A new kdb MCP token was generated, and the old one no longer works. Agents set up with Generate MCP config need their config generated again.",
     MessageKind.INFO,
     { logger, telemetry: "MCP.RegenerateToken" },
     generate,
   );
+  // Always asks which agent: the stale config may belong to an agent the user
+  // no longer uses, and the picker marks the ones with the old token
   if (picked === generate) {
     await generateMcpConfig();
   }
@@ -145,21 +155,21 @@ export async function removeAllMcpAccessCommand(): Promise<void> {
   });
 }
 
-// The agent-side server name follows the port, not the folder: every
-// workspace shares the token, so a config made for a port works for whichever
-// workspace serves on it. One window on the default port needs one entry,
-// named kdb, however many folders it opens.
-export function mcpServerName(port: number): string {
-  return port === DEFAULT_MCP_PORT ? "kdb" : `kdb-${port}`;
-}
+// One fixed name for the agent-side entry: only one window serves at a time,
+// so an agent needs one entry, whatever folder is open or none
+export const MCP_SERVER_NAME = "kdb";
+
+// Pinned, so Claude Desktop doesn't fetch and run whatever is newest on npm,
+// with the token in its environment, each time it starts. Bump it on purpose.
+const MCP_REMOTE = "mcp-remote@0.16.6";
 
 export async function generateMcpConfig(): Promise<void> {
   if (reportIfMcpOff()) {
     return;
   }
 
-  // Only hand out the port this window is listening on: guessing the setting
-  // could point the agent at another window's server, which shares the token
+  // Only the window serving the server hands out a config, so the port is
+  // one a server is listening on
   const port = kdbMcpServer.currentPort;
   if (!kdbMcpServer.running || port === undefined) {
     notify(
@@ -176,12 +186,41 @@ export async function generateMcpConfig(): Promise<void> {
 // Every config has the token written in, applies to every project, and goes
 // only into files in the user's home directory, never a project folder.
 async function copyMcpConfig(port: number, token: string): Promise<void> {
-  const name = mcpServerName(port);
+  const name = MCP_SERVER_NAME;
+  // Entries already set up for this port are replaced, not added beside, and
+  // so is an entry named kdb for another port: claude mcp add refuses a name
+  // that exists, and an older entry may have another name
+  const existing = await findAgentConfigs(port, token);
+  const named = await agentsWithEntry(name);
+  const namesFor = (agent: AgentId) => [
+    ...new Set([
+      ...existing
+        .filter((config) => config.agent === agent)
+        .map((config) => config.name),
+      ...(named.has(agent) ? [name] : []),
+    ]),
+  ];
   const url = `http://${MCP_HOST}:${port}/mcp`;
   const bearer = `Bearer ${token}`;
   // User scope: stored in ~/.claude.json, never in the project folder, so the
   // token can't be committed, and seen in every project
   const claudeAdd = `claude mcp add --scope user --transport http ${name} ${url} --header "Authorization: ${bearer}"`;
+  // Only plain names go into the command, so nothing read from a config file
+  // reaches the shell unchecked; any other is left for the user to remove
+  const [removable, unremovable] = partition(namesFor("claude"), isPlainName);
+  // ; rather than && so it runs in PowerShell 5 as well as POSIX shells
+  const claudeCommand = [
+    ...removable.map((old) => `claude mcp remove --scope user ${old}`),
+    claudeAdd,
+  ].join("; ");
+  const claudeRemoved =
+    removable.length > 0
+      ? ", which removes the kdb entry Claude Code already has first"
+      : "";
+  const claudeLeft =
+    unremovable.length > 0
+      ? ` It doesn't remove ${unremovable.map((old) => `'${old}'`).join(" and ")}, which also ${unremovable.length > 1 ? "point" : "points"} at port ${port}: remove ${unremovable.length > 1 ? "them" : "it"} from mcpServers in ~/.claude.json yourself.`
+      : "";
   // tool_timeout_sec outlasts the extension's own deadline, which Codex's
   // default of 60 seconds would cut short
   const codexToml = (...lines: string[]) =>
@@ -203,7 +242,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
           command: "npx",
           args: [
             "-y",
-            "mcp-remote",
+            MCP_REMOTE,
             url,
             "--allow-http",
             "--transport",
@@ -219,44 +258,64 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
     2,
   );
 
-  const agent = await window.showQuickPick(
-    [
-      {
-        label: "Claude Code",
-        description: "Copies a claude mcp add command to run in a terminal",
-        agent: "claude" as const,
-      },
-      {
-        label: "Claude Desktop",
-        description: "Copies an entry for claude_desktop_config.json",
-        agent: "desktop" as const,
-      },
-      {
-        label: "Codex",
-        description: "Copies an entry for ~/.codex/config.toml",
-        agent: "codex" as const,
-      },
-    ],
-    { title: "Generate MCP config", placeHolder: "Which agent?" },
-  );
+  const status = (agent: AgentId) => {
+    const found = existing.filter((config) => config.agent === agent);
+    if (found.length === 0) {
+      return "";
+    }
+    return found.every((config) => config.currentToken)
+      ? ` · set up for port ${port}`
+      : " · old token, regenerate";
+  };
+  const choices = [
+    {
+      label: "Claude Code",
+      description: `Copies a claude mcp add command to run in a terminal${status("claude")}`,
+      agent: "claude" as const,
+    },
+    {
+      label: "Claude Desktop",
+      description: `Copies an entry for claude_desktop_config.json${status("desktop")}`,
+      agent: "desktop" as const,
+    },
+    {
+      label: "Codex",
+      description: `Copies an entry for ~/.codex/config.toml${status("codex")}`,
+      agent: "codex" as const,
+    },
+  ];
+  const agent = await window.showQuickPick(choices, {
+    title: "Generate MCP config",
+    placeHolder: "Which agent?",
+  });
   if (!agent) {
     return;
   }
 
+  // Says which entry to swap the copied one for
+  const replacing = (agent: AgentId, where: string) => {
+    const names = namesFor(agent);
+    return names.length === 0
+      ? undefined
+      : `Replace the ${names.join(" and ")} ${names.length > 1 ? "entries" : "entry"} in ${where} with it`;
+  };
+  const desktopReplace = replacing("desktop", "mcpServers in that file");
+  const codexReplace = replacing("codex", "that file");
+
   const configs = {
     claude: {
-      text: claudeAdd,
-      copied: `Copied a claude mcp add command. Run it in any terminal to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.`,
+      text: claudeCommand,
+      copied: `Copied a claude mcp add command${claudeRemoved}. Run it in any terminal to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
     },
     desktop: {
       text: desktopJson,
-      copied: `Copied an entry for claude_desktop_config.json. Add it to mcpServers in that file to add the kdb MCP server to Claude Desktop, then quit and reopen Claude Desktop. It needs Node.js, and contains your MCP token, so keep that file out of source control.`,
+      copied: `Copied an entry for claude_desktop_config.json. ${desktopReplace ?? "Add it to mcpServers in that file to add the kdb MCP server to Claude Desktop"}, then quit and reopen Claude Desktop. It needs Node.js, and contains your MCP token, so keep that file out of source control.`,
     },
     codex: {
       text: codexToml(
         `http_headers = { Authorization = ${JSON.stringify(bearer)} }`,
       ),
-      copied: `Copied an entry for ~/.codex/config.toml. Paste it into that file to add the kdb MCP server to Codex, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
+      copied: `Copied an entry for ~/.codex/config.toml. ${codexReplace ?? "Paste it into that file to add the kdb MCP server to Codex"}, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
     },
   };
   const picked = configs[agent.agent];
@@ -269,64 +328,12 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   });
 }
 
-// Lists the port each workspace has saved, with a config to copy or the port
-// to forget. Config for another workspace works without its server running:
-// it's the same token, on the port that workspace keeps.
-export async function showMcpServers(): Promise<void> {
-  const claims = Object.entries(getPortClaims());
-  if (claims.length === 0) {
-    notify(
-      "No workspace has a kdb MCP server port saved yet. A port is saved the first time a workspace's server starts.",
-      MessageKind.INFO,
-      { logger },
-    );
-    return;
-  }
+// A name the shell passes through as is, in POSIX shells and PowerShell, and
+// not read as an option: letters, digits, _ . and -, not starting with -
+function isPlainName(name: string): boolean {
+  return /^\w[\w.-]*$/.test(name);
+}
 
-  const current = workspaceKey();
-  const server = await window.showQuickPick(
-    claims.map(([key, port]) => ({
-      label: claimName(key),
-      description: `port ${port}${key === current ? " · this window" : ""}`,
-      key,
-      port,
-    })),
-    { title: "kdb MCP servers", placeHolder: "Which workspace?" },
-  );
-  if (!server) {
-    return;
-  }
-
-  const action = await window.showQuickPick(
-    [
-      { label: "Generate MCP config", action: "copy" as const },
-      {
-        label: "Forget port",
-        description: "the next start picks a port again",
-        action: "forget" as const,
-      },
-    ],
-    { title: `kdb MCP server: ${server.label}` },
-  );
-  if (!action) {
-    return;
-  }
-
-  if (action.action === "copy") {
-    await copyMcpConfig(server.port, await kdbMcpServer.getToken());
-    return;
-  }
-  // This window's own port is in use, so it stays saved
-  if (server.key === current) {
-    notify(
-      "This window is using that port, so it can't be forgotten here. Open the other workspace to forget it.",
-      MessageKind.INFO,
-      { logger },
-    );
-    return;
-  }
-  await forgetPortClaim(server.key);
-  notify(`Forgot the MCP port for ${server.label}`, MessageKind.INFO, {
-    logger,
-  });
+function partition<T>(items: T[], test: (item: T) => boolean): [T[], T[]] {
+  return [items.filter(test), items.filter((item) => !test(item))];
 }

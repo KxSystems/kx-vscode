@@ -18,35 +18,26 @@ import * as vscode from "vscode";
 import {
   allowMcpAccess,
   generateMcpConfig,
-  mcpServerName,
   regenerateMcpToken,
   removeAllMcpAccessCommand,
   removeMcpAccess,
-  showMcpServers,
 } from "../../../src/commands/mcpCommand";
 import { ext } from "../../../src/extensionVariables";
+import * as agentConfigs from "../../../src/services/mcp/agentConfigs";
 import * as mcpAccess from "../../../src/services/mcp/mcpAccess";
-import * as mcpPorts from "../../../src/services/mcp/mcpPorts";
 import { kdbMcpServer } from "../../../src/services/mcp/mcpServer";
 import * as notifications from "../../../src/utils/notifications";
 import { fakeContext } from "../services/mcp/fakeContext";
 import { kdbNode, LOCAL_NODE_LABEL } from "../services/mcp/mcpTestHelpers";
-
-// Quick pick answers in the order the command asks for them
-function answerNext(
-  pick: sinon.SinonStub,
-  ...answers: Array<(items: any[]) => unknown>
-): void {
-  answers.forEach((answer, index) => {
-    pick.onCall(index).callsFake(async (items: any) => answer(await items));
-  });
-}
 
 describe("MCP commands", () => {
   let reload: sinon.SinonStub;
   let notify: sinon.SinonStub;
 
   beforeEach(() => {
+    // The real agent config files aren't read
+    sinon.stub(agentConfigs, "findAgentConfigs").resolves([]);
+    sinon.stub(agentConfigs, "agentsWithEntry").resolves(new Set());
     ext.context = fakeContext();
     ext.connectionsList.length = 0;
     ext.connectedConnectionList.length = 0;
@@ -172,16 +163,6 @@ describe("MCP commands", () => {
     });
   });
 
-  describe("mcpServerName", () => {
-    it("is kdb on the default port", () => {
-      assert.strictEqual(mcpServerName(7464), "kdb");
-    });
-
-    it("names any other port", () => {
-      assert.strictEqual(mcpServerName(7500), "kdb-7500");
-    });
-  });
-
   describe("generateMcpConfig", () => {
     it("sets tool_timeout_sec in the Codex config", async () => {
       sinon.stub(kdbMcpServer, "running").get(() => true);
@@ -200,8 +181,7 @@ describe("MCP commands", () => {
       await generateMcpConfig();
 
       const toml = await vscode.env.clipboard.readText();
-      // kdb on the default port, kdb-<port> on any other
-      assert.match(toml, /^\[mcp_servers\.kdb(-.+)?\]$/m);
+      assert.match(toml, /^\[mcp_servers\.kdb\]$/m);
       assert.match(toml, /^tool_timeout_sec = 72$/m);
     });
 
@@ -229,7 +209,7 @@ describe("MCP commands", () => {
       assert.strictEqual(entry.command, "npx");
       assert.deepStrictEqual(entry.args.slice(0, 3), [
         "-y",
-        "mcp-remote",
+        "mcp-remote@0.16.6",
         "http://127.0.0.1:7464/mcp",
       ]);
       // No space in the header arg, which Claude Desktop on Windows breaks;
@@ -240,7 +220,8 @@ describe("MCP commands", () => {
       assert.deepStrictEqual(entry.env, {
         KDB_MCP_AUTH: "Bearer secret-token",
       });
-      assert.match(notify.lastCall.args[0], /config file in Claude Desktop/);
+      assert.match(notify.lastCall.args[0], /claude_desktop_config\.json/);
+      assert.match(notify.lastCall.args[0], /quit and reopen Claude Desktop/);
     });
 
     it("asks the user to allow and connect when the server isn't running", async () => {
@@ -264,74 +245,27 @@ describe("MCP commands", () => {
     });
   });
 
-  describe("showMcpServers", () => {
-    it("says so when no workspace has a saved port", async () => {
-      sinon.stub(mcpPorts, "getPortClaims").returns({});
-      const pick = sinon.stub(vscode.window, "showQuickPick");
-
-      await showMcpServers();
-
-      assert.ok(pick.notCalled);
-      assert.match(notify.firstCall.args[0], /No workspace has/);
-    });
-
-    it("forgets the saved port of another workspace", async () => {
-      const other = "file:///home/me/other.code-workspace";
-      sinon
-        .stub(mcpPorts, "workspaceKey")
-        .returns("file:///home/me/this.code-workspace");
-      sinon.stub(mcpPorts, "getPortClaims").returns({ [other]: 7500 });
-      const forget = sinon.stub(mcpPorts, "forgetPortClaim").resolves();
-      const pick = sinon.stub(vscode.window, "showQuickPick");
-      answerNext(
-        pick,
-        (items) => items[0],
-        () => ({ label: "Forget port", action: "forget" }),
-      );
-
-      await showMcpServers();
-
-      assert.ok(forget.calledOnceWithExactly(other));
-    });
-
-    it("keeps the port this window is using", async () => {
-      const here = "file:///home/me/this.code-workspace";
-      sinon.stub(mcpPorts, "workspaceKey").returns(here);
-      sinon.stub(mcpPorts, "getPortClaims").returns({ [here]: 7500 });
-      const forget = sinon.stub(mcpPorts, "forgetPortClaim").resolves();
-      const pick = sinon.stub(vscode.window, "showQuickPick");
-      answerNext(
-        pick,
-        (items) => items[0],
-        () => ({ label: "Forget port", action: "forget" }),
-      );
-
-      await showMcpServers();
-
-      assert.ok(forget.notCalled);
-      assert.match(notify.lastCall.args[0], /can't be forgotten here/);
-    });
-
-    it("copies a Claude Code config for another workspace's port", async () => {
-      sinon
-        .stub(mcpPorts, "getPortClaims")
-        .returns({ "file:///home/me/other.code-workspace": 7500 });
+  describe("generateMcpConfig on another port", () => {
+    it("names the Claude Code entry kdb and replaces an existing kdb entry", async () => {
+      sinon.stub(kdbMcpServer, "running").get(() => true);
+      sinon.stub(kdbMcpServer, "currentPort").get(() => 7500);
       sinon.stub(kdbMcpServer, "getToken").resolves("secret-token");
-      const pick = sinon.stub(vscode.window, "showQuickPick");
-      answerNext(
-        pick,
-        (items) => items[0],
-        () => ({ label: "Generate MCP config", action: "copy" }),
-        (items) => items.find((item) => item.agent === "claude"),
+      (agentConfigs.agentsWithEntry as sinon.SinonStub).resolves(
+        new Set(["claude"]),
       );
+      sinon
+        .stub(vscode.window, "showQuickPick")
+        .callsFake(async (items: any) =>
+          (await items).find((item: any) => item.label === "Claude Code"),
+        );
+      await vscode.env.clipboard.writeText("");
 
-      await showMcpServers();
+      await generateMcpConfig();
 
       const copied = await vscode.env.clipboard.readText();
-      // Added for every project, named after the port
       assert.ok(
         copied.startsWith(
-          "claude mcp add --scope user --transport http kdb-7500 ",
+          "claude mcp remove --scope user kdb; claude mcp add --scope user --transport http kdb ",
         ),
       );
       assert.ok(copied.includes("http://127.0.0.1:7500/mcp"));

@@ -41,20 +41,6 @@ function getAccessMap(): AccessMap {
   return map;
 }
 
-// Entries saved by an earlier read-only build hold a mode string rather than
-// true. They are dropped, and the first-allow confirmation is shown again, so
-// the access they gave is not carried over as full access.
-export async function purgeLegacyMcpAccess(): Promise<void> {
-  const stored =
-    ext.context?.globalState?.get<Record<string, unknown>>(ACCESS_KEY);
-  if (!stored || Object.values(stored).every((value) => value === true)) {
-    return;
-  }
-  await ext.context.globalState.update(ACCESS_KEY, getAccessMap());
-  await ext.context.globalState.update(EXPLAINED_KEY, undefined);
-  updateMcpContext();
-}
-
 export function isMcpAllowed(label: string): boolean {
   return Object.prototype.hasOwnProperty.call(getAccessMap(), label);
 }

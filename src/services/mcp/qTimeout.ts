@@ -81,7 +81,7 @@ async function readProcessTimeout(
 // the limit and TIMEOUT_GRACE_MS after it
 const STOP_TOLERANCE_MS = 500;
 
-export type ProcessStop = { timedOut: boolean; message: string };
+type ProcessStop = { timedOut: boolean; message: string };
 
 // Explains a 'stop from q, so the agent isn't left with a bare error. q also
 // returns 'stop for an interrupt or from application code, so it's called a

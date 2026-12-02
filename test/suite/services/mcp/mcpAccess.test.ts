@@ -16,14 +16,11 @@ import * as sinon from "sinon";
 import * as vscode from "vscode";
 
 import { fakeContext } from "./fakeContext";
-import { ACCESS_KEY } from "./mcpTestHelpers";
 import { ext } from "../../../../src/extensionVariables";
 import {
-  EXPLAINED_KEY,
   getMcpAllowedLabels,
   isMcpAllowed,
   isMcpEnabled,
-  purgeLegacyMcpAccess,
   setMcpAccess,
   updateMcpAccessOnEdit,
   updateMcpContext,
@@ -64,30 +61,6 @@ describe("MCP access", () => {
     await setMcpAccess("local-q", true);
 
     assert.strictEqual(update.called, false);
-  });
-
-  it("drops legacy read-only entries and asks for confirmation again", async () => {
-    await ext.context.globalState.update(ACCESS_KEY, {
-      "local-q": true,
-      old: "read",
-    });
-    await ext.context.globalState.update(EXPLAINED_KEY, true);
-
-    await purgeLegacyMcpAccess();
-
-    assert.strictEqual(isMcpAllowed("local-q"), true);
-    assert.strictEqual(isMcpAllowed("old"), false);
-    assert.strictEqual(ext.context.globalState.get(EXPLAINED_KEY), undefined);
-  });
-
-  it("leaves access alone when no legacy entries exist", async () => {
-    await setMcpAccess("local-q", true);
-    await ext.context.globalState.update(EXPLAINED_KEY, true);
-
-    await purgeLegacyMcpAccess();
-
-    assert.strictEqual(isMcpAllowed("local-q"), true);
-    assert.strictEqual(ext.context.globalState.get(EXPLAINED_KEY), true);
   });
 
   describe("updateMcpAccessOnEdit", () => {
