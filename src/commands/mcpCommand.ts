@@ -11,14 +11,19 @@
  * specific language governing permissions and limitations under the License.
  */
 
-import { env, window, workspace } from "vscode";
+import { execFile } from "child_process";
+import { existsSync, statSync } from "fs";
+import { delimiter, join } from "path";
+import { env, extensions, Uri, window, workspace } from "vscode";
 
 import { ext } from "../extensionVariables";
 import { KdbNode } from "../services/kdbTreeProvider";
 import {
   AgentId,
   agentsWithEntry,
+  codexFile,
   findAgentConfigs,
+  MCP_SERVER_NAME,
 } from "../services/mcp/agentConfigs";
 import {
   EXPLAINED_KEY,
@@ -155,10 +160,6 @@ export async function removeAllMcpAccessCommand(): Promise<void> {
   });
 }
 
-// One fixed name for the agent-side entry: only one window serves at a time,
-// so an agent needs one entry, whatever folder is open or none
-export const MCP_SERVER_NAME = "kdb";
-
 // Pinned, so Claude Desktop doesn't fetch and run whatever is newest on npm,
 // with the token in its environment, each time it starts. Bump it on purpose.
 const MCP_REMOTE = "mcp-remote@0.16.6";
@@ -188,7 +189,7 @@ export async function generateMcpConfig(): Promise<void> {
 async function copyMcpConfig(port: number, token: string): Promise<void> {
   const name = MCP_SERVER_NAME;
   // Entries already set up for this port are replaced, not added beside, and
-  // so is an entry named kdb for another port: claude mcp add refuses a name
+  // so is an entry named kdb-vscode for another port: claude mcp add refuses a name
   // that exists, and an older entry may have another name
   const existing = await findAgentConfigs(port, token);
   const named = await agentsWithEntry(name);
@@ -215,7 +216,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   ].join("; ");
   const claudeRemoved =
     removable.length > 0
-      ? ", which removes the kdb entry Claude Code already has first"
+      ? ", which removes the kdb-vscode entry Claude Code already has first"
       : "";
   const claudeLeft =
     unremovable.length > 0
@@ -267,10 +268,11 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
       ? ` · set up for port ${port}`
       : " · old token, regenerate";
   };
+  const claude = findClaude();
   const choices = [
     {
       label: "Claude Code",
-      description: `Copies a claude mcp add command to run in a terminal${status("claude")}`,
+      description: `CLI or VS Code extension · ${claude ? "adds the server for you" : "copies a claude mcp add command to run in a terminal"}${status("claude")}`,
       agent: "claude" as const,
     },
     {
@@ -280,7 +282,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
     },
     {
       label: "Codex",
-      description: `Copies an entry for ~/.codex/config.toml${status("codex")}`,
+      description: `CLI, VS Code extension or app · copies an entry for ~/.codex/config.toml${status("codex")}`,
       agent: "codex" as const,
     },
   ];
@@ -305,27 +307,191 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   const configs = {
     claude: {
       text: claudeCommand,
-      copied: `Copied a claude mcp add command${claudeRemoved}. Run it in any terminal to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
+      ready: "A claude mcp add command for Claude Code is ready.",
+      copied: `Copied a claude mcp add command${claudeRemoved}. Run it in a terminal where claude is installed to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
     },
     desktop: {
       text: desktopJson,
+      ready:
+        "An entry for Claude Desktop's claude_desktop_config.json is ready.",
       copied: `Copied an entry for claude_desktop_config.json. ${desktopReplace ?? "Add it to mcpServers in that file to add the kdb MCP server to Claude Desktop"}, then quit and reopen Claude Desktop. It needs Node.js, and contains your MCP token, so keep that file out of source control.`,
     },
     codex: {
       text: codexToml(
         `http_headers = { Authorization = ${JSON.stringify(bearer)} }`,
       ),
+      ready: "An entry for Codex's ~/.codex/config.toml is ready.",
       copied: `Copied an entry for ~/.codex/config.toml. ${codexReplace ?? "Paste it into that file to add the kdb MCP server to Codex"}, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
     },
   };
   const picked = configs[agent.agent];
 
-  await env.clipboard.writeText(picked.text);
   await markPortOffered(port);
-  notify(picked.copied, MessageKind.INFO, {
-    logger,
-    telemetry: "MCP.GenerateConfig",
+  // Copied only when asked, so whatever the user has on the clipboard isn't
+  // overwritten by choosing an agent
+  const copy = "Copy";
+  const copyIt = async () => {
+    await env.clipboard.writeText(picked.text);
+    notify(picked.copied, MessageKind.INFO, {
+      logger,
+      telemetry: "MCP.GenerateConfig",
+      properties: { agent: agent.agent, method: "copy" },
+    });
+  };
+
+  if (agent.agent === "claude" && claude) {
+    const add = "Add to Claude Code";
+    const action = await notify(
+      `Add the kdb MCP server to Claude Code for all projects? This works for the CLI and the VS Code extension. Or copy the claude mcp add command, which contains your MCP token, to run it yourself.`,
+      MessageKind.INFO,
+      {},
+      add,
+      copy,
+    );
+    if (action === copy) {
+      return copyIt();
+    }
+    if (action !== add) {
+      return;
+    }
+    const error = await addToClaudeCode(claude, removable, [
+      "mcp",
+      "add",
+      "--scope",
+      "user",
+      "--transport",
+      "http",
+      name,
+      url,
+      "--header",
+      `Authorization: ${bearer}`,
+    ]);
+    if (error === undefined) {
+      notify(
+        `Added the kdb MCP server to Claude Code for all projects${removable.length > 0 ? ", replacing the kdb entry it already had" : ""}. Start a new conversation in Claude Code, or run /mcp, to use it. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
+        MessageKind.INFO,
+        {
+          logger,
+          telemetry: "MCP.GenerateConfig",
+          properties: { agent: "claude", method: "add" },
+        },
+      );
+      return;
+    }
+    // The token is never shown, even if claude echoes it back
+    const reason = error.split(token).join("***");
+    const retry = await notify(
+      `Couldn't add the kdb MCP server to Claude Code: ${reason}. Copy the claude mcp add command to run it yourself.`,
+      MessageKind.ERROR,
+      { logger },
+      copy,
+    );
+    if (retry === copy) {
+      return copyIt();
+    }
+    return;
+  }
+
+  const open = "Copy and open config.toml";
+  const action = await notify(
+    `${picked.ready} It contains your MCP token.`,
+    MessageKind.INFO,
+    {},
+    copy,
+    ...(agent.agent === "codex" ? [open] : []),
+  );
+  if (action === copy) {
+    return copyIt();
+  }
+  if (action === open) {
+    await copyIt();
+    await openCodexConfig();
+  }
+}
+
+// Opens ~/.codex/config.toml to paste into, or, when it doesn't exist yet, a
+// new file that saves there
+async function openCodexConfig(): Promise<void> {
+  const path = codexFile();
+  const uri = isFile(path)
+    ? Uri.file(path)
+    : Uri.file(path).with({ scheme: "untitled" });
+  try {
+    await window.showTextDocument(await workspace.openTextDocument(uri));
+  } catch (error) {
+    notify(
+      `Couldn't open ${path}: ${error instanceof Error ? error.message : error}`,
+      MessageKind.ERROR,
+      { logger },
+    );
+  }
+}
+
+// The Claude Code extension's own claude, so users with only the extension
+// can be set up: it doesn't put claude on PATH. The extension and the CLI
+// share ~/.claude.json, so either one adds the server for both. The bundled
+// binary's place isn't documented, so it's only used when it's there.
+function findClaude(): string | undefined {
+  const exe = process.platform === "win32" ? "claude.exe" : "claude";
+  const bundled = extensions.getExtension("anthropic.claude-code");
+  if (bundled) {
+    const path = join(bundled.extensionPath, "resources", "native-binary", exe);
+    if (isFile(path)) {
+      return path;
+    }
+  }
+  // Only a native binary: claude.cmd can't be run without a shell. Under WSL,
+  // Windows folders on PATH are skipped, as their claude would set up the
+  // Windows side rather than this one.
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir || (process.platform === "linux" && dir.startsWith("/mnt/"))) {
+      continue;
+    }
+    const path = join(dir, exe);
+    if (isFile(path)) {
+      return path;
+    }
+  }
+  return undefined;
+}
+
+function isFile(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Runs claude with no shell, so nothing in the arguments is read by one.
+// Returns why it failed, or undefined when it worked.
+function runClaude(
+  claude: string,
+  args: string[],
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(claude, args, { timeout: 30_000 }, (error, _stdout, stderr) => {
+      if (!error) {
+        resolve(undefined);
+        return;
+      }
+      const reason = `${stderr}`.trim().split(/\r?\n/)[0] || error.message;
+      resolve(reason);
+    });
   });
+}
+
+// Removes the entries the new one replaces first, as claude mcp add refuses a
+// name that exists; a remove that fails because the entry is gone is fine
+async function addToClaudeCode(
+  claude: string,
+  removable: string[],
+  add: string[],
+): Promise<string | undefined> {
+  for (const old of removable) {
+    await runClaude(claude, ["mcp", "remove", "--scope", "user", old]);
+  }
+  return runClaude(claude, add);
 }
 
 // A name the shell passes through as is, in POSIX shells and PowerShell, and

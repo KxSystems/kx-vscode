@@ -177,11 +177,13 @@ describe("MCP commands", () => {
         });
       // The clipboard can't be stubbed, so the test reads what was copied
       await vscode.env.clipboard.writeText("");
+      // Copied only when the notice's Copy button is clicked
+      notify.resolves("Copy");
 
       await generateMcpConfig();
 
       const toml = await vscode.env.clipboard.readText();
-      assert.match(toml, /^\[mcp_servers\.kdb\]$/m);
+      assert.match(toml, /^\[mcp_servers\.kdb-vscode\]$/m);
       assert.match(toml, /^tool_timeout_sec = 72$/m);
     });
 
@@ -197,6 +199,7 @@ describe("MCP commands", () => {
           return list.find((item: any) => item.label === "Claude Desktop");
         });
       await vscode.env.clipboard.writeText("");
+      notify.resolves("Copy");
 
       await generateMcpConfig();
 
@@ -204,7 +207,7 @@ describe("MCP commands", () => {
       const config = JSON.parse(await vscode.env.clipboard.readText());
       const names = Object.keys(config.mcpServers);
       assert.strictEqual(names.length, 1);
-      assert.match(names[0], /^kdb/);
+      assert.strictEqual(names[0], "kdb-vscode");
       const entry = config.mcpServers[names[0]];
       assert.strictEqual(entry.command, "npx");
       assert.deepStrictEqual(entry.args.slice(0, 3), [
@@ -243,10 +246,33 @@ describe("MCP commands", () => {
       assert.ok(pick.notCalled);
       assert.match(notify.firstCall.args[0], /turned off/);
     });
+    it("leaves the clipboard alone until Copy is clicked", async () => {
+      sinon.stub(kdbMcpServer, "running").get(() => true);
+      sinon.stub(kdbMcpServer, "currentPort").get(() => 7464);
+      sinon.stub(kdbMcpServer, "getToken").resolves("token");
+      sinon
+        .stub(vscode.window, "showQuickPick")
+        .callsFake(async (items: any) =>
+          (await items).find((item: any) => item.label === "Codex"),
+        );
+      await vscode.env.clipboard.writeText("something else");
+
+      await generateMcpConfig();
+
+      assert.strictEqual(
+        await vscode.env.clipboard.readText(),
+        "something else",
+      );
+      assert.match(notify.lastCall.args[0], /is ready/);
+      assert.deepStrictEqual(notify.lastCall.args.slice(3), [
+        "Copy",
+        "Copy and open config.toml",
+      ]);
+    });
   });
 
   describe("generateMcpConfig on another port", () => {
-    it("names the Claude Code entry kdb and replaces an existing kdb entry", async () => {
+    it("names the Claude Code entry kdb-vscode and replaces an existing kdb-vscode entry", async () => {
       sinon.stub(kdbMcpServer, "running").get(() => true);
       sinon.stub(kdbMcpServer, "currentPort").get(() => 7500);
       sinon.stub(kdbMcpServer, "getToken").resolves("secret-token");
@@ -259,13 +285,14 @@ describe("MCP commands", () => {
           (await items).find((item: any) => item.label === "Claude Code"),
         );
       await vscode.env.clipboard.writeText("");
+      notify.resolves("Copy");
 
       await generateMcpConfig();
 
       const copied = await vscode.env.clipboard.readText();
       assert.ok(
         copied.startsWith(
-          "claude mcp remove --scope user kdb; claude mcp add --scope user --transport http kdb ",
+          "claude mcp remove --scope user kdb-vscode; claude mcp add --scope user --transport http kdb-vscode ",
         ),
       );
       assert.ok(copied.includes("http://127.0.0.1:7500/mcp"));

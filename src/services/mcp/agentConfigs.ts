@@ -23,6 +23,11 @@ import { join } from "path";
 
 export type AgentId = "claude" | "desktop" | "codex";
 
+// One fixed name for the agent-side entry, and the name the server reports:
+// only one window serves at a time, so an agent needs one entry, whatever
+// folder is open or none
+export const MCP_SERVER_NAME = "kdb-vscode";
+
 export const AGENT_LABELS: { [agent in AgentId]: string } = {
   claude: "Claude Code",
   desktop: "Claude Desktop",
@@ -46,7 +51,7 @@ function claudeCodeFile(): string {
   return join(process.env.CLAUDE_CONFIG_DIR ?? homedir(), ".claude.json");
 }
 
-function codexFile(): string {
+export function codexFile(): string {
   return join(
     process.env.CODEX_HOME ?? join(homedir(), ".codex"),
     "config.toml",

@@ -27,7 +27,11 @@ import {
   workspace,
 } from "vscode";
 
-import { AGENT_LABELS, findAgentConfigs } from "./agentConfigs";
+import {
+  AGENT_LABELS,
+  findAgentConfigs,
+  MCP_SERVER_NAME,
+} from "./agentConfigs";
 import {
   getMcpAllowedLabels,
   isMcpEnabled,
@@ -75,8 +79,11 @@ const HANDOVER_KEY = "kdb.mcp.handover";
 // How long a window that handed over leaves the port alone, so a focus or
 // connect there doesn't take it back before the asking window binds
 const HANDOVER_GRACE_MS = 10_000;
-// How long the asking window waits for the port to come free
-const HANDOVER_WAIT_MS = 5_000;
+// How long the asking window watches for the port to come free. The request
+// reaches the serving window through SecretStorage's change event, which can
+// take several seconds, so it serves as soon as the port is free rather than
+// giving up early.
+const HANDOVER_WAIT_MS = 60_000;
 const SERVE_HERE = "Serve from this window";
 
 const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -106,6 +113,8 @@ class KdbMcpServer implements Disposable {
   // Until then, starts the user didn't ask for leave the port to the window
   // this one handed over to
   private yieldUntil = 0;
+  // Why the last start didn't serve, for a handover that fails here
+  private notStarted?: string;
   private port?: number;
   private token?: string;
   private readonly changed = new EventEmitter<void>();
@@ -168,6 +177,7 @@ class KdbMcpServer implements Disposable {
       return Promise.resolve(true);
     }
     if (Date.now() < this.yieldUntil) {
+      this.notStarted = "it just handed the server to another window";
       return Promise.resolve(false);
     }
     if (this.starting?.generation !== this.generation) {
@@ -213,9 +223,24 @@ class KdbMcpServer implements Disposable {
     generation: number,
     announce: boolean,
   ): Promise<boolean> {
-    const cancelled = () =>
-      generation !== this.generation || !workspace.isTrusted || !isMcpEnabled();
-    if (cancelled() || this.declined) {
+    const cancelled = () => {
+      if (!workspace.isTrusted) {
+        this.notStarted = "this workspace isn't trusted";
+      } else if (!isMcpEnabled()) {
+        this.notStarted = "the kdb.mcp.enabled setting is off";
+      } else if (generation !== this.generation) {
+        this.notStarted = "it was stopped while starting";
+      } else {
+        return false;
+      }
+      return true;
+    };
+    this.notStarted = undefined;
+    if (cancelled()) {
+      return false;
+    }
+    if (this.declined) {
+      this.notStarted = "you chose not to start it on another port";
       return false;
     }
     // Load the token before serving: until it is, definition() offers Copilot
@@ -238,6 +263,7 @@ class KdbMcpServer implements Disposable {
         break;
       }
       if (result.code !== "EADDRINUSE") {
+        this.notStarted = `port ${port} couldn't be opened (${result.code ?? result.message})`;
         notify(
           `The kdb MCP server couldn't start on port ${port}.`,
           MessageKind.ERROR,
@@ -251,6 +277,7 @@ class KdbMcpServer implements Disposable {
       // can be served, so leave it running; the next connect or focus here
       // tries again, and takes over once that window closes.
       if (health && health.pid !== process.pid) {
+        this.notStarted = `the VS Code window '${health.workspace}' still serves on port ${port}`;
         this.tellOtherWindow(health.workspace, health.pid, port, announce);
         return false;
       }
@@ -264,6 +291,7 @@ class KdbMcpServer implements Disposable {
       );
       if (next === undefined) {
         this.declined = true;
+        this.notStarted = `port ${port} is used by another program`;
         return false;
       }
       port = next;
@@ -328,9 +356,17 @@ class KdbMcpServer implements Disposable {
       }),
     );
     const deadline = Date.now() + HANDOVER_WAIT_MS;
+    // Whether the other window was still serving when the wait ended, so
+    // the notice blames the window that failed
+    let stillServed = false;
     while (Date.now() < deadline) {
       const health = await probeHealth(port);
-      if (!health || health.pid === process.pid) {
+      stillServed = health !== undefined && health.pid !== process.pid;
+      if (!stillServed) {
+        if (!hasAllowedConnection()) {
+          this.notStarted = "no connection has MCP access allowed";
+          break;
+        }
         await startMcpServerIfNeeded(true, true);
         if (this.running) {
           notify(
@@ -340,11 +376,16 @@ class KdbMcpServer implements Disposable {
           );
           return;
         }
+        // The port was free and this window still couldn't serve, so waiting
+        // longer won't help
+        break;
       }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
     notify(
-      `The VS Code window '${from}' didn't hand over the kdb MCP server. Close that window, then focus this one to serve it here.`,
+      stillServed
+        ? `The VS Code window '${from}' didn't hand over the kdb MCP server. Close that window, then focus this one to serve it here.`
+        : `The VS Code window '${from}' stopped serving the kdb MCP server, but it couldn't start in this window${this.notStarted ? `: ${this.notStarted}` : ""}. Check the kdb output for details.`,
       MessageKind.WARNING,
       { logger },
     );
@@ -528,7 +569,7 @@ class KdbMcpServer implements Disposable {
   ): Promise<void> {
     const server = new McpServer(
       {
-        name: "kdb",
+        name: MCP_SERVER_NAME,
         version: ext.context.extension.packageJSON.version ?? "0.0.0",
       },
       {
