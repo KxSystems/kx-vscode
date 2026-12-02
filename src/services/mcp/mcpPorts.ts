@@ -12,6 +12,7 @@
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { readFile } from "fs/promises";
 import { request } from "http";
 import { createServer } from "net";
 import { posix } from "path";
@@ -109,9 +110,46 @@ type McpHealth = {
 };
 
 // What a probe found on the port: a kdb MCP server that proved it holds the
-// token, a program that says it's one but couldn't prove it, or neither
+// token (or runs as this OS user), a program that says it's one but couldn't
+// prove it, or neither. otherUser: the port is known to belong to another OS
+// user, rather than its owner being unknown.
 export type HealthProbe =
-  { kind: "kdb"; health: McpHealth } | { kind: "unproven" } | { kind: "other" };
+  | { kind: "kdb"; health: McpHealth }
+  | { kind: "unproven"; otherUser: boolean }
+  | { kind: "other" };
+
+type PortOwner = "me" | "other user" | "unknown";
+
+// Which OS user listens on the port, from /proc/net/tcp and tcp6 on Linux
+// (shared servers, SSH hosts and WSL). Elsewhere it's unknown.
+export async function portOwner(port: number): Promise<PortOwner> {
+  const uid = process.getuid?.();
+  if (process.platform !== "linux" || uid === undefined) {
+    return "unknown";
+  }
+  const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+  const uids: number[] = [];
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      // sl local_address rem_address st tx:rx tr:when retrnsmt uid
+      const fields = line.trim().split(/\s+/);
+      const listening = fields[3] === "0A";
+      if (listening && fields[1]?.endsWith(`:${hexPort}`)) {
+        uids.push(Number(fields[7]));
+      }
+    }
+  }
+  if (uids.length === 0) {
+    return "unknown";
+  }
+  return uids.every((owner) => owner === uid) ? "me" : "other user";
+}
 
 const CHALLENGE = /^[0-9a-f]{64}$/;
 
@@ -159,9 +197,10 @@ function call(
 
 // Every OS user shares 127.0.0.1, so on a shared machine another account's
 // program can hold the port and claim to be a kdb MCP server. The probe sends
-// a fresh random challenge and accepts the answer only with the right proof for
+// a fresh random challenge and accepts the answer with the right proof for
 // the token, so the token is never sent and a recorded answer can't be
-// replayed.
+// replayed. Without the proof it accepts a server this OS user runs (see
+// portOwner).
 export async function probeHealth(
   port: number,
   token: string,
@@ -180,16 +219,21 @@ export async function probeHealth(
   if (health?.server !== "kdb-mcp") {
     return { kind: "other" };
   }
+  if (typeof health.workspace !== "string") {
+    return { kind: "unproven", otherUser: false };
+  }
   const expected = Buffer.from(healthProof(token, port, challenge));
   const given = Buffer.from(
     typeof health.proof === "string" ? health.proof : "",
   );
-  if (
-    typeof health.workspace !== "string" ||
-    given.length !== expected.length ||
-    !timingSafeEqual(given, expected)
-  ) {
-    return { kind: "unproven" };
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    // A program run as this OS user is trusted as much as the user, so a
+    // window running an older kdb extension (no proof), or one whose token
+    // just changed, still counts as one of the user's windows
+    const owner = await portOwner(port);
+    if (owner !== "me") {
+      return { kind: "unproven", otherUser: owner === "other user" };
+    }
   }
   return {
     kind: "kdb",

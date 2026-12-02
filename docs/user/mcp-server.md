@@ -169,10 +169,12 @@ themselves.
 - Every user on a machine shares `127.0.0.1`, so on a shared Linux server or
   SSH host another account's program could hold the port. A window only treats
   the port as served by another of your windows when that server proves it
-  holds your MCP token (without sending it). If a program claims to be the kdb
-  MCP server and can't prove it, a warning says so and offers **Regenerate
-  token**: agents set up for that port may already have sent it the token. Stop
-  them, regenerate the token, then generate their configs again.
+  holds your MCP token (without sending it), or, on Linux, when it runs as your
+  OS user (so a window still on an older kdb extension counts). If a program
+  claims to be the kdb MCP server and can't prove it, the port notification
+  says so: agents set up for that port may already have sent it the token. Stop
+  them, and once the server is running run **KX: Regenerate MCP token** and
+  generate their configs again.
 - When you allow access and the server starts, a notification says which port
   it's running on and whether an agent is already set up for it. The extension
   reads the Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`) and
