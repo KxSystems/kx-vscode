@@ -59,6 +59,11 @@
 .dbg.childIndex:{[nm;f]
   first where f ~/: .dbg.children get nm };
 
+.dbg.bound:{[f]
+  f:{$[104h=type x; first value x; x]}/[f];
+  n:$[100h=type f; $[("<"=first .dbg.file f) or "k)"~2#last value f; ""; .dbg.name f]; ""];
+  .dbg.out $[10h=type n; $[f~@[get;`$n;::]; n; ""]; ""] };
+
 .dbg.locals:{[nm;path]
   f:.dbg.lookup[nm;path];
   .dbg.out $[100h = type f; string @[{raze (value x) 1 2};f;`$()]; `$()] };

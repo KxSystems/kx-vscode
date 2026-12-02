@@ -1717,6 +1717,31 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
+    it("steps over a call trapped for stepping in only when it is nested", async () => {
+      suspendedAt("/lib.q", 5);
+      s.stepInTraps.set("f#", { name: "..f", descentPath: [] });
+      const stepPosition = sinon.stub(s, "stepPosition");
+      stepPosition.onCall(0).resolves({
+        pos: { file: "/lib.q", line: 2, index: 3 },
+        trapped: true,
+      });
+      stepPosition.onCall(1).resolves({
+        pos: { file: "/lib.q", line: 6, index: 2 },
+        trapped: false,
+      });
+      stepPosition.onCall(2).resolves({
+        pos: { file: "/lib.q", line: 2, index: 2 },
+        trapped: true,
+      });
+      assert.strictEqual(
+        await s.stepUntil(() => false, false, "over", 2),
+        true,
+      );
+      sinon.assert.calledThrice(stepPosition);
+      assert.strictEqual(events("stopped").length, 1);
+      assert.strictEqual(events("stopped")[0].body.reason, "step");
+    });
+
     it("steps past a trapped call when stepping out", async () => {
       suspendedAt("/lib.q", 4);
       const stepPosition = sinon.stub(s, "stepPosition");
@@ -1922,6 +1947,27 @@ describe("QDebugSession methods", () => {
       assert.ok(!driver.commands.some((c) => c.startsWith(".dbg.bs")));
     });
 
+    it("leaves a breakpoint trap alone when stepping in by its backtrace name", async () => {
+      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      await s.armStepInTrap({ name: "..f", descentPath: [] });
+      assert.deepStrictEqual(driver.commands, []);
+      assert.strictEqual(s.stepInTraps.size, 0);
+    });
+
+    it("keeps a step-in trap set by its backtrace name as the breakpoint trap", async () => {
+      s.requestedBreakpoints.set(program, [2]);
+      requests.callsFake(async (method: string) =>
+        method === "kdb.qls.lambdaPath"
+          ? { name: "g", path: [], startLine: 1, rootLine: 0 }
+          : null,
+      );
+      await s.armStepInTrap({ name: "..g", descentPath: [] });
+      await s.syncBreakpoints(2, { armOnly: true });
+      assert.ok(s.armedTraps.has("g#"));
+      assert.strictEqual(s.stepInTraps.size, 0);
+      assert.deepStrictEqual(driver.commands, [".dbg.bs[`..g;`long$()]"]);
+    });
+
     it("skips breakpoints on the stack and in unknown external files", async () => {
       s.requestedBreakpoints.set("/lib.q", [1, 2]);
       requests.callsFake(async (method: string, params: any) =>
@@ -1936,7 +1982,7 @@ describe("QDebugSession methods", () => {
       );
       driver.on2(/^\.dbg\.resolveName\[.*"a"\]$/, '".m.a"');
       driver.on2(/^\.dbg\.resolveName\[.*"b"\]$/, "not json");
-      await s.syncBreakpoints(0, { skipKeys: new Set([".m.a#"]) });
+      await s.syncBreakpoints(0, { skipKeys: new Set(["m.a#"]) });
       assert.strictEqual(s.armedTraps.size, 0);
       assert.ok(!driver.commands.some((c) => c.startsWith(".dbg.bs")));
     });
@@ -1989,6 +2035,43 @@ describe("QDebugSession methods", () => {
       );
       driver.on2(/^\.dbg\.traceName/, '"..f"');
       assert.strictEqual(await s.evaluateName(".dbg.traceName[`f;()]"), "..f");
+    });
+
+    it("resolves a local holding a global function to that function", async () => {
+      assert.strictEqual(
+        await s.resolveBoundStepInTarget(undefined, "fn"),
+        undefined,
+      );
+      assert.deepStrictEqual(driver.commands, []);
+      driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
+      driver.on2(/^\.dbg\.bound/, '""');
+      assert.strictEqual(
+        await s.resolveBoundStepInTarget("g", "fn"),
+        undefined,
+      );
+      driver.on2(/^\.dbg\.bound/, '"..g"');
+      assert.strictEqual(
+        await s.resolveBoundStepInTarget("g", "fn"),
+        undefined,
+      );
+      driver.on2(/^\.dbg\.bound/, '"..f"');
+      assert.deepStrictEqual(await s.resolveBoundStepInTarget("g", "fn"), {
+        name: "..f",
+        descentPath: [],
+        backtraceName: "..f",
+      });
+      assert.ok(driver.commands.includes(".dbg.bound[fn]"));
+    });
+
+    it("steps into what a local holds rather than a global of the same name", async () => {
+      answer("kdb.qls.identifiersOnLines", [{ name: "f", canon: "f" }]);
+      driver
+        .on2(/^\.dbg\.bound\[f\]$/, '"..g"')
+        .on2(/^100h~type/, "1b")
+        .on2(/^\.dbg\.traceName/, '"..g"');
+      await s.armStepInTraps(program, 2, 2, "apply");
+      assert.deepStrictEqual([...s.stepInTraps.keys()], ["g#"]);
+      assert.ok(driver.commands.includes(".dbg.bs[`..g;`long$()]"));
     });
 
     it("arms nothing to step into without a position", async () => {
