@@ -307,32 +307,33 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   const configs = {
     claude: {
       text: claudeCommand,
-      ready: "A claude mcp add command for Claude Code is ready.",
-      copied: `Copied a claude mcp add command${claudeRemoved}. Run it in a terminal where claude is installed to add the kdb MCP server to Claude Code for all projects, then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
+      steps: `Copy a claude mcp add command${claudeRemoved}, and run it in a terminal where claude is installed to add the kdb MCP server to Claude Code for all projects. Then restart Claude Code or run /mcp. The token is saved in ~/.claude.json, outside your projects.${claudeLeft}`,
+      copied: "Copied the claude mcp add command",
     },
     desktop: {
       text: desktopJson,
-      ready:
-        "An entry for Claude Desktop's claude_desktop_config.json is ready.",
-      copied: `Copied an entry for claude_desktop_config.json. ${desktopReplace ?? "Add it to mcpServers in that file to add the kdb MCP server to Claude Desktop"}, then quit and reopen Claude Desktop. It needs Node.js, and contains your MCP token, so keep that file out of source control.`,
+      steps: `Copy an entry for claude_desktop_config.json. ${desktopReplace ?? "Add it to mcpServers in that file"}. It contains your MCP token, so keep that file out of source control.`,
+      copied: "Copied the Claude Desktop entry",
     },
     codex: {
       text: codexToml(
         `http_headers = { Authorization = ${JSON.stringify(bearer)} }`,
       ),
-      ready: "An entry for Codex's ~/.codex/config.toml is ready.",
-      copied: `Copied an entry for ~/.codex/config.toml. ${codexReplace ?? "Paste it into that file to add the kdb MCP server to Codex"}, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
+      steps: `Copy an entry for ~/.codex/config.toml. ${codexReplace ?? "Paste it into that file"}, then restart Codex. It contains your MCP token, so keep that file out of source control.`,
+      copied: "Copied the Codex entry",
     },
   };
   const picked = configs[agent.agent];
 
   await markPortOffered(port);
   // Copied only when asked, so whatever the user has on the clipboard isn't
-  // overwritten by choosing an agent
+  // overwritten by choosing an agent. The notice with Copy already gave the
+  // steps, so copying only says so in the status bar.
   const copy = "Copy";
   const copyIt = async () => {
     await env.clipboard.writeText(picked.text);
-    notify(picked.copied, MessageKind.INFO, {
+    window.setStatusBarMessage(`$(check) ${picked.copied}`, 5000);
+    notify(picked.copied, MessageKind.DEBUG, {
       logger,
       telemetry: "MCP.GenerateConfig",
       properties: { agent: agent.agent, method: "copy" },
@@ -342,7 +343,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   if (agent.agent === "claude" && claude) {
     const add = "Add to Claude Code";
     const action = await notify(
-      `Add the kdb MCP server to Claude Code for all projects? This works for the CLI and the VS Code extension. Or copy the claude mcp add command, which contains your MCP token, to run it yourself.`,
+      `Add the kdb MCP server to Claude Code for all projects? This works for the CLI and the VS Code extension. Or copy the claude mcp add command, which contains your MCP token, and run it in a terminal yourself, then restart Claude Code or run /mcp.`,
       MessageKind.INFO,
       {},
       add,
@@ -394,7 +395,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
 
   const open = "Copy and open config.toml";
   const action = await notify(
-    `${picked.ready} It contains your MCP token.`,
+    picked.steps,
     MessageKind.INFO,
     {},
     copy,

@@ -223,8 +223,16 @@ describe("MCP commands", () => {
       assert.deepStrictEqual(entry.env, {
         KDB_MCP_AUTH: "Bearer secret-token",
       });
-      assert.match(notify.lastCall.args[0], /claude_desktop_config\.json/);
-      assert.match(notify.lastCall.args[0], /quit and reopen Claude Desktop/);
+      // One notice gives the steps with Copy; copying adds no other notice
+      const prompt = notify
+        .getCalls()
+        .find((call) => call.args.includes("Copy"));
+      assert.match(prompt!.args[0], /claude_desktop_config\.json/);
+      assert.match(prompt!.args[0], /Add it to mcpServers in that file\./);
+      assert.strictEqual(
+        notify.lastCall.args[1],
+        notifications.MessageKind.DEBUG,
+      );
     });
 
     it("asks the user to allow and connect when the server isn't running", async () => {
@@ -263,7 +271,7 @@ describe("MCP commands", () => {
         await vscode.env.clipboard.readText(),
         "something else",
       );
-      assert.match(notify.lastCall.args[0], /is ready/);
+      assert.match(notify.lastCall.args[0], /^Copy an entry for ~\/\.codex/);
       assert.deepStrictEqual(notify.lastCall.args.slice(3), [
         "Copy",
         "Copy and open config.toml",

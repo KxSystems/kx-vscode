@@ -79,7 +79,12 @@ describe("MCP ports", () => {
       }
     });
 
-    it("says unproven when a kdb MCP server can't prove the token", async () => {
+    it("says unproven when another user's kdb MCP server can't prove the token", async () => {
+      // Any program in the test runs as this OS user, which is trusted, so
+      // pretend to be a different one
+      if (process.getuid) {
+        sinon.stub(process, "getuid").returns(process.getuid() + 1);
+      }
       const server = await serveHttp((_req, res) => {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(

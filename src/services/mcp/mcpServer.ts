@@ -41,6 +41,7 @@ import {
   askForAnotherPort,
   configuredPort,
   folderName,
+  HealthProbe,
   healthProof,
   isHealthChallenge,
   isKnownPort,
@@ -76,21 +77,15 @@ async function tellOldToken(port: number): Promise<void> {
 
 const TOKEN_KEY = "kdb.mcp.token";
 
-// A program that claims to be the kdb MCP server without knowing the token is
-// most likely another OS user's on a shared machine. Agents configured for the
-// port send it their token, which also works on this window's real server, so
-// say to replace it.
-async function tellImpostor(port: number): Promise<void> {
-  const regenerate = "Regenerate token";
-  const picked = await notify(
-    `Port ${port} is held by a program that claims to be the kdb MCP server but doesn't know its token. On a shared machine this may be another user's program. Agents set up for port ${port} send it their token and queries, so stop them, then regenerate the token and the agent configs.`,
-    MessageKind.WARNING,
-    { logger, telemetry: "MCP.UnprovenServer" },
-    regenerate,
-  );
-  if (picked === regenerate) {
-    await commands.executeCommand("kdb.mcp.regenerateToken");
+// Completes "Port N …" in the one notice that offers another port. A program
+// that claims to be the kdb MCP server may have been sent agents' tokens.
+function portTakenReason(probe: HealthProbe): string {
+  if (probe.kind !== "unproven") {
+    return "is in use by another program";
   }
+  return probe.otherUser
+    ? "is held by another user's program that claims to be the kdb MCP server. Agents set up for this port send it their token and queries: stop them, and once the server is running run 'KX: Regenerate MCP token' and generate their configs again"
+    : "is held by a program that claims to be the kdb MCP server but can't prove it. If it's a VS Code window running an older kdb extension, reload that window. Otherwise it may be another user's program that agents set up for this port have sent their token to: once the server is running, run 'KX: Regenerate MCP token'";
 }
 
 // A window asking the serving window to stop so it can serve. SecretStorage is
@@ -310,23 +305,18 @@ class KdbMcpServer implements Disposable {
         return false;
       }
 
-      const unproven = probe.kind === "unproven";
       notify(
-        unproven
-          ? `MCP port ${port} is held by a program that claims to be a kdb MCP server but doesn't know the token`
+        probe.kind === "unproven"
+          ? `MCP port ${port} is held by a program that claims to be a kdb MCP server but can't prove it holds the token (${probe.otherUser ? "another OS user's" : "owner unknown"})`
           : `MCP port ${port} is used by another program`,
         MessageKind.DEBUG,
-        { logger },
+        {
+          logger,
+          telemetry:
+            probe.kind === "unproven" ? "MCP.UnprovenServer" : undefined,
+        },
       );
-      if (unproven) {
-        void tellImpostor(port);
-      }
-      const next = await askForAnotherPort(
-        port,
-        unproven
-          ? "is held by a program that claims to be the kdb MCP server but can't prove it"
-          : "is in use by another program",
-      );
+      const next = await askForAnotherPort(port, portTakenReason(probe));
       if (next === undefined) {
         this.declined = true;
         this.notStarted = `port ${port} is used by another program`;
