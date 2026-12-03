@@ -8,7 +8,7 @@ file.
 ### Enhancements
 
 - You can now debug q scripts. For an overview, see the [debugger overview](https://code.kx.com/vscode/guides/debugger-overview.md). Run **KX: Debug File** from the run menu in the editor title of any `.q` file, or from the Command Palette, to run the script in a local q in a **q Debug** terminal. For step-by-step instructions, see [Debug q code](https://code.kx.com/vscode/guides/debugger.md).
-    - Set breakpoints in the script, in scripts it loads with `\l`, and in modules it imports with `use`, including while the session runs. Continue, step over, step into, and step out, through top-level statements and function bodies alike.
+    - Set breakpoints in the script and in scripts it loads with `\l`, including while the session runs. Continue, step over, step into, and step out, through top-level statements and function bodies alike.
     - Execution pauses on uncaught errors (the **Uncaught Errors** breakpoint, on by default) with the q error and its backtrace. Continuing from an error ends the session, as q stops loading a script at its first error.
     - While paused, the **Variables** view shows the locals of the selected stack frame, or the globals at the top level of the script. Hover over a name, add a watch expression, or evaluate q in the **Debug Console**.
     - Values are shown on one line as q writes them, and a value that does not fit expands into the lines q displays it with. **Copy Value** copies those lines, and **Show Value in Debug Console** prints them.
