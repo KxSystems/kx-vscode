@@ -23,8 +23,15 @@ import {
   TIMEOUT_GRACE_MS,
 } from "./qTimeout";
 import { LocalConnection } from "../../classes/localConnection";
+import { showAgentQuery } from "../../commands/dataExplorerCommand";
 import { ext } from "../../extensionVariables";
+import {
+  ExplorerResult,
+  ExplorerState,
+  ExplorerViewState,
+} from "../../models/dataExplorer";
 import { isErrorResult, queryConstants } from "../../models/queryResult";
+import { DataExplorerPanel } from "../../panels/dataExplorer";
 import { MessageKind, notify } from "../../utils/notifications";
 import { sanitizeQuery } from "../../utils/queryUtils";
 import { InsightsNode } from "../kdbTreeProvider";
@@ -218,6 +225,220 @@ async function runQ(
   return outcome(text(capOutput(output)), "succeeded");
 }
 
+// Opens the q's result in the Data Explorer. The agent is told what the table
+// holds (rows, columns and their types), not its values: the user sees them,
+// and run_q reads them. Each run, the first and any drill the user makes into
+// it, is checked and timed as run_q is.
+async function showInDataExplorer(
+  connectionName: string,
+  code: string,
+  workspaceLabel: string,
+): Promise<CallToolResult> {
+  const started = Date.now();
+  const outcome = (result: CallToolResult, summary: string) => {
+    log(
+      `show_in_data_explorer on '${connectionName}' ${summary} in ${Date.now() - started}ms (${code.length} characters)`,
+    );
+    return result;
+  };
+
+  const resolution = resolveForMcp(connectionName);
+  if (resolution.kind === "refused") {
+    return outcome(text(resolution.message, true), "refused");
+  }
+
+  const run = async (q: string) => {
+    const again = resolveForMcp(connectionName);
+    if (again.kind === "refused") {
+      throw new Error(again.message);
+    }
+    const seconds = queryTimeoutSeconds();
+    try {
+      return await withTimeout(
+        again.connection.executeQuery(sanitizeQuery(q), ".", false, false),
+        seconds,
+      );
+    } catch (error) {
+      if (error instanceof QueryTimeout) {
+        warnTimedOut(connectionName, seconds);
+      }
+      throw error;
+    }
+  };
+
+  const result = await showAgentQuery(connectionName, code, run);
+  if (result.kind === "error") {
+    return outcome(text(capOutput(result.message), true), "returned an error");
+  }
+  return outcome(
+    text(
+      capOutput(
+        JSON.stringify(
+          {
+            window: workspaceLabel,
+            shown: describeResult(result),
+            note: "The user sees the values in the Data Explorer; this summary leaves them out. Use run_q to read values, and sort_data_explorer to sort the table the user sees.",
+          },
+          null,
+          2,
+        ),
+      ),
+    ),
+    "succeeded",
+  );
+}
+
+function describeResult(result: ExplorerResult) {
+  switch (result.kind) {
+    case "table":
+      return {
+        kind: "table",
+        rows: result.table.total,
+        rowsInTable: result.table.rows.length,
+        columns: result.table.columns.map((column) => ({
+          name: column.name,
+          type: column.type,
+          attribute: column.attribute,
+          key: column.isKey || undefined,
+          nested: column.drillable || undefined,
+        })),
+        warnings: result.table.warnings.length
+          ? result.table.warnings
+          : undefined,
+      };
+    case "text":
+      return { kind: "text", value: result.text };
+    case "error":
+      return { kind: "error", message: result.message };
+    default:
+      return { kind: result.kind };
+  }
+}
+
+// The Data Explorer tab, if it is open and shows a query on a connection that
+// is allowed for MCP. A query the user ran on another connection is not the
+// agent's to read or change.
+function explorerRefused(message: string) {
+  return { kind: "refused" as const, message };
+}
+
+function explorerForMcp():
+  | { kind: "ok"; state: ExplorerState; view?: ExplorerViewState }
+  | { kind: "refused"; message: string } {
+  if (!isMcpEnabled()) {
+    return explorerRefused(
+      "MCP access is turned off in the kdb extension settings.",
+    );
+  }
+  const snapshot = DataExplorerPanel.snapshot();
+  if (!snapshot) {
+    return explorerRefused(
+      "No Data Explorer tab is open. Use show_in_data_explorer to open one.",
+    );
+  }
+  const label = snapshot.state.connLabel;
+  if (!label || !isMcpAllowed(label) || sharesLabelWithInsights(label)) {
+    return explorerRefused(
+      "The Data Explorer is showing a query on a connection that isn't allowed for MCP.",
+    );
+  }
+  return { kind: "ok", ...snapshot };
+}
+
+// What the user is looking at, by column name, with the selected cells'
+// values: what they point at is theirs to ask about.
+function describeExplorer(state: ExplorerState, view?: ExplorerViewState) {
+  const table = state.result.kind === "table" ? state.result.table : undefined;
+  const nameOf = (field: string) =>
+    table?.columns.find((column) => column.field === field)?.name ?? field;
+  return {
+    query: state.query,
+    connection: state.connLabel,
+    drillPath: state.path.map((step) => ({
+      row: step.row,
+      column: nameOf(step.field),
+    })),
+    shown: describeResult(state.result),
+    sort: view?.sort && {
+      column: nameOf(view.sort.field),
+      direction: view.sort.direction,
+    },
+    page: view && { page: view.page + 1, of: view.pages, rowsPerPage: 250 },
+    selectedCells: view?.selectedCount ?? 0,
+    selected: view?.selected.map((cell) => ({
+      row: cell.row,
+      column: nameOf(cell.field),
+      value: table?.rows[cell.row]?.[cell.field],
+    })),
+    fittedColumns:
+      view?.fitted === "all"
+        ? "all"
+        : view?.fitted.map((field) => nameOf(field)),
+  };
+}
+
+function dataExplorerState(): CallToolResult {
+  const explorer = explorerForMcp();
+  if (explorer.kind === "refused") {
+    log("get_data_explorer_state refused");
+    return text(explorer.message, true);
+  }
+  log("get_data_explorer_state succeeded");
+  return text(
+    capOutput(
+      JSON.stringify(describeExplorer(explorer.state, explorer.view), null, 2),
+    ),
+  );
+}
+
+async function sortDataExplorer(
+  columnName: string,
+  direction: "ascending" | "descending" | "none",
+): Promise<CallToolResult> {
+  const explorer = explorerForMcp();
+  if (explorer.kind === "refused") {
+    log("sort_data_explorer refused");
+    return text(explorer.message, true);
+  }
+  const result = explorer.state.result;
+  if (result.kind !== "table") {
+    return text("The Data Explorer isn't showing a table to sort.", true);
+  }
+  const column =
+    result.table.columns.find((c) => c.name === columnName) ??
+    result.table.columns.find((c) => c.field === columnName);
+  if (!column) {
+    return text(
+      `The table has no column '${columnName}'. Its columns are: ${result.table.columns.map((c) => c.name).join(", ")}.`,
+      true,
+    );
+  }
+  const view = await DataExplorerPanel.sort(
+    column.field,
+    direction === "none" ? undefined : direction,
+    explorer.state,
+  );
+  if (!view) {
+    log("sort_data_explorer got no answer");
+    return text(
+      "The Data Explorer didn't sort: it didn't respond, or it now shows another query. Call get_data_explorer_state and try again.",
+      true,
+    );
+  }
+  log("sort_data_explorer succeeded");
+  return text(
+    capOutput(JSON.stringify(describeExplorer(explorer.state, view), null, 2)),
+  );
+}
+
+const SHOW_IN_DATA_EXPLORER_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and show the result to the user as a table in the kdb extension's Data Explorer tab.
+
+Use this when the user wants to see data, such as a table. It returns a summary of what is shown (row count, column names and types), not the values: use run_q to read values. The code runs in that process, so it can change its data and files. Call list_connections first to find the process names.`;
+
+const GET_DATA_EXPLORER_STATE_DESCRIPTION = `Report what the user sees in the kdb extension's Data Explorer: the query and connection, the columns, the sort, the page, any cell the user drilled into, and the cells the user has selected, with their values (up to 100). Use this to find out what the user is looking at or pointing to.`;
+
+const SORT_DATA_EXPLORER_DESCRIPTION = `Sort the table the user sees in the kdb extension's Data Explorer by one of its columns, as clicking the column header does: descending, ascending, or none to take the sort off. Use this, rather than running the query again sorted, when the user asks to sort the table they are looking at. The data in q is not changed.`;
+
 const RUN_Q_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and return the result as console text, or the q error.
 
 The code runs in that process, so it can change its data and files.
@@ -260,5 +481,47 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
       annotations: { openWorldHint: false },
     },
     async ({ connection, code }) => runQ(connection, code),
+  );
+
+  server.registerTool(
+    "show_in_data_explorer",
+    {
+      description: SHOW_IN_DATA_EXPLORER_DESCRIPTION,
+      inputSchema: {
+        connection: z
+          .string()
+          .describe("The exact connection name from list_connections"),
+        code: z.string().describe("The q code whose result to show"),
+      },
+      annotations: { openWorldHint: false },
+    },
+    async ({ connection, code }) =>
+      showInDataExplorer(connection, code, workspaceLabel),
+  );
+
+  server.registerTool(
+    "get_data_explorer_state",
+    {
+      description: GET_DATA_EXPLORER_STATE_DESCRIPTION,
+      annotations: { readOnlyHint: true },
+    },
+    async () => dataExplorerState(),
+  );
+
+  server.registerTool(
+    "sort_data_explorer",
+    {
+      description: SORT_DATA_EXPLORER_DESCRIPTION,
+      inputSchema: {
+        column: z
+          .string()
+          .describe("The column's name, as get_data_explorer_state lists it"),
+        direction: z
+          .enum(["ascending", "descending", "none"])
+          .describe("The order to sort in, or none to take the sort off"),
+      },
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async ({ column, direction }) => sortDataExplorer(column, direction),
   );
 }

@@ -5,7 +5,7 @@ description:
   Command palette entries, keybindings, settings, execution matrix and telemetry
   events for the kdb VS Code extension.
 tags: [kdb, vscode, reference, keybindings, settings, telemetry]
-timestamp: 2026-11-26
+timestamp: 2026-12-03
 ---
 
 ## Command Palette
@@ -18,7 +18,7 @@ timestamp: 2026-11-26
 | KX: Import Connections                            | KX: New Workbook (Python)                          | KX: Focus on Query History view     |
 | KX: Export Connections                            | KX: New Workbook (SQL)                             | KX: Focus on Help and Feedback view |
 | KX: Debug File                                    | KX: New Query                                      | KX: Focus on KDB Results view       |
-| KX: Regenerate MCP token                          | KX: Convert datasources to queries                 |                                     |
+| KX: Regenerate MCP token                          | KX: Convert datasources to queries                 | KX: Open in Data Explorer           |
 | KX: Remove MCP access from all connections        | KX: Generate MCP config                            |                                     |
 | KX: Set Notebook Row Limit (not used by the REPL) | KX: Show First or Last Rows (not used by the REPL) |                                     |
 
@@ -34,12 +34,29 @@ timestamp: 2026-11-26
 | KX: Choose Connection         | `q` `py` `sql` `kxnb` |                          |                  |
 | KX: Choose Execution Target   | `q` `py` `sql`        | `ctrl`+`alt`+`t`         | `⌘`+`⌥`+`t`      |
 | KX: Toggle Parameter Cache    | `q`                   | `ctrl`+`shift`+`y`       | `⌘`+`⇧`+`y`      |
+| KX: Open in Data Explorer     | `q`                   | `ctrl`+`alt`+`d`         | `⌘`+`⌥`+`d`      |
 
 **Choose Connection** offers `(active)`, which runs on the connection or REPL
 last used, and each open REPL by name, such as `REPL (folderA)`, which always
 runs on that REPL, starting it in its folder if it is not running. A file
 already assigned `REPL` keeps running on the REPL last started or focused. The
 status bar names the REPL a file runs on.
+
+**Open in Data Explorer** runs the selection, or the current line when nothing
+is selected, on the file's connection and shows it in the Data Explorer tab
+beside the editor: the code in its q expression bar, the result in a table with
+the same columns as the KDB Results view. Running it again reuses the tab. A
+blank line shows an empty table. A file that runs on the REPL is not supported
+yet. Clicking a column header sorts by it, cycling descending, ascending and
+unsorted; clicking a cell selects it, Shift+click or a drag selects a block, and
+Ctrl+click (⌘+click on macOS) adds or removes a cell. Ctrl+C (⌘C) or the context
+menu's Copy copies the selection as tab-separated rows, ready to paste into a
+spreadsheet; Escape clears it. Double-click a cell holding a nested value
+(dotted underline), or right-click it for **Drill Into Value**, to open that
+value as a table; the breadcrumb goes back up. q files only for now. Values are
+cut off at 40 characters (column names never are): right-click a column for
+**Fit Column to Data**, **Fit All Columns to Data** (up to 1000 characters) and
+**Reset Column Widths**.
 
 In a KX notebook cell, **Execute Current Selection** runs the selection, or the
 current line when nothing is selected, and shows its result in the cell's

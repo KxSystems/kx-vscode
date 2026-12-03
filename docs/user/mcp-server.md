@@ -5,7 +5,7 @@ description:
   How the kdb extension's MCP server lets AI agents in VS Code run q on the
   connections you allow.
 tags: [kdb, vscode, mcp, ai, agents, copilot]
-timestamp: 2026-12-02
+timestamp: 2026-12-03
 ---
 
 # MCP Server
@@ -29,10 +29,13 @@ connections are supported; Insights connections aren't yet.
 
 ## Tools
 
-| Tool               | What it does                                                          |
-| :----------------- | :-------------------------------------------------------------------- |
-| `list_connections` | The connections that are allowed and connected.                       |
-| `run_q`            | Runs q on a connection and returns console-style text or the q error. |
+| Tool                      | What it does                                                                                                                                                 |
+| :------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_connections`        | The connections that are allowed and connected.                                                                                                              |
+| `run_q`                   | Runs q on a connection and returns console-style text or the q error.                                                                                        |
+| `show_in_data_explorer`   | Runs q on a connection and shows the result to you as a table in the Data Explorer. The agent gets a summary (rows, column names and types), not the values. |
+| `get_data_explorer_state` | What the Data Explorer shows: query, connection, columns, sort, page, drill path, and the cells you selected, with their values (up to 100).                 |
+| `sort_data_explorer`      | Sorts the Data Explorer's table by a column (descending, ascending or none), as clicking its header does. The data in q is not changed.                      |
 
 - When no connection is both allowed and connected, `list_connections` returns
   an empty list with a hint, so the agent asks you to start the q process and
@@ -44,6 +47,12 @@ connections are supported; Insights connections aren't yet.
 - A query still running after `kdb.mcp.queryTimeoutSeconds` (default 60) is
   reported as timed out. The extension can't cancel it, so it may still be
   running in q, and later queries on that connection wait behind it.
+
+- The Data Explorer tools act on the open Data Explorer tab, in the window that
+  serves MCP. `get_data_explorer_state` and `sort_data_explorer` refuse when the
+  tab shows a query on a connection that isn't allowed for MCP, such as one you
+  ran yourself with `ctrl`+`alt`+`d`. A cell you drill into in a table an agent
+  opened runs through the same checks and timeout as `run_q`.
 
 Every call is logged to the **kdb** output channel.
 
@@ -166,15 +175,15 @@ themselves.
   **Choose port…** or **Don't start**. Suggested ports start 10 above the taken
   one, to stay clear of the ports next to it. The port you pick is saved in
   `kdb.mcp.port`, and agent configs need generating again for it.
-- Every user on a machine shares `127.0.0.1`, so on a shared Linux server or
-  SSH host another account's program could hold the port. A window only treats
-  the port as served by another of your windows when that server proves it
-  holds your MCP token (without sending it), or, on Linux, when it runs as your
-  OS user (so a window still on an older kdb extension counts). If a program
-  claims to be the kdb MCP server and can't prove it, the port notification
-  says so: agents set up for that port may already have sent it the token. Stop
-  them, and once the server is running run **KX: Regenerate MCP token** and
-  generate their configs again.
+- Every user on a machine shares `127.0.0.1`, so on a shared Linux server or SSH
+  host another account's program could hold the port. A window only treats the
+  port as served by another of your windows when that server proves it holds
+  your MCP token (without sending it), or, on Linux, when it runs as your OS
+  user (so a window still on an older kdb extension counts). If a program claims
+  to be the kdb MCP server and can't prove it, the port notification says so:
+  agents set up for that port may already have sent it the token. Stop them, and
+  once the server is running run **KX: Regenerate MCP token** and generate their
+  configs again.
 - When you allow access and the server starts, a notification says which port
   it's running on and whether an agent is already set up for it. The extension
   reads the Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`) and
