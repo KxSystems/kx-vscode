@@ -76,6 +76,9 @@ describe("Commands", () => {
         "kdb.notebook.rowLimit",
         "kdb.notebook.rowLimitFrom.first",
         "kdb.debugFile",
+        "kdb.mcp.removeAllAccess",
+        "kdb.mcp.generateConfig",
+        "kdb.mcp.regenerateToken",
       ];
       const shown = palette.filter(
         (cmd: any) => cmd.when !== "true" && cmd.when !== "false",
