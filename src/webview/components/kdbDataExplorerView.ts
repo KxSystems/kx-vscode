@@ -1,0 +1,1136 @@
+/*
+ * Copyright (c) 1998-2026 KX Systems Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the
+ * License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ */
+
+/* c8 ignore start */
+
+import { LitElement, css, html, nothing } from "lit";
+import { customElement, query, state } from "lit/decorators.js";
+import { ifDefined } from "lit/directives/if-defined.js";
+
+import { baseStyles } from "./baseStyles";
+import {
+  DrillStep,
+  ExplorerColumn,
+  ExplorerColumnContext,
+  ExplorerHostMessage,
+  ExplorerState,
+  ExplorerTable,
+  ExplorerViewMessage,
+  ExplorerViewState,
+  SortDirection,
+} from "../../models/dataExplorer";
+import { quoteField } from "../../utils/delimited";
+
+const PAGE_SIZE = 250;
+// The most selected cells the view reports to the extension by name
+const REPORTED_CELLS = 100;
+// A column is as wide as its header and its longest value, in characters,
+// within these bounds; a column fitted to its data goes up to FITTED_CHARS.
+const MIN_COLUMN_CHARS = 3;
+const COLUMN_CHARS = 40;
+const FITTED_CHARS = 1000;
+// The sort arrow and the gap before it, beside a column's name
+const HEADER_EXTRA_CHARS = 2;
+// A column's horizontal padding, both sides, in em: as th and td set it
+const COLUMN_PADDING_EM = 1.5;
+// How many lines the query bar grows to before it scrolls
+const QUERY_BAR_LINES = 3;
+
+const styles = css`
+  :host {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  .bar {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75em;
+    padding: 0.75em 1em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  .bar .language {
+    flex: 0 0 auto;
+    padding-top: 0.35em;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .bar textarea {
+    flex: 1 1 auto;
+    min-width: 0;
+    resize: none;
+    font-family: var(--vscode-editor-font-family);
+    font-size: var(--vscode-editor-font-size);
+    line-height: 1.4;
+    padding: 0.35em 0.6em;
+    border-radius: 4px;
+    /* Long lines wrap instead of scrolling sideways; the box grows with its
+       text to QUERY_BAR_LINES lines, then scrolls up and down. */
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .chips {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 0.5em;
+    padding-top: 0.3em;
+  }
+
+  .chip {
+    padding: 0.1em 0.7em;
+    border-radius: 1em;
+    white-space: nowrap;
+    color: var(--vscode-badge-foreground);
+    background-color: var(--vscode-badge-background);
+  }
+
+  .crumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4em;
+    padding: 0.4em 1em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  .crumbs .crumb {
+    padding: 0;
+    border: none;
+    font: inherit;
+    color: var(--vscode-textLink-foreground);
+    background: none;
+    cursor: pointer;
+  }
+
+  .crumbs .crumb:hover {
+    text-decoration: underline;
+  }
+
+  .crumbs .crumb.current {
+    font-style: italic;
+    color: inherit;
+    cursor: default;
+  }
+
+  .crumbs .separator {
+    color: var(--vscode-descriptionForeground);
+  }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    padding: 0.5em 1em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  .pager input {
+    width: 5em;
+  }
+
+  .pager .range {
+    margin-left: 0.5em;
+    color: var(--vscode-descriptionForeground);
+  }
+
+  .notice {
+    margin: 0;
+    padding: 0.5em 1em;
+    white-space: pre-wrap;
+    font-family: var(--vscode-editor-font-family);
+    font-size: var(--vscode-editor-font-size);
+  }
+
+  /* A message of several lines, such as q's error with the code it failed in
+     and a caret under the spot, keeps its lines as q wrote them: a wrapped
+     line would move the caret. Long lines scroll instead. */
+  pre.notice {
+    white-space: pre;
+    overflow-x: auto;
+  }
+
+  .notice.error {
+    color: var(--vscode-errorForeground);
+  }
+
+  .notice.warning {
+    color: var(--vscode-editorWarning-foreground);
+  }
+
+  .grid {
+    flex: 1 1 auto;
+    overflow: auto;
+  }
+
+  /* Cells are selected as cells, not as text: a text selection copied by the
+     browser puts each cell on a line of its own. */
+  table {
+    user-select: none;
+    table-layout: fixed;
+    border-spacing: 0;
+    border-collapse: separate;
+    font-family: var(--vscode-editor-font-family);
+    font-size: var(--vscode-editor-font-size);
+  }
+
+  table.outline {
+    table-layout: auto;
+    width: 100%;
+  }
+
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 0.35em 0.75em;
+    font-weight: 600;
+    text-align: left;
+    white-space: nowrap;
+    background-color: var(--vscode-editor-background);
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  th .type {
+    display: block;
+    white-space: nowrap;
+    font-weight: normal;
+    font-size: 0.85em;
+    color: var(--vscode-descriptionForeground);
+  }
+
+  th .sort > span:first-child {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  td {
+    padding: 0.2em 0.75em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  /* Each column has a fixed width (see columnWidths), the same on every
+     page; a value too long for it is cut with an ellipsis. */
+  .cell {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: pre;
+  }
+
+  /* A column is always wide enough for its whole header, as in the KDB
+     Results view: names are never cut. */
+  th .name {
+    display: block;
+    white-space: pre;
+  }
+
+  th.sortable {
+    padding: 0;
+  }
+
+  /* The whole header cell is the sort button, drawn as the header it sits in. */
+  th .sort {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.4em;
+    width: 100%;
+    padding: 0.35em 0.75em;
+    border: none;
+    border-radius: 0;
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    color: inherit;
+    background: none;
+    cursor: pointer;
+  }
+
+  th .sort:hover {
+    background-color: var(--vscode-list-hoverBackground);
+  }
+
+  th .sort .direction {
+    width: 1em;
+    color: var(--vscode-descriptionForeground);
+  }
+
+  /* A keyed table's key columns, tinted as the results view tints them. */
+  th.key,
+  td.key {
+    background-color: var(--vscode-list-inactiveSelectionBackground);
+  }
+
+  tbody tr:hover td {
+    background-color: var(--vscode-list-hoverBackground);
+  }
+
+  /* Dragging across cells selects them, not their text. */
+  /* A cell holding a nested value to drill into, by double-click or the
+     context menu */
+  tbody td.drillable .cell {
+    text-decoration: underline dotted;
+    text-underline-offset: 0.2em;
+  }
+
+  /* Fills the table out to the window's width; holds no data */
+  .filler {
+    padding: 0;
+  }
+
+  tbody td {
+    cursor: default;
+    user-select: none;
+  }
+
+  tbody tr td.selected {
+    color: var(--vscode-list-activeSelectionForeground, inherit);
+    background-color: var(--vscode-list-activeSelectionBackground);
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+  }
+
+  td.empty {
+    padding: 2em;
+    text-align: center;
+    color: var(--vscode-descriptionForeground);
+    font-family: var(--vscode-font-family);
+  }
+
+  tbody tr.no-results:hover td {
+    background-color: transparent;
+  }
+`;
+
+@customElement("kdb-data-explorer-view")
+export class KdbDataExplorerView extends LitElement {
+  static readonly styles = [baseStyles, styles];
+
+  readonly vscode = acquireVsCodeApi();
+
+  @state() private explorer: ExplorerState = {
+    query: "",
+    language: "q",
+    path: [],
+    result: { kind: "empty" },
+  };
+  @state() private page = 0;
+  @state() private sort?: SortState;
+  // The columns fitted to their data, by field, or every column
+  @state() private fitted: Set<string> | "all" = new Set();
+  // The selected cells, each named by its row's position in the result, so
+  // sorting and paging keep a selection on the same values, and its column
+  @state() private selection = new Set<string>();
+  // Where a Shift+click or a drag measures its block of cells from
+  private anchor?: Cell;
+  private dragging = false;
+
+  @query(".grid") private grid?: HTMLElement;
+  @query(".bar textarea") private queryBar?: HTMLTextAreaElement;
+
+  connectedCallback() {
+    super.connectedCallback();
+    window.addEventListener("message", this.message);
+    window.addEventListener("mouseup", this.endDrag);
+    window.addEventListener("keydown", this.keydown);
+    document.addEventListener("copy", this.copy);
+    this.post({ command: "ready" });
+  }
+
+  disconnectedCallback() {
+    window.removeEventListener("message", this.message);
+    window.removeEventListener("mouseup", this.endDrag);
+    window.removeEventListener("keydown", this.keydown);
+    document.removeEventListener("copy", this.copy);
+    super.disconnectedCallback();
+  }
+
+  private post(message: ExplorerViewMessage) {
+    this.vscode.postMessage(message);
+  }
+
+  private readonly message = (event: MessageEvent<ExplorerHostMessage>) => {
+    if (event.data?.command === "state") {
+      this.explorer = event.data.state;
+      this.sort = undefined;
+      this.fitted = new Set();
+      this.clearSelection();
+      this.page = 0;
+    } else if (event.data?.command === "fitColumns") {
+      const field = event.data.field;
+      if (field === undefined) {
+        this.fitted = "all";
+      } else if (this.fitted !== "all") {
+        this.fitted = new Set([...this.fitted, field]);
+      }
+    } else if (event.data?.command === "resetColumnWidths") {
+      this.fitted = new Set();
+    } else if (event.data?.command === "sort") {
+      this.applySort(event.data.field, event.data.direction);
+    }
+  };
+
+  // A sort asked for by the extension, such as an agent's: the same as
+  // clicking the header until it shows that direction. An unknown column
+  // leaves the table as it is; the report says what it shows either way.
+  private applySort(field: string, direction?: SortDirection) {
+    const table = this.table;
+    if (table?.columns.some((column) => column.field === field)) {
+      this.sort = direction ? { field, direction } : undefined;
+      this.goTo(0);
+    }
+    this.reportView(true);
+  }
+
+  // Tells the extension what the table shows whenever that changes, so an
+  // agent can read it back through the Data Explorer's MCP tools.
+  private reportView(always = false) {
+    const selected: DrillStep[] = [];
+    for (const key of this.selection) {
+      if (selected.length >= REPORTED_CELLS) break;
+      selected.push(parseKey(key));
+    }
+    const view: ExplorerViewState = {
+      sort: this.sort,
+      page: this.page,
+      pages: this.pages,
+      selectedCount: this.selection.size,
+      selected,
+      fitted: this.fitted === "all" ? "all" : [...this.fitted],
+    };
+    const report = JSON.stringify(view);
+    if (always || report !== this.reported) {
+      this.reported = report;
+      this.post({ command: "view", view });
+    }
+  }
+
+  private reported?: string;
+
+  // On mousedown, so a right-click selects the cell its menu is for. Click
+  // selects one cell, Shift+click the block from the last cell clicked,
+  // Ctrl+click (⌘+click on macOS) adds or takes away one cell; a drag selects
+  // the block it covers.
+  private cellDown(event: MouseEvent, row: number, column: ExplorerColumn) {
+    const cell = { row, field: column.field };
+    const key = cellKey(cell);
+    if (event.button === 2) {
+      // Right-clicking inside the selection keeps it, so Copy copies it all
+      if (!this.selection.has(key)) this.selectOnly(cell);
+      return;
+    }
+    if (event.button !== 0) return;
+    const toggle = IS_MAC ? event.metaKey : event.ctrlKey;
+    if (event.shiftKey && this.anchor) {
+      const block = this.block(this.anchor, cell);
+      this.selection = toggle ? new Set([...this.selection, ...block]) : block;
+    } else if (toggle) {
+      const next = new Set(this.selection);
+      if (!next.delete(key)) next.add(key);
+      this.selection = next;
+      this.anchor = cell;
+    } else {
+      this.selectOnly(cell);
+      this.dragging = true;
+    }
+  }
+
+  private cellEnter(event: MouseEvent, row: number, column: ExplorerColumn) {
+    if (!this.dragging || !this.anchor || !(event.buttons & 1)) return;
+    this.selection = this.block(this.anchor, { row, field: column.field });
+  }
+
+  private readonly endDrag = () => {
+    this.dragging = false;
+  };
+
+  private selectOnly(cell: Cell) {
+    this.selection = new Set([cellKey(cell)]);
+    this.anchor = cell;
+  }
+
+  private clearSelection() {
+    this.selection = new Set();
+    this.anchor = undefined;
+    this.dragging = false;
+  }
+
+  // The cells between two corners, as the table shows them: rows in their
+  // sorted order, columns left to right.
+  private block(from: Cell, to: Cell) {
+    const table = this.table;
+    const cells = new Set<string>();
+    if (!table) return cells;
+    const order = this.displayOrder(table);
+    const position = this.displayPositions(table);
+    const columns = table.columns.map((column) => column.field);
+    const [top, bottom] = ordered(position[from.row], position[to.row]);
+    const [left, right] = ordered(
+      columns.indexOf(from.field),
+      columns.indexOf(to.field),
+    );
+    if (left < 0) return cells;
+    for (let at = top; at <= bottom; at++) {
+      for (let column = left; column <= right; column++) {
+        cells.add(cellKey({ row: order[at], field: columns[column] }));
+      }
+    }
+    return cells;
+  }
+
+  private isSelected(row: number, column: ExplorerColumn) {
+    return this.selection.has(cellKey({ row, field: column.field }));
+  }
+
+  private readonly keydown = (event: KeyboardEvent) => {
+    if (inTextField() || !this.selection.size) return;
+    if (event.key === "Escape") {
+      this.clearSelection();
+      return;
+    }
+    // Ctrl+C (⌘C on macOS) copies the selected cells itself, rather than
+    // waiting for a copy event, which VS Code does not always send to a
+    // webview. The copy event below covers the context menu's Copy.
+    const copyKey = IS_MAC ? event.metaKey : event.ctrlKey;
+    const table = this.table;
+    if (copyKey && event.key.toLowerCase() === "c" && table) {
+      event.preventDefault();
+      navigator.clipboard
+        .writeText(this.selectionText(table))
+        .catch(() => document.execCommand("copy"));
+    }
+  };
+
+  // Ctrl+C, ⌘C and the context menu's Copy all end in a copy event. The
+  // selected cells go to the clipboard as tab-separated rows, as a
+  // spreadsheet copies them; a cell inside the block but not selected is
+  // left blank. Copying in the query bar is left alone.
+  private readonly copy = (event: ClipboardEvent) => {
+    const table = this.table;
+    if (!table || !this.selection.size || inTextField()) return;
+    const text = this.selectionText(table);
+    event.clipboardData?.setData("text/plain", text);
+    event.preventDefault();
+  };
+
+  private selectionText(table: ExplorerTable) {
+    const rows = new Set<number>();
+    const fields = new Set<string>();
+    for (const key of this.selection) {
+      const cell = parseKey(key);
+      rows.add(cell.row);
+      fields.add(cell.field);
+    }
+    const position = this.displayPositions(table);
+    const columns = table.columns.filter((column) => fields.has(column.field));
+    return [...rows]
+      .sort((a, b) => position[a] - position[b])
+      .map((row) =>
+        columns
+          .map((column) =>
+            this.selection.has(cellKey({ row, field: column.field }))
+              ? quoteField(table.rows[row][column.field] ?? "", "\t")
+              : "",
+          )
+          .join("\t"),
+      )
+      .join("\n");
+  }
+
+  private isFitted(column: ExplorerColumn) {
+    return this.fitted === "all" || this.fitted.has(column.field);
+  }
+
+  private get table(): ExplorerTable | undefined {
+    const result = this.explorer.result;
+    return result.kind === "table" ? result.table : undefined;
+  }
+
+  private get pages() {
+    const rows = this.table?.rows.length ?? 0;
+    return Math.max(1, Math.ceil(rows / PAGE_SIZE));
+  }
+
+  private goTo(page: number) {
+    this.page = Math.min(Math.max(0, page), this.pages - 1);
+    if (this.grid) this.grid.scrollTop = 0;
+  }
+
+  protected updated() {
+    this.fitQueryBar();
+    this.reportView();
+  }
+
+  // As tall as its text, wrapped, up to QUERY_BAR_LINES lines. The box is
+  // border-box sized, and scrollHeight counts the padding but not the border.
+  private fitQueryBar() {
+    const bar = this.queryBar;
+    if (!bar) return;
+    const style = getComputedStyle(bar);
+    const px = (value: string) => parseFloat(value) || 0;
+    const border = px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const padding = px(style.paddingTop) + px(style.paddingBottom);
+    const max = px(style.lineHeight) * QUERY_BAR_LINES + padding + border;
+    bar.style.height = "auto";
+    bar.style.height = `${Math.min(bar.scrollHeight + border, max)}px`;
+  }
+
+  private renderBar() {
+    const table = this.table;
+    const python = this.explorer.language === "python";
+    const label = python ? "Python expression" : "q expression";
+    return html`
+      <div class="bar">
+        <span class="language">${python ? "Python" : "q"}</span>
+        <textarea
+          aria-label=${label}
+          spellcheck="false"
+          placeholder=${label}
+          rows="1"
+          .value=${this.explorer.query}
+          @input=${() => this.fitQueryBar()}></textarea>
+        ${
+          table
+            ? html`<div class="chips">
+                <span class="chip">${count(table.total, "row")}</span>
+                <span class="chip"
+                  >${count(table.columns.length, "column")}</span
+                >
+              </div>`
+            : nothing
+        }
+      </div>
+    `;
+  }
+
+  // Each click on a header moves its column on from unsorted to descending,
+  // ascending and back to unsorted; another column starts again at
+  // descending.
+  private cycleSort(column: ExplorerColumn) {
+    const current =
+      this.sort?.field === column.field ? this.sort.direction : undefined;
+    const next =
+      current === undefined
+        ? "descending"
+        : current === "descending"
+          ? "ascending"
+          : undefined;
+    this.sort = next ? { field: column.field, direction: next } : undefined;
+    this.goTo(0);
+  }
+
+  private sortedOrder(table: ExplorerTable): number[] | undefined {
+    const sort = this.sort;
+    if (!sort) return undefined;
+    const column = table.columns.find((c) => c.field === sort.field);
+    if (!column) return undefined;
+    if (this.ordersFor !== table) {
+      this.orders.clear();
+      this.ordersFor = table;
+    }
+    const key = `${sort.direction}\t${sort.field}`;
+    let order = this.orders.get(key);
+    if (!order) {
+      const ascending = column.order ?? compareOrder(table, column.field);
+      order =
+        sort.direction === "ascending" ? ascending : [...ascending].reverse();
+      this.orders.set(key, order);
+    }
+    return order;
+  }
+
+  // Each column's width in characters: its longest value over the whole
+  // result, within MIN_COLUMN_CHARS and COLUMN_CHARS (FITTED_CHARS once
+  // fitted), but never narrower than its header (name, with room for the sort
+  // arrow, and type line), which is not cut. Taken over every row, not the
+  // page, so paging keeps the widths.
+  private columnWidths(table: ExplorerTable) {
+    if (this.longestFor !== table) {
+      this.longest = table.columns.map((column) => {
+        let longest = 0;
+        for (const row of table.rows) {
+          const value = row[column.field];
+          // Only a value longer than the widest so far can widen the column
+          if (value && value.length > longest) {
+            longest = Math.max(longest, longestLine(value));
+          }
+        }
+        return longest;
+      });
+      this.longestFor = table;
+    }
+    return table.columns.map((column, at) => {
+      const header = Math.max(
+        column.name.length + HEADER_EXTRA_CHARS,
+        // The type line is drawn smaller
+        Math.ceil(typeLine(column).length * 0.85),
+      );
+      const limit = this.isFitted(column) ? FITTED_CHARS : COLUMN_CHARS;
+      const data = Math.min(
+        Math.max(this.longest[at], MIN_COLUMN_CHARS),
+        limit,
+      );
+      return Math.max(header, data);
+    });
+  }
+
+  private longest: number[] = [];
+  private longestFor?: ExplorerTable;
+
+  // Every row, by position in the result, in the order the table shows them
+  private displayOrder(table: ExplorerTable) {
+    const sorted = this.sortedOrder(table);
+    if (sorted) return sorted;
+    if (this.unsortedFor !== table) {
+      this.unsorted = Array.from(table.rows, (_, index) => index);
+      this.unsortedFor = table;
+    }
+    return this.unsorted;
+  }
+
+  private unsorted: number[] = [];
+  private unsortedFor?: ExplorerTable;
+
+  // Where each row of the result sits in the table as shown
+  private displayPositions(table: ExplorerTable) {
+    const order = this.displayOrder(table);
+    if (this.positionsFor !== order) {
+      const position = new Int32Array(order.length);
+      order.forEach((row, at) => (position[row] = at));
+      this.positions = position;
+      this.positionsFor = order;
+    }
+    return this.positions;
+  }
+
+  private positions = new Int32Array(0);
+  private positionsFor?: number[];
+
+  // Sorted orders worked out for the table shown, by direction and column
+  private readonly orders = new Map<string, number[]>();
+  private ordersFor?: ExplorerTable;
+
+  private sortAttribute(column: ExplorerColumn) {
+    return this.sort?.field === column.field ? this.sort.direction : "none";
+  }
+
+  private arrow(column: ExplorerColumn) {
+    if (this.sort?.field !== column.field) return "";
+    return this.sort.direction === "ascending" ? "▲" : "▼";
+  }
+
+  // Asks for the value at the end of `path`: a step down into a cell, or back
+  // up to a crumb.
+  private drill(path: DrillStep[]) {
+    this.post({ command: "drill", path });
+  }
+
+  // Where the table is in the query's result: the result itself, then each
+  // cell drilled into. Each crumb but the last goes back up to it.
+  private renderCrumbs() {
+    const path = this.explorer.path;
+    if (!this.explorer.query) return nothing;
+    const crumbs = [
+      "All rows",
+      ...path.map((step) => `row ${step.row} · ${step.field}`),
+    ];
+    return html`
+      <nav class="crumbs" aria-label="Drilldown">
+        ${crumbs.map((label, depth) =>
+          depth < crumbs.length - 1
+            ? html`<button
+                  class="crumb"
+                  @click=${() => this.drill(path.slice(0, depth))}>
+                  ${label}</button
+                ><span class="separator" aria-hidden="true">›</span>`
+            : html`<span class="crumb current" aria-current="location"
+                >${label}</span
+              >`,
+        )}
+      </nav>
+    `;
+  }
+
+  private renderPager(table: ExplorerTable) {
+    const total = table.rows.length;
+    if (total <= PAGE_SIZE) return nothing;
+    const first = this.page * PAGE_SIZE;
+    const last = Math.min(first + PAGE_SIZE, total);
+    const atStart = this.page === 0;
+    const atEnd = this.page === this.pages - 1;
+    return html`
+      <div class="pager">
+        <button ?disabled=${atStart} @click=${() => this.goTo(0)}>
+          « First
+        </button>
+        <button ?disabled=${atStart} @click=${() => this.goTo(this.page - 1)}>
+          ‹ Prev
+        </button>
+        <span>Page</span>
+        <input
+          type="number"
+          aria-label="Page"
+          min="1"
+          max=${this.pages}
+          .value=${`${this.page + 1}`}
+          @change=${(event: Event) =>
+            this.goTo(Number((event.target as HTMLInputElement).value) - 1)} />
+        <span>of ${this.pages}</span>
+        <button ?disabled=${atEnd} @click=${() => this.goTo(this.page + 1)}>
+          Next ›
+        </button>
+        <button ?disabled=${atEnd} @click=${() => this.goTo(this.pages - 1)}>
+          Last »
+        </button>
+        <span class="range"
+          >Rows ${(first + 1).toLocaleString()}–${last.toLocaleString()} of
+          ${total.toLocaleString()}</span
+        >
+      </div>
+    `;
+  }
+
+  private renderTable(table: ExplorerTable) {
+    const first = this.page * PAGE_SIZE;
+    const order = this.sortedOrder(table);
+    // The rows on this page, by their position in the result
+    const rows =
+      order?.slice(first, first + PAGE_SIZE) ??
+      Array.from(
+        { length: Math.max(0, Math.min(PAGE_SIZE, table.rows.length - first)) },
+        (_, offset) => first + offset,
+      );
+    const widths = this.columnWidths(table);
+    const tableWidth = widths.reduce((sum, chars) => sum + chars, 0);
+    return html`
+      <table
+        style="width: max(calc(${tableWidth}ch + ${
+          widths.length * COLUMN_PADDING_EM
+        }em), 100%)">
+        <colgroup>
+          ${widths.map(
+            (chars) =>
+              html`<col
+                style="width: calc(${chars}ch + ${COLUMN_PADDING_EM}em)" />`,
+          )}
+          <col />
+        </colgroup>
+        <thead>
+          <tr>
+            ${table.columns.map(
+              (column) => html`
+                <th
+                  class=${classes(
+                    "sortable",
+                    column.isKey && "key",
+                    this.isFitted(column) && "fitted",
+                  )}
+                  aria-sort=${this.sortAttribute(column)}
+                  data-vscode-context=${columnContext(column)}>
+                  <button
+                    class="sort"
+                    title="Sort by ${column.name}"
+                    @click=${() => this.cycleSort(column)}>
+                    <span>
+                      <span class="name" .textContent=${column.name}></span>
+                      ${
+                        typeLine(column)
+                          ? html`<span class="type">${typeLine(column)}</span>`
+                          : nothing
+                      }
+                    </span>
+                    <span class="direction" aria-hidden="true"
+                      >${this.arrow(column)}</span
+                    >
+                  </button>
+                </th>
+              `,
+            )}
+            <th class="filler" aria-hidden="true"></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            rows.length
+              ? rows.map(
+                  (index) => html`
+                    <tr>
+                      ${table.columns.map(
+                        (column) => html`
+                          <td
+                            class=${classes(
+                              column.isKey && "key",
+                              this.isFitted(column) && "fitted",
+                              this.isSelected(index, column) && "selected",
+                              canDrill(table, index, column) && "drillable",
+                            )}
+                            aria-selected=${this.isSelected(index, column)}
+                            data-vscode-context=${columnContext(
+                              column,
+                              index,
+                              canDrill(table, index, column),
+                            )}
+                            @mousedown=${(event: MouseEvent) =>
+                              this.cellDown(event, index, column)}
+                            @dblclick=${() =>
+                              canDrill(table, index, column) &&
+                              this.drill([
+                                ...this.explorer.path,
+                                { row: index, field: column.field },
+                              ])}
+                            @mouseenter=${(event: MouseEvent) =>
+                              this.cellEnter(event, index, column)}>
+                            <div
+                              class="cell"
+                              title=${ifDefined(
+                                cutOff(
+                                  table.rows[index][column.field],
+                                  widths[columnAt(table, column)],
+                                ),
+                              )}
+                              .textContent=${
+                                table.rows[index][column.field] ?? ""
+                              }></div>
+                          </td>
+                        `,
+                      )}
+                      <td class="filler" aria-hidden="true"></td>
+                    </tr>
+                  `,
+                )
+              : this.renderNoResults(table.columns.length + 1)
+          }
+        </tbody>
+      </table>
+    `;
+  }
+
+  // The table's outline, before there is a result or when there is none.
+  private renderOutline(message: string) {
+    return html`
+      <table class="outline">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${this.renderNoResults(2, message)}
+        </tbody>
+      </table>
+    `;
+  }
+
+  private renderNoResults(span: number, message = "No results to show") {
+    return html`
+      <tr class="no-results">
+        <td class="empty" colspan=${span}>${message}</td>
+      </tr>
+    `;
+  }
+
+  private renderNotice() {
+    const result = this.explorer.result;
+    switch (result.kind) {
+      case "error":
+        return message(result.message, "error");
+      case "text":
+        return message(result.text);
+      case "table": {
+        const { rows, total, warnings } = result.table;
+        const notes = [...warnings];
+        if (total > rows.length) {
+          notes.push(
+            `Showing the first ${rows.length.toLocaleString()} of ${total.toLocaleString()} rows.`,
+          );
+        }
+        return notes.length ? message(notes.join("\n"), "warning") : nothing;
+      }
+      default:
+        return nothing;
+    }
+  }
+
+  private renderBody() {
+    const result = this.explorer.result;
+    switch (result.kind) {
+      case "table":
+        return this.renderTable(result.table);
+      case "text":
+        return nothing;
+      case "running":
+        return this.renderOutline(
+          `Running on ${this.explorer.connLabel ?? "the connection"}…`,
+        );
+      default:
+        return this.renderOutline("No results to show");
+    }
+  }
+
+  protected render() {
+    const table = this.table;
+    return html`
+      ${this.renderBar()} ${this.renderCrumbs()}
+      ${table ? this.renderPager(table) : nothing} ${this.renderNotice()}
+      <div class="grid">${this.renderBody()}</div>
+    `;
+  }
+}
+
+const IS_MAC = navigator.userAgent.includes("Mac");
+
+interface Cell {
+  row: number;
+  field: string;
+}
+
+// A row number cannot hold a tab, so it separates the two parts of the key
+function cellKey(cell: Cell) {
+  return `${cell.row}\t${cell.field}`;
+}
+
+function parseKey(key: string): Cell {
+  const at = key.indexOf("\t");
+  return { row: Number(key.slice(0, at)), field: key.slice(at + 1) };
+}
+
+function ordered(a: number, b: number): [number, number] {
+  return a <= b ? [a, b] : [b, a];
+}
+
+// Whether the focus is in the query bar or the page box, whose own copy and
+// keys are left alone
+function inTextField() {
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return (
+    active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement
+  );
+}
+
+interface SortState {
+  field: string;
+  direction: SortDirection;
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true });
+
+// For a column the result gave no order for: numbers by value, anything else
+// as text, numbers before text and blanks last.
+function compareOrder(table: ExplorerTable, field: string): number[] {
+  const keys = table.rows.map((row) => {
+    const text = row[field] ?? "";
+    const number = text.trim() === "" ? NaN : Number(text);
+    return { text, number };
+  });
+  return keys
+    .map((_, index) => index)
+    .sort((a, b) => {
+      const x = keys[a];
+      const y = keys[b];
+      const xNum = !Number.isNaN(x.number);
+      const yNum = !Number.isNaN(y.number);
+      if (xNum && yNum) return x.number - y.number || a - b;
+      if (xNum !== yNum) return xNum ? -1 : 1;
+      if (!x.text !== !y.text) return x.text ? -1 : 1;
+      return collator.compare(x.text, y.text) || a - b;
+    });
+}
+
+// A value the column cuts off shows whole in its tooltip
+function cutOff(value: string | undefined, chars: number) {
+  return value && longestLine(value) > chars ? value : undefined;
+}
+
+// Under a column's name: its type, its attribute and whether it is a key,
+// e.g. `symbols · grouped · key`
+function typeLine(column: ExplorerColumn) {
+  return [column.type, column.attribute, column.isKey && "key"]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function longestLine(text: string) {
+  let longest = 0;
+  for (const line of text.split("\n")) {
+    longest = Math.max(longest, line.length);
+  }
+  return longest;
+}
+
+function columnAt(table: ExplorerTable, column: ExplorerColumn) {
+  return table.columns.indexOf(column);
+}
+
+// What a right-click on the column hands its context-menu commands
+function columnContext(
+  column: ExplorerColumn,
+  row?: number,
+  drillable = false,
+) {
+  const context: ExplorerColumnContext = {
+    webviewSection: "explorerColumn",
+    field: column.field,
+    row,
+    drillable,
+  };
+  return JSON.stringify(context);
+}
+
+// A cell of a column of nested values, unless it is empty
+function canDrill(table: ExplorerTable, row: number, column: ExplorerColumn) {
+  return column.drillable && !!table.rows[row]?.[column.field];
+}
+
+// A message above the table, as notebook outputs show errors: several lines,
+// such as an error's code excerpt and caret, in a <pre> so they stay aligned;
+// one line in a paragraph that wraps. Set as text, so nothing around it in the
+// template is drawn with it.
+function message(text: string, kind?: "error" | "warning") {
+  const role = kind === "error" ? "alert" : undefined;
+  const lines = text.replace(/\n+$/, "");
+  return lines.includes("\n")
+    ? html`<pre
+        class=${classes("notice", kind ?? false)}
+        role=${ifDefined(role)}
+        .textContent=${lines}></pre>`
+    : html`<p
+        class=${classes("notice", kind ?? false)}
+        role=${ifDefined(role)}
+        .textContent=${lines}></p>`;
+}
+
+function count(n: number, noun: string) {
+  return `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+function classes(...names: (string | false)[]) {
+  return names.filter(Boolean).join(" ");
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "kdb-data-explorer-view": KdbDataExplorerView;
+  }
+}
+
+/* c8 ignore stop */

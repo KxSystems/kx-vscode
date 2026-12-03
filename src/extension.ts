@@ -26,6 +26,13 @@ import { OPEN_RESULTS_HINT } from "./classes/connectionConsole";
 import { connectBuildTools, lintCommand } from "./commands/buildToolsCommand";
 import { connectClientCommands } from "./commands/clientCommand";
 import {
+  drillIntoExplorerCell,
+  fitAllExplorerColumns,
+  fitExplorerColumn,
+  openDataExplorer,
+  resetExplorerColumnWidths,
+} from "./commands/dataExplorerCommand";
+import {
   debugFile,
   registerDebugger,
   showValueInConsole,
@@ -539,6 +546,26 @@ function registerResultsPanelCommands(): CommandRegistration[] {
     {
       command: "kdb.resultsPanel.export.csv",
       callback: () => ext.resultsViewProvider.exportToCsv(),
+    },
+    {
+      command: "kdb.dataExplorer.open",
+      callback: () => openDataExplorer(),
+    },
+    {
+      command: "kdb.dataExplorer.drillInto",
+      callback: drillIntoExplorerCell,
+    },
+    {
+      command: "kdb.dataExplorer.fitColumn",
+      callback: fitExplorerColumn,
+    },
+    {
+      command: "kdb.dataExplorer.fitAllColumns",
+      callback: fitAllExplorerColumns,
+    },
+    {
+      command: "kdb.dataExplorer.resetColumnWidths",
+      callback: resetExplorerColumnWidths,
     },
     {
       // Editor-toolbar selector: route query results to the connection's
