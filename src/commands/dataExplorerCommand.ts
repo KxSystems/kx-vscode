@@ -11,7 +11,7 @@
  * specific language governing permissions and limitations under the License.
  */
 
-import { Position, Range, TextEditor, window } from "vscode";
+import { Position, Range, TextEditor, Uri, window } from "vscode";
 
 import { contextAbove } from "./serverCommand";
 import { resolveRunTarget } from "./workspaceCommand";
@@ -26,6 +26,9 @@ import {
   ExplorerColumnContext,
   ExplorerLanguage,
   ExplorerResult,
+  ExplorerState,
+  ExplorerTable,
+  SortDirection,
 } from "../models/dataExplorer";
 import { isErrorResult } from "../models/queryResult";
 import { DataExplorerPanel } from "../panels/dataExplorer";
@@ -68,44 +71,64 @@ export async function openDataExplorer(editor = window.activeTextEditor) {
   const query = selection.isEmpty
     ? editor.document.lineAt(selection.active.line).text
     : editor.document.getText(selection);
-
-  if (!query.trim()) {
-    DataExplorerPanel.show(ext.context.extensionUri, {
-      query: "",
-      language,
-      path: [],
-      result: { kind: "empty" },
-    });
-    return;
-  }
-
-  const target = await resolveRunTarget(editor.document.uri);
-
-  if (!target || target.kind === "repl") {
-    DataExplorerPanel.show(ext.context.extensionUri, {
-      query,
-      language,
-      path: [],
-      result: {
-        kind: "error",
-        message:
-          "The Data Explorer runs queries on a kdb connection, not the REPL. Connect to one, or choose one for this file with KX: Choose Connection.",
-      },
-    });
-    return;
-  }
-
-  const source: ExplorerSource = {
-    query,
+  const origin: ExplorerOrigin = {
+    uri: editor.document.uri,
     language,
-    connLabel: target.conn.connLabel,
     context: contextAbove(
       editor.document.getText(
         new Range(new Position(0, 0), new Position(selection.start.line, 0)),
       ),
     ),
   };
-  await showInExplorer(source, []);
+  await runFromOrigin(origin, query);
+}
+
+/**
+ * The editor a tab was opened from, for a tab with no connection (opened from
+ * a blank line, or on a file with no kdb connection): its query bar's q runs
+ * on this editor's connection, the one Ctrl+Alt+D uses.
+ */
+interface ExplorerOrigin {
+  uri: Uri;
+  language: ExplorerLanguage;
+  /** The namespace (`\d`) at the line the tab was opened from */
+  context: string;
+}
+
+// Runs `query` on the origin editor's connection; a blank query shows the
+// empty table, and an editor with no kdb connection says so.
+async function runFromOrigin(origin: ExplorerOrigin, query: string) {
+  const showHere = (result: ExplorerResult) =>
+    DataExplorerPanel.show(
+      ext.context.extensionUri,
+      { query, language: origin.language, path: [], result },
+      { run: (next) => void runFromOrigin(origin, next) },
+    );
+
+  if (!query.trim()) {
+    showHere({ kind: "empty" });
+    return;
+  }
+
+  const target = await resolveRunTarget(origin.uri);
+  if (!target || target.kind === "repl") {
+    showHere({
+      kind: "error",
+      message:
+        "The Data Explorer runs queries on a kdb connection, not the REPL. Connect to one, or choose one for this file with KX: Choose Connection.",
+    });
+    return;
+  }
+
+  await showInExplorer(
+    {
+      query,
+      language: origin.language,
+      connLabel: target.conn.connLabel,
+      context: origin.context,
+    },
+    [],
+  );
 }
 
 /** A query the Data Explorer shows, and where it runs */
@@ -140,26 +163,123 @@ export function showAgentQuery(
   );
 }
 
-// Runs the source's query, drilled down `path`, and shows the result. The tab
-// drills further, or back up, by calling this again with a new path.
+// Runs the source's query, drilled down `path`, and shows the result; a blank
+// query shows the empty table. The tab drills further, or back up, by calling
+// this again with a new path, and runs its query bar's q with runFromBar.
 async function showInExplorer(
   source: ExplorerSource,
   path: DrillStep[],
 ): Promise<ExplorerResult> {
-  const setResult = DataExplorerPanel.show(
-    ext.context.extensionUri,
-    {
-      query: source.query,
-      language: source.language,
-      connLabel: source.connLabel,
-      path,
-      result: { kind: "running" },
-    },
-    (next) => showInExplorer(source, next),
-  );
+  const blank = !source.query.trim();
+  const state: ExplorerState = {
+    query: source.query,
+    language: source.language,
+    connLabel: source.connLabel,
+    path,
+    result: blank ? { kind: "empty" } : { kind: "running" },
+  };
+  const setResult = DataExplorerPanel.show(ext.context.extensionUri, state, {
+    drill: (next) => void showInExplorer(source, next),
+    run: (query) => void runFromBar(source, query),
+  });
+  if (blank) return state.result;
   const result = await runInExplorer(source, path);
   setResult(result);
   return result;
+}
+
+/**
+ * Runs the query bar's q in place of `source`'s: on the tab's connection, as
+ * the user, through the normal connection lookup, even in a tab an agent
+ * opened. A sort of the shown table by one of its columns sorts it where it
+ * is, without running anything.
+ */
+async function runFromBar(source: ExplorerSource, query: string) {
+  // The tab as it is now, its result in: the bar runs only on the tab it is in
+  const shown = DataExplorerPanel.snapshot()?.state;
+  const sort = shown && sortOfShown(shown, query);
+  if (shown && sort) {
+    await DataExplorerPanel.sort(sort.field, sort.direction, shown);
+    return;
+  }
+  await showInExplorer(
+    {
+      query,
+      language: source.language,
+      connLabel: source.connLabel,
+      context: source.context,
+    },
+    [],
+  );
+}
+
+// `col xasc <q>` or `col xdesc <q>`, with the column a q name
+const SORT_SHORTCUT = /^\s*`([A-Za-z][\w]*)\s+(xasc|xdesc)\s+([\s\S]*)$/;
+
+/**
+ * The sort `query` asks for when it is `` `col xasc <shown query> `` or
+ * `` `col xdesc <shown query> `` and the explorer can show that itself: the
+ * shown query's own table (not a drill into it), with every row held, and
+ * `col` one of its columns. Undefined for anything else, which runs in q.
+ * The bar keeps the q as typed, which run in full would show the same.
+ *
+ * TODO(caching): with the result cache, results cut at TABULAR_LIMIT and
+ * sorts on several columns could be sorted in q from the cached result.
+ */
+export function sortOfShown(
+  shown: ExplorerState,
+  query: string,
+): { field: string; direction: SortDirection } | undefined {
+  if (shown.language !== "q" || shown.path.length) return undefined;
+  if (shown.result.kind !== "table") return undefined;
+  const table = shown.result.table;
+  if (table.total !== table.rows.length) return undefined;
+  if (!isQTable(table)) return undefined;
+
+  const match = SORT_SHORTCUT.exec(query);
+  if (!match) return undefined;
+  const [, name, verb, rest] = match;
+  const sorted = statementOf(rest);
+  // A query of several statements would be sorted only in its first, so it
+  // runs in q; so does anything with a `;` the comparison cannot see past.
+  if (!sorted || sorted !== statementOf(shown.query) || sorted.includes(";")) {
+    return undefined;
+  }
+  const column = table.columns.find(
+    (c) => c.field === name && !isRowNumberColumn(c),
+  );
+  if (!column) return undefined;
+  return {
+    field: column.field,
+    direction: verb === "xasc" ? "ascending" : "descending",
+  };
+}
+
+// A query as q is sent it, for comparing two: comments stripped, on one
+// line, without a trailing `;`. Undefined for a query of several lines, or
+// one too long to send.
+function statementOf(query: string) {
+  try {
+    const line = sanitizeQuery(normalizeQuery(query).trim()).trim();
+    return /[\r\n]/.test(line) ? undefined : line;
+  } catch {
+    return undefined;
+  }
+}
+
+// q holds a dictionary or a list in `key` and `values` columns, which xasc
+// and xdesc do not sort; any other result shown as a table is a q table.
+function isQTable(table: ExplorerTable) {
+  const fields = table.columns
+    .filter((column) => !isRowNumberColumn(column))
+    .map((column) => column.field)
+    .join(" ");
+  return fields !== "values" && fields !== "key values";
+}
+
+// The explorer's `#` column, the row numbers the Results view heads `Index`
+function isRowNumberColumn(column: ExplorerColumn) {
+  return column.name === "#";
 }
 
 async function runInExplorer(
@@ -379,13 +499,10 @@ function addColumnDetails(
     if (isPermutation(details.order, rowCount)) {
       column.order = details.order;
     }
-    // The header names the attribute in brackets after the type; the
-    // explorer shows the type alone and names the attribute in words.
+    // The header shows the attribute as the KDB Results view does, in
+    // brackets after the type, e.g. `longs (s)`; agents get it by name.
     const attribute = ATTRIBUTES[`${details.attributes}`];
-    if (attribute) {
-      column.attribute = attribute;
-      if (details.type) column.type = `${details.type}`;
-    }
+    if (attribute) column.attribute = attribute;
   }
 }
 

@@ -33,6 +33,14 @@ const TITLE_QUERY_LENGTH = 30;
 // How long a change asked of the table waits for the webview to report it
 const VIEW_WAIT_MS = 2000;
 
+/** How the tab acts on what it shows, set by whoever shows it */
+export interface ExplorerHandlers {
+  /** Shows the value at the end of `path` into the query's result */
+  drill?: (path: DrillStep[]) => void;
+  /** Runs the query bar's text */
+  run?: (query: string) => void;
+}
+
 /**
  * The Data Explorer tab. There is one: opening it again brings the open tab
  * forward with the new query and its result.
@@ -50,6 +58,8 @@ export class DataExplorerPanel {
   private run = 0;
   // Runs the query the tab shows again, drilled down `path`
   private drill?: (path: DrillStep[]) => void;
+  // Runs the query bar's text in place of the query the tab shows
+  private runQuery?: (query: string) => void;
   // What the table shows, as the webview last reported it, and who waits for
   // its next report
   private view?: ExplorerViewState;
@@ -57,14 +67,15 @@ export class DataExplorerPanel {
 
   /**
    * Shows `state` in the Data Explorer tab, opening it beside the editor if
-   * there is none. `drill` is how the tab drills into this query's result.
-   * Returns a function that sets the result of this query, and does nothing
-   * once another query has been opened.
+   * there is none. `drill` is how the tab drills into this query's result,
+   * and `run` how it runs the query bar's text. Returns a function that sets
+   * the result of this query, and does nothing once another query has been
+   * opened.
    */
   static show(
     extensionUri: vscode.Uri,
     state: ExplorerState,
-    drill?: (path: DrillStep[]) => void,
+    handlers: ExplorerHandlers = {},
   ) {
     let current = DataExplorerPanel.current;
     if (current && !current.disposed) {
@@ -75,7 +86,8 @@ export class DataExplorerPanel {
       current = DataExplorerPanel.open(extensionUri, state);
       DataExplorerPanel.current = current;
     }
-    current.drill = drill;
+    current.drill = handlers.drill;
+    current.runQuery = handlers.run;
     return current.resultSetter();
   }
 
@@ -120,6 +132,10 @@ export class DataExplorerPanel {
           this.post();
         } else if (message.command === "drill") {
           if (isDrillPath(message.path)) this.drill?.(message.path);
+        } else if (message.command === "run") {
+          if (typeof message.query === "string") {
+            this.runQuery?.(message.query);
+          }
         } else if (message.command === "view") {
           this.view = message.view;
           const waiters = this.viewWaiters;
