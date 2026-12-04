@@ -207,23 +207,6 @@ const styles = css`
     display: none;
   }
 
-  .pager .range {
-      display: none;
-    }
-  }
-
-  @media (max-width: 400px) {
-    .pager .page {
-      display: none;
-    }
-  }
-
-  @media (max-width: 260px) {
-    .pager button .label {
-      display: none;
-    }
-  }
-
   .pager input {
     flex: none;
     width: 4em;
@@ -1191,9 +1174,11 @@ export class KdbDataExplorerView extends LitElement {
       case "text":
         return message(result.text);
       case "table": {
-        const { rows, total, warnings } = result.table;
+        const { rows, total, warnings, truncated } = result.table;
         const notes = [...warnings];
-        if (total > rows.length) {
+        if (truncated && total <= rows.length) {
+          notes.push(`Showing the first ${rows.length.toLocaleString()} rows.`);
+        } else if (total > rows.length) {
           notes.push(
             `Showing the first ${rows.length.toLocaleString()} of ${total.toLocaleString()} rows.`,
           );

@@ -50,9 +50,13 @@ connections are supported; Insights connections aren't yet.
 
 - The Data Explorer tools act on the open Data Explorer tab, in the window that
   serves MCP. `get_data_explorer_state` and `sort_data_explorer` refuse when the
-  tab shows a query on a connection that isn't allowed for MCP, such as one you
-  ran yourself with `ctrl`+`alt`+`d`. A cell you drill into in a table an agent
-  opened runs through the same checks and timeout as `run_q`.
+  tab shows a query on a connection that isn't allowed for MCP. A cell you drill
+  into in a table an agent opened runs through the same checks and timeout as
+  `run_q`.
+- On an allowed connection, agents can read what the Data Explorer shows even
+  when you opened it yourself with `ctrl`+`alt`+`d`: the query text, and the
+  cells you selected with their values (up to 100). Keep credentials out of
+  queries you open there, as you would out of the agent's chat.
 
 Every call is logged to the **kdb** output channel.
 
