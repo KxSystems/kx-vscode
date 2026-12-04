@@ -111,6 +111,8 @@ export class FakeQ {
   // envelope a gateway that wraps every result sends back instead.
   envelope?: unknown;
 
+  bytes?: number[];
+
   // Any query carrying this comes back as a q error instead of a result.
   static readonly FAILS = "FAIL_QUERY";
 
@@ -244,6 +246,10 @@ export class FakeQ {
 
     if (this.envelope !== undefined) {
       return this.envelope;
+    }
+
+    if (this.bytes) {
+      return { error: false, data: this.bytes };
     }
 
     if (args.code.includes(FakeQ.FAILS)) {

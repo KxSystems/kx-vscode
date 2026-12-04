@@ -48,6 +48,7 @@ export interface Request {
   // What an input box's validateInput made of the value typed into it, when it
   // refused it.
   invalid?: string;
+  items?: string[];
 }
 
 export const requests: Request[] = [];
@@ -63,10 +64,7 @@ interface Choice {
 const choices: Choice[] = [];
 
 type Stubbed =
-  | "showOpenDialog"
-  | "showSaveDialog"
-  | "showQuickPick"
-  | "showInputBox";
+  "showOpenDialog" | "showSaveDialog" | "showQuickPick" | "showInputBox";
 
 let real: { [method in Stubbed]: any } | undefined;
 
@@ -128,15 +126,23 @@ function install() {
     "showQuickPick",
     async (items: any, options: any = {}, ...rest: any[]) => {
       const prompt = wording("pick", options);
-      requests.push({ kind: "pick", prompt, options });
+      const request: Request = { kind: "pick", prompt, options };
+      requests.push(request);
+
+      const offered = await items;
+      const choosable = offered.filter(
+        (item: any) => item.kind !== vscode.QuickPickItemKind.Separator,
+      );
+      request.items = choosable.map((item: any) =>
+        typeof item === "string" ? item : item.label,
+      );
 
       const choice = take("pick", prompt);
       if (!choice) {
-        return picker.call(vscode.window, items, options, ...rest);
+        return picker.call(vscode.window, offered, options, ...rest);
       }
 
-      const offered = await items;
-      return offered.find(
+      return choosable.find(
         (item: any) =>
           (typeof item === "string" ? item : item.label) === choice.label,
       );
