@@ -51,12 +51,21 @@ yet. Clicking a column header sorts by it, cycling descending, ascending and
 unsorted; clicking a cell selects it, Shift+click or a drag selects a block, and
 Ctrl+click (⌘+click on macOS) adds or removes a cell. Ctrl+C (⌘C) or the context
 menu's Copy copies the selection as tab-separated rows, ready to paste into a
-spreadsheet; Escape clears it. Double-click a cell holding a nested value
-(dotted underline), or right-click it for **Drill Into Value**, to open that
-value as a table; the breadcrumb goes back up. q files only for now. Values are
+spreadsheet; Escape clears it. Click a cell holding a nested value (underlined
+in blue), or right-click it for **Drill Into Value**, to open that value as a
+table (Ctrl+click or Shift+click selects such a cell instead); the breadcrumb goes back up. q files only for now. Values are
 cut off at 40 characters (column names never are): right-click a column for
 **Fit Column to Data**, **Fit All Columns to Data** (up to 1000 characters) and
 **Reset Column Widths**.
+
+In the Data Explorer, Ctrl+D (⌘D on macOS) runs the q in
+the expression bar, and Enter adds a new line. It runs on the tab's connection,
+as you, even in a tab an agent opened; a tab opened from a blank line runs it on
+the connection of the file it was opened from. `` `col xasc <shown query> `` or
+`` `col xdesc <shown query> `` sorts the table already shown, without running
+anything, when the tab holds every row; anything else runs in q. A descending
+sort, there or from a header, keeps equal values in their original order, as
+q's `xdesc` does.
 
 In a KX notebook cell, **Execute Current Selection** runs the selection, or the
 current line when nothing is selected, and shows its result in the cell's

@@ -147,4 +147,6 @@ export type ExplorerViewMessage =
   | { command: "ready" }
   /** Show the value at the end of `path`, a step down or back up */
   | { command: "drill"; path: DrillStep[] }
+  /** Run the query bar's text, as the user, in place of what is shown */
+  | { command: "run"; query: string }
   | { command: "view"; view: ExplorerViewState };

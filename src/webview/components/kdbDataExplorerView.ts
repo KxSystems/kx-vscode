@@ -32,6 +32,8 @@ import {
 import { quoteField } from "../../utils/delimited";
 
 const PAGE_SIZE = 250;
+// What the pager hides, in turn, to fit a narrower window
+const PAGER_HIDES = ["", "range", "range page", "range page labels"];
 // The most selected cells the view reports to the extension by name
 const REPORTED_CELLS = 100;
 // A column is as wide as its header and its longest value, in characters,
@@ -54,10 +56,13 @@ const styles = css`
     overflow: hidden;
   }
 
+  /* The row and column counts drop below the query when it would leave the
+     box narrower than 20em. */
   .bar {
     display: flex;
     align-items: flex-start;
-    gap: 0.75em;
+    flex-wrap: wrap;
+    gap: 0.5em 0.75em;
     padding: 0.75em 1em;
     border-bottom: 1px solid var(--vscode-editorGroup-border);
   }
@@ -70,7 +75,7 @@ const styles = css`
   }
 
   .bar textarea {
-    flex: 1 1 auto;
+    flex: 1 1 20em;
     min-width: 0;
     resize: none;
     font-family: var(--vscode-editor-font-family);
@@ -86,19 +91,56 @@ const styles = css`
     overflow-y: auto;
   }
 
-  .chips {
-    display: flex;
+  /* The pager's buttons: rounded, edged with the theme's button border, the
+     text and its icon centred on one line. */
+  .pager button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4em;
     flex: 0 0 auto;
-    gap: 0.5em;
-    padding-top: 0.3em;
+    height: 2em;
+    padding: 0 0.8em;
+    line-height: 1;
+    white-space: nowrap;
+    border: 1px solid
+      var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 4px;
   }
 
-  .chip {
-    padding: 0.1em 0.7em;
-    border-radius: 1em;
+  /* The icon is a block and the label a box of one line, so the flexbox
+     centres the two on each other. */
+  .pager button svg {
+    display: block;
+    flex: none;
+    width: 0.85em;
+    height: 0.85em;
+  }
+
+  .pager button .label {
+    display: block;
+    line-height: 1;
+  }
+
+  .pager button:disabled {
+    opacity: 0.4;
+  }
+
+  /* A disabled button keeps its colour under the mouse */
+  .pager button:disabled:hover {
+    background-color: var(
+      --vscode-button-secondaryBackground,
+      var(--vscode-button-background)
+    );
+  }
+
+  /* The result's size, as plain text in the pager's row-range colour, so it
+     reads as information rather than something to click */
+  .counts {
+    flex: 0 0 auto;
+    padding-top: 0.4em;
     white-space: nowrap;
-    color: var(--vscode-badge-foreground);
-    background-color: var(--vscode-badge-background);
+    color: var(--vscode-descriptionForeground);
   }
 
   .crumbs {
@@ -133,20 +175,78 @@ const styles = css`
     color: var(--vscode-descriptionForeground);
   }
 
+  /* The page buttons and the row range are each kept whole: the range drops
+     to a line of its own when the two do not fit side by side; narrower
+     still, fitPager hides the range, then the page box, then the buttons'
+     words, as each is needed for the buttons to fit. */
   .pager {
     display: flex;
     align-items: center;
-    gap: 0.5em;
+    flex-wrap: wrap;
+    gap: 0.4em 1em;
     padding: 0.5em 1em;
     border-bottom: 1px solid var(--vscode-editorGroup-border);
   }
 
-  .pager input {
-    width: 5em;
+  .pager .nav,
+  .pager .page {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 0.5em;
+    white-space: nowrap;
+  }
+
+  .pager .page {
+    margin: 0 0.25em;
+  }
+
+  .pager[data-hide~="range"] .range,
+  .pager[data-hide~="page"] .page,
+  .pager[data-hide~="labels"] button .label {
+    display: none;
   }
 
   .pager .range {
-    margin-left: 0.5em;
+      display: none;
+    }
+  }
+
+  @media (max-width: 400px) {
+    .pager .page {
+      display: none;
+    }
+  }
+
+  @media (max-width: 260px) {
+    .pager button .label {
+      display: none;
+    }
+  }
+
+  .pager input {
+    flex: none;
+    width: 4em;
+    height: 2em;
+    padding: 0 0.5em;
+    border-color: var(
+      --vscode-input-border,
+      var(--vscode-editorGroup-border, transparent)
+    );
+    border-radius: 4px;
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+
+  .pager input::-webkit-inner-spin-button,
+  .pager input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  .pager .range {
+    flex: none;
+    white-space: nowrap;
     color: var(--vscode-descriptionForeground);
   }
 
@@ -281,12 +381,24 @@ const styles = css`
     background-color: var(--vscode-list-hoverBackground);
   }
 
-  /* Dragging across cells selects them, not their text. */
-  /* A cell holding a nested value to drill into, by double-click or the
-     context menu */
+  /* A cell holding a nested value, to drill into by a click or the context
+     menu: underlined in the link colour, solid under the mouse, as a link. */
   tbody td.drillable .cell {
-    text-decoration: underline dotted;
-    text-underline-offset: 0.2em;
+    text-decoration: underline dotted var(--vscode-textLink-foreground);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 2px;
+    /* The cell clips what overflows it, the underline too: room below the
+       text for it, taken back so the row stays as tall as any other */
+    padding-bottom: 3px;
+    margin-bottom: -3px;
+  }
+
+  tbody td.drillable:hover .cell {
+    text-decoration-style: solid;
+  }
+
+  tbody td.drillable {
+    cursor: pointer;
   }
 
   /* Fills the table out to the window's width; holds no data */
@@ -354,6 +466,9 @@ export class KdbDataExplorerView extends LitElement {
   }
 
   disconnectedCallback() {
+    this.barObserver.disconnect();
+    this.pagerObserver.disconnect();
+    this.watchedPager = undefined;
     window.removeEventListener("message", this.message);
     window.removeEventListener("mouseup", this.endDrag);
     window.removeEventListener("keydown", this.keydown);
@@ -367,7 +482,18 @@ export class KdbDataExplorerView extends LitElement {
 
   private readonly message = (event: MessageEvent<ExplorerHostMessage>) => {
     if (event.data?.command === "state") {
-      this.explorer = event.data.state;
+      const next = event.data.state;
+      // A new query, or a step down or back up, puts its query in the bar,
+      // over anything typed there; a result coming in leaves the bar alone.
+      if (
+        this.queryBar &&
+        (next.result.kind === "running" ||
+          next.query !== this.explorer.query ||
+          next.result.kind === "empty")
+      ) {
+        this.queryBar.value = next.query;
+      }
+      this.explorer = next;
       this.sort = undefined;
       this.fitted = new Set();
       this.clearSelection();
@@ -449,6 +575,20 @@ export class KdbDataExplorerView extends LitElement {
       this.selectOnly(cell);
       this.dragging = true;
     }
+  }
+
+  // A plain click on a nested value drills into it. Shift+click, Ctrl+click
+  // (⌘+click on macOS), a drag or a right-click still select the cell.
+  private cellClick(
+    event: MouseEvent,
+    table: ExplorerTable,
+    row: number,
+    column: ExplorerColumn,
+  ) {
+    const toggle = IS_MAC ? event.metaKey : event.ctrlKey;
+    if (event.button !== 0 || event.shiftKey || toggle || event.altKey) return;
+    if (!canDrill(table, row, column)) return;
+    this.drill([...this.explorer.path, { row, field: column.field }]);
   }
 
   private cellEnter(event: MouseEvent, row: number, column: ExplorerColumn) {
@@ -574,7 +714,57 @@ export class KdbDataExplorerView extends LitElement {
 
   protected updated() {
     this.fitQueryBar();
+    this.watchPager();
     this.reportView();
+  }
+
+  // The query bar's text wraps at its width, so a narrower or wider window
+  // changes how many lines it needs: it is fitted again whenever its width
+  // changes (not its height, which fitting it sets).
+  protected firstUpdated() {
+    if (this.queryBar) this.barObserver.observe(this.queryBar);
+  }
+
+  private barWidth = 0;
+  private readonly barObserver = new ResizeObserver(([entry]) => {
+    const width = entry?.contentRect.width ?? 0;
+    if (width !== this.barWidth) {
+      this.barWidth = width;
+      this.fitQueryBar();
+    }
+  });
+
+  // The pager is drawn only for a result of more than one page, so the
+  // element watched changes as results come and go.
+  private watchPager() {
+    const pager = this.renderRoot.querySelector<HTMLElement>(".pager");
+    if (pager !== this.watchedPager) {
+      this.pagerObserver.disconnect();
+      if (pager) this.pagerObserver.observe(pager);
+      this.watchedPager = pager ?? undefined;
+    }
+    this.fitPager();
+  }
+
+  private watchedPager?: HTMLElement;
+  private readonly pagerObserver = new ResizeObserver(() => this.fitPager());
+
+  // Hides as little of the pager as lets its buttons fit on one line,
+  // measured each time, so it follows the theme's font and the page count.
+  private fitPager() {
+    const pager = this.watchedPager;
+    const nav = pager?.querySelector<HTMLElement>(".nav");
+    if (!pager || !nav) return;
+    const style = getComputedStyle(pager);
+    const room =
+      pager.clientWidth -
+      (parseFloat(style.paddingLeft) || 0) -
+      (parseFloat(style.paddingRight) || 0);
+    for (const hide of PAGER_HIDES) {
+      if (hide) pager.dataset.hide = hide;
+      else delete pager.dataset.hide;
+      if (nav.offsetWidth <= room) break;
+    }
   }
 
   // As tall as its text, wrapped, up to QUERY_BAR_LINES lines. The box is
@@ -591,6 +781,27 @@ export class KdbDataExplorerView extends LitElement {
     bar.style.height = `${Math.min(bar.scrollHeight + border, max)}px`;
   }
 
+  // Ctrl+D (⌘D on macOS) runs the bar's q, as Execute Current Selection does
+  // in an editor; Enter adds a line, as in any text box. The key goes no
+  // further, so VS Code does not act on it too.
+  private readonly barKeydown = (event: KeyboardEvent) => {
+    const runKey = IS_MAC ? event.metaKey : event.ctrlKey;
+    if (
+      runKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "d"
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.runBar();
+    }
+  };
+
+  private runBar() {
+    this.post({ command: "run", query: this.queryBar?.value ?? "" });
+  }
+
   private renderBar() {
     const table = this.table;
     const python = this.explorer.language === "python";
@@ -600,19 +811,19 @@ export class KdbDataExplorerView extends LitElement {
         <span class="language">${python ? "Python" : "q"}</span>
         <textarea
           aria-label=${label}
+          title=${`${IS_MAC ? "⌘D" : "Ctrl+D"} runs the ${label}`}
           spellcheck="false"
           placeholder=${label}
           rows="1"
           .value=${this.explorer.query}
+          @keydown=${this.barKeydown}
           @input=${() => this.fitQueryBar()}></textarea>
         ${
           table
-            ? html`<div class="chips">
-                <span class="chip">${count(table.total, "row")}</span>
-                <span class="chip"
-                  >${count(table.columns.length, "column")}</span
-                >
-              </div>`
+            ? html`<span class="counts"
+                >${count(table.total, "row")} ·
+                ${count(table.columns.length, "column")}</span
+              >`
             : nothing
         }
       </div>
@@ -649,7 +860,9 @@ export class KdbDataExplorerView extends LitElement {
     if (!order) {
       const ascending = column.order ?? compareOrder(table, column.field);
       order =
-        sort.direction === "ascending" ? ascending : [...ascending].reverse();
+        sort.direction === "ascending"
+          ? ascending
+          : stableDescending(table, column.field, ascending);
       this.orders.set(key, order);
     }
     return order;
@@ -776,34 +989,67 @@ export class KdbDataExplorerView extends LitElement {
     const atEnd = this.page === this.pages - 1;
     return html`
       <div class="pager">
-        <button ?disabled=${atStart} @click=${() => this.goTo(0)}>
-          « First
-        </button>
-        <button ?disabled=${atStart} @click=${() => this.goTo(this.page - 1)}>
-          ‹ Prev
-        </button>
-        <span>Page</span>
-        <input
-          type="number"
-          aria-label="Page"
-          min="1"
-          max=${this.pages}
-          .value=${`${this.page + 1}`}
-          @change=${(event: Event) =>
-            this.goTo(Number((event.target as HTMLInputElement).value) - 1)} />
-        <span>of ${this.pages}</span>
-        <button ?disabled=${atEnd} @click=${() => this.goTo(this.page + 1)}>
-          Next ›
-        </button>
-        <button ?disabled=${atEnd} @click=${() => this.goTo(this.pages - 1)}>
-          Last »
-        </button>
+        <div class="nav">
+          <button
+            title="First page"
+            ?disabled=${atStart}
+            @click=${() => this.goTo(0)}>
+            ${icon(FIRST)}<span class="label">First</span>
+          </button>
+          <button
+            title="Previous page"
+            ?disabled=${atStart}
+            @click=${() => this.goTo(this.page - 1)}>
+            ${icon(PREVIOUS)}<span class="label">Prev</span>
+          </button>
+          <span class="page">
+            <span>Page</span>
+            <input
+              type="number"
+              aria-label="Page"
+              min="1"
+              max=${this.pages}
+              .value=${`${this.page + 1}`}
+              @change=${(event: Event) =>
+                this.goTo(
+                  Number((event.target as HTMLInputElement).value) - 1,
+                )} />
+            <span>of ${this.pages.toLocaleString()}</span>
+          </span>
+          <button
+            title="Next page"
+            ?disabled=${atEnd}
+            @click=${() => this.goTo(this.page + 1)}>
+            <span class="label">Next</span>${icon(NEXT)}
+          </button>
+          <button
+            title="Last page"
+            ?disabled=${atEnd}
+            @click=${() => this.goTo(this.pages - 1)}>
+            <span class="label">Last</span>${icon(LAST)}
+          </button>
+        </div>
         <span class="range"
           >Rows ${(first + 1).toLocaleString()}–${last.toLocaleString()} of
           ${total.toLocaleString()}</span
         >
       </div>
     `;
+  }
+
+  // A value, bound as text so nothing around it in the template is drawn
+  // with it.
+  private renderCell(
+    table: ExplorerTable,
+    row: number,
+    column: ExplorerColumn,
+    chars: number,
+  ) {
+    const value = table.rows[row][column.field] ?? "";
+    return html`<div
+      class="cell"
+      title=${ifDefined(cutOff(value, chars))}
+      .textContent=${value}></div>`;
   }
 
   private renderTable(table: ExplorerTable) {
@@ -888,25 +1134,16 @@ export class KdbDataExplorerView extends LitElement {
                             )}
                             @mousedown=${(event: MouseEvent) =>
                               this.cellDown(event, index, column)}
-                            @dblclick=${() =>
-                              canDrill(table, index, column) &&
-                              this.drill([
-                                ...this.explorer.path,
-                                { row: index, field: column.field },
-                              ])}
+                            @click=${(event: MouseEvent) =>
+                              this.cellClick(event, table, index, column)}
                             @mouseenter=${(event: MouseEvent) =>
                               this.cellEnter(event, index, column)}>
-                            <div
-                              class="cell"
-                              title=${ifDefined(
-                                cutOff(
-                                  table.rows[index][column.field],
-                                  widths[columnAt(table, column)],
-                                ),
-                              )}
-                              .textContent=${
-                                table.rows[index][column.field] ?? ""
-                              }></div>
+                            ${this.renderCell(
+                              table,
+                              index,
+                              column,
+                              widths[columnAt(table, column)],
+                            )}
                           </td>
                         `,
                       )}
@@ -996,6 +1233,24 @@ export class KdbDataExplorerView extends LitElement {
 
 const IS_MAC = navigator.userAgent.includes("Mac");
 
+// Chevrons drawn as lines in the text's colour, 16 units square
+const PREVIOUS = "M10 3.5 5.5 8l4.5 4.5";
+const NEXT = "M6 3.5 10.5 8 6 12.5";
+const FIRST = "M8.5 3.5 4 8l4.5 4.5M13 3.5 8.5 8l4.5 4.5";
+const LAST = "M3 3.5 7.5 8 3 12.5M7.5 3.5 12 8l-4.5 4.5";
+
+function icon(path: string) {
+  return html`<svg viewBox="0 0 16 16" aria-hidden="true">
+    <path
+      d=${path}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round" />
+  </svg>`;
+}
+
 interface Cell {
   row: number;
   field: string;
@@ -1056,17 +1311,37 @@ function compareOrder(table: ExplorerTable, field: string): number[] {
     });
 }
 
+// Descending from ascending, with equal values kept in the order they came
+// in, as q's xdesc keeps them: the runs of equal values reversed, each run's
+// rows in their ascending order. Values are equal when q formats them alike.
+function stableDescending(
+  table: ExplorerTable,
+  field: string,
+  ascending: number[],
+): number[] {
+  const order: number[] = [];
+  let end = ascending.length;
+  while (end > 0) {
+    const value = table.rows[ascending[end - 1]]?.[field];
+    let start = end - 1;
+    while (start > 0 && table.rows[ascending[start - 1]]?.[field] === value) {
+      start--;
+    }
+    for (let i = start; i < end; i++) order.push(ascending[i]);
+    end = start;
+  }
+  return order;
+}
+
 // A value the column cuts off shows whole in its tooltip
 function cutOff(value: string | undefined, chars: number) {
   return value && longestLine(value) > chars ? value : undefined;
 }
 
-// Under a column's name: its type, its attribute and whether it is a key,
-// e.g. `symbols · grouped · key`
+// Under a column's name: its type, with its attribute in brackets as the
+// KDB Results view shows it, and whether it is a key, e.g. `symbols (g) · key`
 function typeLine(column: ExplorerColumn) {
-  return [column.type, column.attribute, column.isKey && "key"]
-    .filter(Boolean)
-    .join(" · ");
+  return [column.type, column.isKey && "key"].filter(Boolean).join(" · ");
 }
 
 function longestLine(text: string) {
