@@ -69,8 +69,8 @@ export class DataExplorerPanel {
    * Shows `state` in the Data Explorer tab, opening it beside the editor if
    * there is none. `drill` is how the tab drills into this query's result,
    * and `run` how it runs the query bar's text. Returns a function that sets
-   * the result of this query, and does nothing once another query has been
-   * opened.
+   * the result of this query and returns true, or does nothing and returns
+   * false once another query has been opened.
    */
   static show(
     extensionUri: vscode.Uri,
@@ -211,9 +211,10 @@ export class DataExplorerPanel {
   private resultSetter() {
     const run = this.run;
     return (result: ExplorerResult) => {
-      if (run !== this.run || this.disposed) return;
+      if (run !== this.run || this.disposed) return false;
       this.state = { ...this.state, result };
       this.post();
+      return true;
     };
   }
 

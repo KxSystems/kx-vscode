@@ -74,10 +74,13 @@ export interface ExplorerTable {
   columns: ExplorerColumn[];
   rows: Record<string, string>[];
   /**
-   * The result's row count, as q counted it before cutting it down to
-   * TABULAR_LIMIT; more than `rows.length` when it was cut.
+   * The result's row count as q reports it. q counts the rows after cutting
+   * them down to TABULAR_LIMIT, so this can equal `rows.length` for a cut
+   * result: `truncated` says whether it was cut.
    */
   total: number;
+  /** Whether q cut the result down to TABULAR_LIMIT */
+  truncated: boolean;
   /** What q said about the result, such as that it was truncated */
   warnings: string[];
 }

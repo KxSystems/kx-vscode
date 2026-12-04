@@ -267,6 +267,15 @@ async function showInDataExplorer(
   };
 
   const result = await showAgentQuery(connectionName, code, run);
+  if (!result) {
+    return outcome(
+      text(
+        "Another query replaced this one in the Data Explorer before it finished, so the tab doesn't show its result.",
+        true,
+      ),
+      "was replaced",
+    );
+  }
   if (result.kind === "error") {
     return outcome(text(capOutput(result.message), true), "returned an error");
   }
@@ -295,6 +304,7 @@ function describeResult(result: ExplorerResult) {
         kind: "table",
         rows: result.table.total,
         rowsInTable: result.table.rows.length,
+        truncated: result.table.truncated || undefined,
         columns: result.table.columns.map((column) => ({
           name: column.name,
           type: column.type,

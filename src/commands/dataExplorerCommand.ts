@@ -14,7 +14,7 @@
 import { Position, Range, TextEditor, Uri, window } from "vscode";
 
 import { contextAbove } from "./serverCommand";
-import { resolveRunTarget } from "./workspaceCommand";
+import { getServerForUri, resolveRunTarget } from "./workspaceCommand";
 import { InsightsConnection } from "../classes/insightsConnection";
 import { ext } from "../extensionVariables";
 import {
@@ -111,7 +111,16 @@ async function runFromOrigin(origin: ExplorerOrigin, query: string) {
   }
 
   const target = await resolveRunTarget(origin.uri);
-  if (!target || target.kind === "repl") {
+  if (!target) {
+    // The file's connection is not connected, or no longer exists
+    const server = getServerForUri(origin.uri);
+    showHere({
+      kind: "error",
+      message: `${server ? `Connection ${server}` : "This file's connection"} is not connected. Connect to it, or choose another for this file with KX: Choose Connection.`,
+    });
+    return;
+  }
+  if (target.kind === "repl") {
     showHere({
       kind: "error",
       message:
@@ -150,26 +159,28 @@ interface ExplorerSource {
 /**
  * Shows an agent's q in the Data Explorer, as Ctrl+Alt+D shows an editor's,
  * running it, and every later drill into it, with `run`. Resolves with what
- * the tab then shows.
+ * the tab then shows, or undefined when another query replaced it in the tab
+ * before it finished.
  */
 export function showAgentQuery(
   connLabel: string,
   query: string,
   run: (code: string) => Promise<unknown>,
-): Promise<ExplorerResult> {
+): Promise<ExplorerResult | undefined> {
   return showInExplorer(
     { query, language: "q", connLabel, context: ".", run },
     [],
   );
 }
 
-// Runs the source's query, drilled down `path`, and shows the result; a blank
-// query shows the empty table. The tab drills further, or back up, by calling
+// Runs the source's query, drilled down `path`, and shows the result, which
+// it resolves with; undefined when a newer query took the tab before the
+// result came. A blank query shows the empty table. The tab drills further, or back up, by calling
 // this again with a new path, and runs its query bar's q with runFromBar.
 async function showInExplorer(
   source: ExplorerSource,
   path: DrillStep[],
-): Promise<ExplorerResult> {
+): Promise<ExplorerResult | undefined> {
   const blank = !source.query.trim();
   const state: ExplorerState = {
     query: source.query,
@@ -184,8 +195,7 @@ async function showInExplorer(
   });
   if (blank) return state.result;
   const result = await runInExplorer(source, path);
-  setResult(result);
-  return result;
+  return setResult(result) ? result : undefined;
 }
 
 /**
@@ -220,7 +230,8 @@ const SORT_SHORTCUT = /^\s*`([A-Za-z][\w]*)\s+(xasc|xdesc)\s+([\s\S]*)$/;
  * The sort `query` asks for when it is `` `col xasc <shown query> `` or
  * `` `col xdesc <shown query> `` and the explorer can show that itself: the
  * shown query's own table (not a drill into it), with every row held, and
- * `col` one of its columns. Undefined for anything else, which runs in q.
+ * `col` one of its columns that q gave a sort order for. Undefined for
+ * anything else, which runs in q.
  * The bar keeps the q as typed, which run in full would show the same.
  *
  * TODO(caching): with the result cache, results cut at TABULAR_LIMIT and
@@ -233,7 +244,7 @@ export function sortOfShown(
   if (shown.language !== "q" || shown.path.length) return undefined;
   if (shown.result.kind !== "table") return undefined;
   const table = shown.result.table;
-  if (table.total !== table.rows.length) return undefined;
+  if (table.truncated) return undefined;
   if (!isQTable(table)) return undefined;
 
   const match = SORT_SHORTCUT.exec(query);
@@ -248,7 +259,9 @@ export function sortOfShown(
   const column = table.columns.find(
     (c) => c.field === name && !isRowNumberColumn(c),
   );
-  if (!column) return undefined;
+  // Only in the order q sorted it in: a column q could not sort runs in q,
+  // which shows its error
+  if (!column?.order) return undefined;
   return {
     field: column.field,
     direction: verb === "xasc" ? "ascending" : "descending",
@@ -353,7 +366,9 @@ const DRILL_STEP =
  * gives its last value.
  *
  * TODO(caching): look the query's result up in the result cache instead of
- * evaluating it again; that also lifts the one-line limit.
+ * evaluating it again, so a drill neither repeats the query's side effects
+ * nor reads a result that changed since it was shown; that also lifts the
+ * one-line limit.
  */
 export function drillCode(
   query: string,
@@ -466,8 +481,16 @@ export function toExplorerResult(
   const warnings: string[] = Array.isArray(results.warnings)
     ? results.warnings.map((warning: unknown) => `${warning}`)
     : [];
+  // formatQ.q and evaluatePy.q count the rows after the cut, so the warning
+  // they add is the only sign of it
+  const truncated =
+    total > rows.length ||
+    warnings.some((warning) => /truncated to TABULAR_LIMIT/i.test(warning));
 
-  return { kind: "table", table: { columns, rows, total, warnings } };
+  return {
+    kind: "table",
+    table: { columns, rows, total, warnings, truncated },
+  };
 }
 
 // The row numbers convertToGrid puts first, headed `Index` in the Results
