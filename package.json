@@ -622,6 +622,27 @@
         "icon": "$(debug-alt)"
       },
       {
+        "category": "KX",
+        "command": "kdb.dataExplorer.open",
+        "title": "Open in Data Explorer"
+      },
+      {
+        "command": "kdb.dataExplorer.drillInto",
+        "title": "Drill Into Value"
+      },
+      {
+        "command": "kdb.dataExplorer.fitColumn",
+        "title": "Fit Column to Data"
+      },
+      {
+        "command": "kdb.dataExplorer.fitAllColumns",
+        "title": "Fit All Columns to Data"
+      },
+      {
+        "command": "kdb.dataExplorer.resetColumnWidths",
+        "title": "Reset Column Widths"
+      },
+      {
         "command": "kdb.debug.showValue",
         "title": "Show Value in Debug Console"
       },
@@ -652,6 +673,12 @@
       }
     ],
     "keybindings": [
+      {
+        "command": "kdb.dataExplorer.open",
+        "key": "ctrl+alt+d",
+        "mac": "cmd+alt+d",
+        "when": "editorTextFocus && editorLangId == q"
+      },
       {
         "command": "kdb.execute.selectedQuery",
         "key": "ctrl+d",
@@ -1139,6 +1166,26 @@
           "when": "resourceFilename =~ /\\.q$/i"
         },
         {
+          "command": "kdb.dataExplorer.open",
+          "when": "editorLangId == q"
+        },
+        {
+          "command": "kdb.dataExplorer.drillInto",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.fitColumn",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.fitAllColumns",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.resetColumnWidths",
+          "when": "false"
+        },
+        {
           "command": "kdb.debug.showValue",
           "when": "false"
         },
@@ -1178,6 +1225,26 @@
         }
       ],
       "webview/context": [
+        {
+          "command": "kdb.dataExplorer.drillInto",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn' && drillable",
+          "group": "dataExplorerDrill@1"
+        },
+        {
+          "command": "kdb.dataExplorer.fitColumn",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@1"
+        },
+        {
+          "command": "kdb.dataExplorer.fitAllColumns",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@2"
+        },
+        {
+          "command": "kdb.dataExplorer.resetColumnWidths",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@3"
+        },
         {
           "command": "kdb.resultsPanel.clear",
           "when": "view == kdb-results",
