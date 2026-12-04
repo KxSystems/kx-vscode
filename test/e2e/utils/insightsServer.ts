@@ -94,6 +94,8 @@ export class FakeInsights {
 
   static readonly SHOWS_IMAGE_LATE = "showImageLate";
 
+  static readonly SHOWS_PLOT = "showPlot";
+
   // What a scratchpad query asking for structured text answers with, given the
   // body it was sent, so a suite can stand in for an instance that honours the
   // sampleFn and sampleSize it was asked for. Unset, every such query answers
@@ -274,6 +276,9 @@ export class FakeInsights {
       // The scratchpad the extension starts before the first query.
       if (expression === "") {
         return send(200, {});
+      }
+      if (expression.includes(FakeInsights.SHOWS_PLOT)) {
+        return send(200, { data: PNG });
       }
       if (expression.includes(FakeInsights.SHOWS_IMAGE_LATE)) {
         const big = PNG + "A".repeat(this.imageBytes);

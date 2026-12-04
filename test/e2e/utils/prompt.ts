@@ -41,6 +41,7 @@ export const notifications: Notification[] = [];
 interface Answer {
   match: string;
   button: string;
+  delay: number;
 }
 
 const answers: Answer[] = [];
@@ -81,7 +82,10 @@ function install() {
           return real.call(vscode.window, message, ...rest);
         }
 
-        return Promise.resolve(answers.splice(index, 1)[0].button);
+        const { button, delay } = answers.splice(index, 1)[0];
+        return delay
+          ? new Promise((resolve) => setTimeout(() => resolve(button), delay))
+          : Promise.resolve(button);
       },
     });
   }
@@ -92,9 +96,9 @@ function install() {
  * Queued rather than applied, because the notification is raised part way
  * through the command being tested.
  */
-export function answer(match: string, button: string) {
+export function answer(match: string, button: string, delay = 0) {
   install();
-  answers.push({ match, button });
+  answers.push({ match, button, delay });
 }
 
 export function clear() {

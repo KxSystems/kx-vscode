@@ -57,5 +57,6 @@
   "files.simpleDialog.enable": true,
   "explorer.confirmDelete": false,
   "explorer.confirmDragAndDrop": false,
-  "explorer.confirmPasteNative": false
+  "explorer.confirmPasteNative": false,
+  "files.enableTrash": false
 }
