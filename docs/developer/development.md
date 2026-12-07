@@ -121,11 +121,16 @@ what it is sent, which is what the tests assert on:
 The last three replace a VS Code API rather than a process, and all of them
 stand in for the user rather than for anything the extension talks to.
 
-What a tree view draws is the one thing these tests cannot reach: VS Code
+What a tree view draws is the one thing these tests cannot read: VS Code
 exposes no API for another extension's tree items, and the window loads the
 bundled extension, so a test cannot reach the providers either. Tree contents
-are covered in `test/suite` instead; what a tree item's command does when it is
-run is still driven from here, with the item the tree would hand it.
+are covered in `test/suite` instead. A test can still run a command on a real
+tree item, the way a click on its context menu does: `tree.ts` passes the
+command `{ $treeViewId, $treeItemHandle }` through `runCommands`, and VS Code
+swaps that for the element the tree drew. An item with an `id` has the handle
+`1/<id>`; one without has `0/0:<label>`, nested as `0/0:<parent>/0:<child>`. The
+view has to have been shown for its items to exist, which `tree.ts` takes care
+of.
 
 A webview's content is out of reach for the same reason — it runs in an iframe,
 and postMessage is the only way in. So a panel of the test's own takes its
@@ -150,6 +155,12 @@ targets in the run and debug tab.
 
 These tests are macOS and Linux only for now: the REPL spawns q through
 `cmd.exe` on Windows, which cannot run the extensionless stand-in.
+
+`debugger.test.ts` is the one suite that needs a real q, because the debugger
+drives q's own `q))` prompt and no stand-in could answer it truthfully. It runs
+KDB-X from `~/.kx/bin/q` with a license in `~/.kx`, and skips itself when either
+is missing. While it runs, it points `kdb.qHomeDirectoryWorkspace` at `~/.kx`,
+and it puts the workspace settings back when it is done.
 
 ## q Testing
 

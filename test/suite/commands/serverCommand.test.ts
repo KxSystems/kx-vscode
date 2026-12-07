@@ -310,7 +310,7 @@ describe("serverCommand", () => {
       windowMock
         .expects("showErrorMessage")
         .once()
-        .withArgs("Server Name is required");
+        .withArgs("Connection Name is required");
     });
 
     it("should add authentication to the connection", async () => {
@@ -1103,6 +1103,80 @@ describe("serverCommand", () => {
       );
       assert.equal(res, undefined);
     });
+
+    it("should throw for a notebook cell so the run stops, instead of returning the error text as a normal result", async () => {
+      ext.connectedConnectionList.push(localConn);
+      ext.connectedContextStrings.push(localConn.connLabel);
+      sinon
+        .stub(ConnectionManagementService.prototype, "executeQuery")
+        .resolves("Error: {");
+      await assert.rejects(
+        serverCommand.executeQuery(
+          "f:{[x] x+1",
+          localConn.connLabel,
+          "notebook.kxnb",
+          ".",
+          false,
+          false,
+        ),
+        /Error: \{/,
+      );
+    });
+
+    it("should return non-error results for a notebook cell as-is", async () => {
+      ext.connectedConnectionList.push(localConn);
+      ext.connectedContextStrings.push(localConn.connLabel);
+      sinon
+        .stub(ConnectionManagementService.prototype, "executeQuery")
+        .resolves("dummy test");
+      const res = await serverCommand.executeQuery(
+        "1+1",
+        localConn.connLabel,
+        "notebook.kxnb",
+        ".",
+        false,
+        false,
+      );
+      assert.equal(res, "dummy test");
+    });
+
+    it("should throw for an Insights scratchpad error in a notebook cell so the run stops", async () => {
+      ext.connectedConnectionList.push(insightsConn);
+      ext.connectedContextStrings.push(insightsConn.connLabel);
+      writeScratchpadResultStub.restore();
+      sinon
+        .stub(ConnectionManagementService.prototype, "executeQuery")
+        .resolves({ error: true, errorMsg: "type", data: null });
+      await assert.rejects(
+        serverCommand.executeQuery(
+          '1+"a"',
+          insightsConn.connLabel,
+          "notebook.kxnb",
+          ".",
+          false,
+          false,
+        ),
+        /Error: type/,
+      );
+    });
+
+    it("should return non-error Insights scratchpad results for a notebook cell as-is", async () => {
+      ext.connectedConnectionList.push(insightsConn);
+      ext.connectedContextStrings.push(insightsConn.connLabel);
+      writeScratchpadResultStub.restore();
+      sinon
+        .stub(ConnectionManagementService.prototype, "executeQuery")
+        .resolves({ error: false, data: "data" });
+      const res = await serverCommand.executeQuery(
+        "1+1",
+        insightsConn.connLabel,
+        "notebook.kxnb",
+        ".",
+        false,
+        false,
+      );
+      assert.deepEqual(res, { error: false, data: "data" });
+    });
   });
 
   describe("getConextForRerunQuery", function () {
@@ -1317,6 +1391,77 @@ describe("serverCommand", () => {
 
       assert.ok(updateServersStub.calledOnce);
       assert.ok(refreshStub.calledOnce);
+    });
+
+    describe("quick connections", () => {
+      let secretSettings: any;
+      let deleted: string[];
+
+      beforeEach(() => {
+        deleted = [];
+        secretSettings = ext.secretSettings;
+        ext.secretSettings = <any>{
+          getAuthData: () => "test:secret",
+          storeAuthData() {},
+          deleteAuthData(key: string) {
+            deleted.push(key);
+          },
+        };
+        getServersStub.returns({});
+        indexOfStub.returns(-1);
+        notifyStub.resolves("Proceed");
+      });
+
+      afterEach(() => {
+        ext.secretSettings = secretSettings;
+      });
+
+      async function quickNode(server: string) {
+        const alias = await serverCommand.ensureQuickConnection(server);
+        const [host, port, user] = server.split(":");
+        return new KdbNode(
+          [alias!],
+          alias!,
+          {
+            serverAlias: alias!,
+            serverName: host,
+            serverPort: port,
+            username: user,
+            auth: !!user,
+            tls: false,
+          },
+          vscode.TreeItemCollapsibleState.None,
+        );
+      }
+
+      it("should delete the stored passwords when a quick connection is removed", async () => {
+        const node = await quickNode("rmcmd:1234:test");
+        await serverCommand.removeConnection(node);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepStrictEqual(deleted, [
+          node.details.serverAlias,
+          "rmcmd:1234:test",
+        ]);
+        assert.ok(!serverCommand.getQuickServers().includes("rmcmd:1234:test"));
+      });
+
+      it("should not touch passwords when a quick connection without a user is removed", async () => {
+        const node = await quickNode("rmcmd:1235");
+        await serverCommand.removeConnection(node);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepStrictEqual(deleted, []);
+        assert.ok(!serverCommand.getQuickServers().includes("rmcmd:1235"));
+      });
+
+      it("should keep the stored passwords when removal is cancelled", async () => {
+        const node = await quickNode("rmcmd:1236:test");
+        notifyStub.resolves("Cancel");
+        await serverCommand.removeConnection(node);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepStrictEqual(deleted, []);
+        assert.ok(serverCommand.getQuickServers().includes("rmcmd:1236:test"));
+        await serverCommand.removeQuickConnection(node.details.serverAlias);
+      });
     });
 
     it("should remove connection, but disconnect it before when user clicks Proceed", async () => {
@@ -1686,7 +1831,10 @@ describe("serverCommand", () => {
     let secretSettings: any;
     let setAuthDataLabel: any;
     let setAuthDataAuth: any;
+    let deleteAuthDataLabel: any;
+    let deletedAuthData: string[];
     beforeEach(() => {
+      deletedAuthData = [];
       secretSettings = ext.secretSettings;
       ext.secretSettings = <any>{
         getAuthData() {
@@ -1695,6 +1843,10 @@ describe("serverCommand", () => {
         storeAuthData(label: any, auth: any) {
           setAuthDataLabel = label;
           setAuthDataAuth = auth;
+        },
+        deleteAuthData(label: any) {
+          deleteAuthDataLabel = label;
+          deletedAuthData.push(label);
         },
       };
     });
@@ -1715,5 +1867,280 @@ describe("serverCommand", () => {
       assert.strictEqual(setAuthDataLabel, label);
       assert.strictEqual(setAuthDataAuth, "test:1234");
     });
+    it("should prompt for the password when none is stored and store what is entered", async () => {
+      const stored: Record<string, string> = {};
+      ext.secretSettings = <any>{
+        getAuthData: (key: string) => stored[key],
+        storeAuthData(key: string, auth: string) {
+          stored[key] = auth;
+        },
+        deleteAuthData() {},
+      };
+      const stub = sinon.stub(vscode.window, "showInputBox").resolves("secret");
+      try {
+        const label =
+          await serverCommand.ensureQuickConnection("prompt:1234:test");
+        assert.ok(stub.calledOnce);
+        assert.strictEqual(stub.firstCall.args[0]?.password, true);
+        assert.ok(stub.firstCall.args[0]?.prompt?.includes("prompt:1234:test"));
+        assert.strictEqual(stored["prompt:1234:test"], "test:secret");
+        assert.strictEqual(stored[label!], "test:secret");
+      } finally {
+        stub.restore();
+      }
+    });
+    it("should delete the old passwords when the password is replaced", async () => {
+      const label =
+        await serverCommand.ensureQuickConnection("setpw:1234:test");
+      deletedAuthData.length = 0;
+      await serverCommand.setQuickPassword("setpw", "1234", "test", "new");
+      assert.deepStrictEqual(deletedAuthData, [label, "setpw:1234:test"]);
+      assert.strictEqual(setAuthDataLabel, "setpw:1234:test");
+      assert.strictEqual(setAuthDataAuth, "test:new");
+      assert.ok(!serverCommand.getQuickServers().includes("setpw:1234:test"));
+    });
+    it("should not prompt when a password is already stored", async () => {
+      const stub = sinon.stub(vscode.window, "showInputBox").resolves("x");
+      try {
+        await serverCommand.ensureQuickConnection("stored:1234:test");
+        assert.ok(stub.notCalled);
+      } finally {
+        stub.restore();
+      }
+    });
+    it("should not store a password or connect when the prompt is cancelled", async () => {
+      ext.secretSettings = <any>{
+        getAuthData: () => undefined,
+        storeAuthData(label: any, auth: any) {
+          setAuthDataLabel = label;
+          setAuthDataAuth = auth;
+        },
+        deleteAuthData() {},
+      };
+      const stub = sinon
+        .stub(vscode.window, "showInputBox")
+        .resolves(undefined);
+      try {
+        const label =
+          await serverCommand.ensureQuickConnection("cancel:1234:test");
+        assert.strictEqual(label, undefined);
+        assert.strictEqual(setAuthDataLabel, undefined);
+        assert.ok(
+          !serverCommand.getQuickServers().includes("cancel:1234:test"),
+        );
+      } finally {
+        stub.restore();
+      }
+    });
+    it("should remove quick connection and drop it from the picker list", async () => {
+      const label =
+        await serverCommand.ensureQuickConnection("remove:1234:test");
+      await serverCommand.removeQuickConnection(label!);
+      assert.strictEqual(deleteAuthDataLabel, "remove:1234:test");
+      assert.deepStrictEqual(deletedAuthData, [label, "remove:1234:test"]);
+      assert.ok(!serverCommand.getQuickServers().includes("remove:1234:test"));
+      assert.strictEqual(
+        await serverCommand.ensureQuickConnection("remove:1234:test"),
+        label,
+      );
+      assert.ok(serverCommand.getQuickServers().includes("remove:1234:test"));
+    });
+    it("should reuse the lowest free quick connection alias", async () => {
+      const first = await serverCommand.ensureQuickConnection("reuse:1");
+      const second = await serverCommand.ensureQuickConnection("reuse:2");
+      await serverCommand.removeQuickConnection(first!);
+      assert.strictEqual(
+        await serverCommand.ensureQuickConnection("reuse:3"),
+        first,
+      );
+      assert.notStrictEqual(first, second);
+    });
+  });
+
+  describe("console error colouring", () => {
+    // Every connection type gets a console keyed by its label on connect, so
+    // these cover the q, Insights and quick connection labels the same way.
+    const connections = [
+      { name: "q", connLabel: "server1", isInsights: false },
+      { name: "Insights", connLabel: "insightsserveralias", isInsights: true },
+      {
+        name: "quick connection",
+        connLabel: "quick [localhost:5001]",
+        isInsights: false,
+      },
+    ];
+    const executors = [
+      { name: "workbook", executorName: "test.kdb.q", type: "WORKBOOK" },
+      { name: "scratchpad", executorName: "scratchpad", type: "SCRATCHPAD" },
+    ];
+    const datasourceTypes = ["QSQL", "SQL", "API", "UDA"];
+
+    let writes: [string, string | string[]][];
+
+    const stubSettings = (hide: boolean) =>
+      sinon.stub(vscode.workspace, "getConfiguration").returns(<any>{
+        get: (key: string, fallback: boolean) =>
+          key === "hideSourceExpressions" ? hide : fallback,
+        update: sinon.stub(),
+      });
+
+    const header = /^<<< ERROR - {2}.* {2}@ .* >>>$/;
+    const resultHeader = /^>>> .* {2}@ .* <<<$/;
+
+    beforeEach(() => {
+      writes = [];
+      ext.isResultsTabVisible = false;
+      ext.queryHistoryProvider ??= <any>{ refresh: sinon.stub() };
+      for (const { connLabel } of connections) {
+        ext.connectionConsoles.set(connLabel, <any>{
+          appendLine: (value: string) => writes.push(["line", value]),
+          appendError: (value: string) => writes.push(["error", value]),
+          appendParts: (parts: any[]) => writes.push(["parts", parts]),
+          appendResult: (lines: string[]) => writes.push(["result", lines]),
+          follow: sinon.stub(),
+          mark: sinon.stub(),
+        });
+      }
+    });
+
+    afterEach(() => {
+      for (const { connLabel } of connections) {
+        ext.connectionConsoles.delete(connLabel);
+      }
+      sinon.restore();
+    });
+
+    for (const hide of [false, true]) {
+      describe(`with hideSourceExpressions ${hide}`, () => {
+        beforeEach(() => stubSettings(hide));
+
+        for (const conn of connections) {
+          for (const executor of executors) {
+            it(`should keep the query plain and the error red for a ${conn.name} ${executor.name}`, async () => {
+              await serverCommand.writeQueryResultsToConsole(
+                "Error: type",
+                "1+`a",
+                conn.connLabel,
+                executor.executorName,
+                conn.isInsights,
+                executor.type,
+              );
+
+              if (hide) {
+                assert.deepStrictEqual(writes, [
+                  ["parts", [{ text: "Error: type", error: true }]],
+                  ["line", ""],
+                ]);
+              } else {
+                assert.strictEqual(writes[0][0], "error");
+                assert.match(<string>writes[0][1], header);
+                assert.deepStrictEqual(writes.slice(1), [
+                  [
+                    "parts",
+                    [
+                      { text: "ERROR Query executed: ", error: true },
+                      { text: "1+`a\n" },
+                    ],
+                  ],
+                  ["parts", [{ text: "type", error: true }]],
+                  ["error", "<<< >>>"],
+                  ["line", ""],
+                ]);
+              }
+            });
+          }
+
+          for (const type of datasourceTypes) {
+            it(`should keep the query plain and the error red for a ${conn.name} ${type} datasource`, async () => {
+              await serverCommand.writeQueryResultsToConsole(
+                "Error: boom",
+                "select from t",
+                conn.connLabel,
+                "test.kxquery",
+                conn.isInsights,
+                type,
+              );
+
+              if (hide) {
+                assert.deepStrictEqual(writes, [
+                  ["parts", [{ text: "Error: boom", error: true }]],
+                  ["line", ""],
+                ]);
+              } else {
+                assert.strictEqual(writes[0][0], "error");
+                assert.match(<string>writes[0][1], resultHeader);
+                assert.deepStrictEqual(writes.slice(1), [
+                  ["line", "select from t"],
+                  ["line", ""],
+                  ["parts", [{ text: "Error: boom", error: true }]],
+                  ["error", "<<<"],
+                  ["line", ""],
+                ]);
+              }
+            });
+          }
+        }
+
+        it("should keep the query plain and the error red for an Insights scratchpad error", async () => {
+          await serverCommand.writeScratchpadResult(
+            { data: null, error: true, errorMsg: "type", sessionID: "1" },
+            "1+`a",
+            "insightsserveralias",
+            "test.kdb.q",
+            false,
+            true,
+            "2",
+            "0",
+          );
+
+          if (hide) {
+            assert.deepStrictEqual(writes, [
+              ["parts", [{ text: "Error: type", error: true }]],
+              ["line", ""],
+            ]);
+          } else {
+            assert.match(<string>writes[0][1], header);
+            assert.deepStrictEqual(writes.slice(1), [
+              [
+                "parts",
+                [
+                  { text: "ERROR Query executed: ", error: true },
+                  { text: "1+`a\n" },
+                ],
+              ],
+              ["parts", [{ text: "type", error: true }]],
+              ["error", "<<< >>>"],
+              ["line", ""],
+            ]);
+          }
+        });
+
+        it("should send a notebook error to the cell, not the console", async () => {
+          const conn = new LocalConnection("localhost:5001", "server1", []);
+          ext.connectedConnectionList.push(conn);
+          ext.connectedContextStrings.push(conn.connLabel);
+          sinon
+            .stub(ConnectionManagementService.prototype, "executeQuery")
+            .resolves("Error: type");
+          try {
+            await assert.rejects(
+              serverCommand.executeQuery(
+                "1+`a",
+                conn.connLabel,
+                "notebook.kxnb",
+                ".",
+                false,
+                false,
+              ),
+              /Error: type/,
+            );
+            assert.deepStrictEqual(writes, []);
+          } finally {
+            ext.connectedConnectionList.length = 0;
+            ext.connectedContextStrings.length = 0;
+          }
+        });
+      });
+    }
   });
 });

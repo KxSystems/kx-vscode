@@ -3,6 +3,42 @@
 All notable changes to the **kdb VS Code extension** are documented in this
 file.
 
+## v1.22.0
+
+### Enhancements
+
+- You can now debug q scripts. For an overview, see the [debugger overview](https://code.kx.com/vscode/guides/debugger-overview.md). Run **KX: Debug File** from the run menu in the editor title of any `.q` file, or from the Command Palette, to run the script in a local q in a **q Debug** terminal. For step-by-step instructions, see [Debug q code](https://code.kx.com/vscode/guides/debugger.md).
+    - Set breakpoints in the script and in scripts it loads with `\l`, including while the session runs. Continue, step over, step into, and step out, through top-level statements and function bodies alike.
+    - Execution pauses on uncaught errors (the **Uncaught Errors** breakpoint, on by default) with the q error and its backtrace. Continuing from an error ends the session, as q stops loading a script at its first error.
+    - While paused, the **Variables** view shows the locals of the selected stack frame, or the globals at the top level of the script. Hover over a name, add a watch expression, or evaluate q in the **Debug Console**.
+    - Values are shown on one line as q writes them, and a value that does not fit expands into the lines q displays it with. **Copy Value** copies those lines, and **Show Value in Debug Console** prints them.
+    - A `q` launch configuration in `launch.json` can set the `program`, its working directory (`cwd`), the q executable (`qExecutable`), and `verboseTrace` to show the raw q debugger output. By default, q is found from `QHOME`, then `kdb.qHomeDirectory`, then `~/.kx`. See [configure a debug session](../guides/debugger.md#configure-a-debug-session).
+    - Debugging a file while a session runs asks to restart that session, or to stop it and debug the new file. On Windows, debugging requires Windows Subsystem for Linux (WSL). See the [prerequisites](../guides/debugger.md#prerequisites).
+- [KX Notebook](https://code.kx.com/vscode/guides/kx-notebooks.html) table outputs now show at most 100 rows by default, so cells that return large tables run faster. A line gives the full row count when rows are left out.
+    - The `kdb.notebookRowLimit` (up to 1,000,000) and `kdb.notebookRowLimitFrom` (`first` or `last`) settings set the defaults.
+    - The notebook toolbar sets both for the open notebook only, saved in its `.kxnb` file. A notebook running on the REPL ignores them.
+    - On kdb Insights Enterprise connections, the limit replaces the fixed sample of the first 10,000 rows.
+- The [output console](https://code.kx.com/vscode/guides/views/results.html#output-console) scrolls to the start of each new result when `kdb.autoFocusOutputOnEntry` is on (the default). Errors are shown in red, and results are separated by a single blank line.
+- Quick connections can now be removed from the **CONNECTIONS** view with **Remove connection**, which also deletes their saved password. The view and the connection picker always list the same connections, and you are asked for the password again when it is missing.
+- The connection picker explains that a quick connection string is `host:port:user:password`, and the new connection form has clearer labels and descriptions, such as **Connection Name** instead of **Server Name**.
+
+### Fixes
+
+- Fixed an issue where a query with an unmatched brace, or another error raised before a query ran on a q connection, gave an unclear message. Errors from q connections are now shown in the output console starting with `Error:`, as in notebooks, and the caret under a notebook stack trace points at the right column.
+- Fixed an issue where row indexes in notebooks and the **KDB RESULTS** view started at 1 instead of 0 for q connections.
+- Fixed an issue where a `kdb.servers` or `kdb.insightsEnterpriseConnections` setting that is not valid stopped the extension from starting. An error now names the setting to fix, and the valid connections still load.
+- Fixed an issue where a query never finished when the reply from a q process cannot be read. It now ends with an error.
+- Fixed an `e.forEach is not a function` error when the variables of a q connection were not returned as a list.
+- Fixed an issue where connection commands failed when run from the Command Palette with no connection selected.
+- Updated the survey link.
+
+### Internal improvements
+
+- Replies from q processes are no longer evaluated as code when loading server objects.
+- Added an agent-driven manual test tool in `tools/manual-test` that drives a real VS Code window against an authenticated q.
+- SonarQube and Snyk scans run on pull requests from forks.
+- Removed unused reserved-word code and updated dependencies.
+
 ## v1.21.0
 
 ### Enhancements

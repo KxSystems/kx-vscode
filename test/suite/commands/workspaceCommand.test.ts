@@ -528,6 +528,32 @@ describe("workspaceCommand", () => {
         "zeta",
       ]);
     });
+
+    for (const [kind, file] of [
+      ["q workbooks", "myFile.kdb.q"],
+      ["py workbooks", "myFile.kdb.py"],
+      ["notebooks", "myFile.kxnb"],
+    ]) {
+      it(`should describe the quick connection format for ${kind}`, async () => {
+        sinon.stub(ReplConnection, "labels").returns([]);
+        let title: string | undefined;
+        sinon
+          .stub(widgets, "showInputPicker")
+          .value(
+            async (_: readonly string[], options: vscode.QuickPickOptions) => {
+              title = options.title;
+              return undefined;
+            },
+          );
+
+        await workspaceCommand.pickConnection(vscode.Uri.file(file));
+
+        assert.strictEqual(
+          title,
+          `Choose a connection, or enter a quick connection string (host:port:user:password) for ${file}`,
+        );
+      });
+    }
   });
 
   describe("getActiveFileUri", () => {
@@ -891,6 +917,49 @@ describe("workspaceCommand", () => {
     it("should fall back to the REPL when there is no active target", async () => {
       const result = await workspaceCommand.resolveRunTarget(unassignedUri);
       assert.deepStrictEqual(result, { kind: "repl" });
+    });
+  });
+
+  describe("runsOnRepl", () => {
+    const unassignedUri = vscode.Uri.file("unassigned.q");
+    let retrieveConnectedConnectionStub: sinon.SinonStub;
+
+    beforeEach(() => {
+      retrieveConnectedConnectionStub = sinon.stub(
+        ConnectionManagementService.prototype,
+        "retrieveConnectedConnection",
+      );
+      setActiveTarget(undefined);
+    });
+
+    afterEach(() => {
+      setActiveTarget(undefined);
+      ext.connectionConsoles.clear();
+    });
+
+    it("should be true for a file assigned to the REPL", () => {
+      assert.strictEqual(workspaceCommand.runsOnRepl(replUri), true);
+    });
+
+    it("should be false for a file assigned to a connection", () => {
+      retrieveConnectedConnectionStub.returns(undefined);
+      assert.strictEqual(workspaceCommand.runsOnRepl(kdbUri), false);
+      assert.strictEqual(workspaceCommand.runsOnRepl(notebookUri), false);
+      sinon.assert.notCalled(retrieveConnectedConnectionStub);
+    });
+
+    it("should be true for an unassigned file unless a connected connection is the active target", () => {
+      assert.strictEqual(workspaceCommand.runsOnRepl(unassignedUri), true);
+      setActiveTarget({ kind: "repl" });
+      assert.strictEqual(workspaceCommand.runsOnRepl(unassignedUri), true);
+    });
+
+    it("should be false for an unassigned file when a connected connection is the active target", () => {
+      ext.connectionConsoles.set("local", <any>{});
+      setActiveTarget({ kind: "connection", connLabel: "local" });
+      retrieveConnectedConnectionStub.returns(<any>{ connLabel: "local" });
+      assert.strictEqual(workspaceCommand.runsOnRepl(unassignedUri), false);
+      sinon.assert.calledWith(retrieveConnectedConnectionStub, "local");
     });
   });
 

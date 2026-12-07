@@ -104,6 +104,19 @@ describe("The Insights scratchpad", () => {
       assert.deepStrictEqual(insights.calls(RESET), []);
     });
 
+    it("resets the connection of the file in front from its editor", async () => {
+      await focus(TIMED_FILE);
+      insights.clear();
+      answer(CONFIRMATION, "Yes");
+
+      await vscode.commands.executeCommand("kdb.scratchpad.editor.reset");
+
+      await until(
+        () => insights.calls(RESET).length > 0,
+        "the reset to be sent",
+      );
+    });
+
     it("refuses a connection that is not an Insights one", async () => {
       await startKdb();
       await reset(KDB);

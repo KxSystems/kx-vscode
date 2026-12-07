@@ -14,14 +14,15 @@
 import * as assert from "node:assert";
 import * as vscode from "vscode";
 
-import { activate, until } from "./utils";
+import { activate, settle, until } from "./utils";
 import { CONNECTION as KDB, kdb, start as startKdb } from "./utils/connection";
 import {
   CONNECTION as INSIGHTS,
   insights,
   start as startInsights,
 } from "./utils/insights";
-import { clear, untilRaised } from "./utils/prompt";
+import { clear, raised, untilRaised } from "./utils/prompt";
+import { runOn, treeItemWithId } from "./utils/tree";
 
 /**
  * Rerunning and copying an entry of the query history.
@@ -111,6 +112,101 @@ describe("Query history", () => {
       } finally {
         await vscode.env.clipboard.writeText(clipboard);
       }
+    });
+  });
+
+  describe("clearing it", () => {
+    const VIEW = "kdb-query-history";
+    const CLEARED = '"HISTORY_TO_CLEAR"';
+    const UNTOUCHED = "UNTOUCHED";
+    let clipboard: string;
+    let ran: string[];
+
+    const seconds = (from: number, to: number) => {
+      const times: string[] = [];
+      for (let at = from - (from % 1000); at <= to; at += 1000) {
+        times.push(new Date(at).toLocaleString());
+      }
+      return times;
+    };
+
+    async function copy(times: string[], attempts: number) {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        for (const time of times) {
+          await vscode.env.clipboard.writeText(UNTOUCHED);
+          await runOn(
+            "kdb.queryHistory.copyQuery",
+            treeItemWithId(VIEW, `${KDB} - ${time}`),
+          ).catch(() => undefined);
+          for (
+            let wait = 0;
+            wait < 4 && (await vscode.env.clipboard.readText()) === UNTOUCHED;
+            wait++
+          ) {
+            await settle();
+          }
+          const copied = await vscode.env.clipboard.readText();
+          if (copied !== UNTOUCHED) {
+            return copied;
+          }
+        }
+      }
+      return UNTOUCHED;
+    }
+
+    async function run(query: string) {
+      await vscode.commands.executeCommand(
+        "kdb.queryHistory.rerun",
+        entry(KDB, query),
+      );
+      await until(
+        () => kdb.queries().some((request) => request.args?.code === query),
+        `${query} to reach ${KDB}`,
+      );
+    }
+
+    async function nextSecond() {
+      const now = new Date().toLocaleString();
+      await until(
+        () => new Date().toLocaleString() !== now,
+        "the clock to reach the next second",
+      );
+    }
+
+    before(async () => {
+      clipboard = await vscode.env.clipboard.readText();
+      kdb.clear();
+      await nextSecond();
+      const from = Date.now();
+      await run(CLEARED);
+      ran = seconds(from, Date.now() + 1000);
+    });
+
+    after(() => vscode.env.clipboard.writeText(clipboard));
+
+    it("lists the query just run", async () => {
+      assert.strictEqual(await copy(ran, 10), CLEARED);
+    });
+
+    it("lists nothing once it is cleared", async () => {
+      assert.strictEqual(await copy(ran, 10), CLEARED);
+
+      await vscode.commands.executeCommand("kdb.queryHistory.clear");
+      clear();
+
+      assert.strictEqual(await copy(ran, 1), UNTOUCHED);
+      assert.deepStrictEqual(raised("copied to clipboard"), []);
+    });
+
+    it.skip("tells apart two queries run on one connection within a second", async () => {
+      await nextSecond();
+      const from = Date.now();
+      await run('"HISTORY_FIRST"');
+      await run('"HISTORY_SECOND"');
+      const times = seconds(from, Date.now());
+
+      assert.strictEqual(times.length, 1, "the queries ran a second apart");
+      assert.strictEqual(await copy(times, 10), '"HISTORY_SECOND"');
     });
   });
 });

@@ -139,7 +139,8 @@ export namespace ext {
   }
 
   export const urlLinks = {
-    survey: "https://t.maze.co/333268148",
+    survey:
+      "https://app.userevidence.com/surveys/08f20f94-7d58-4194-903b-6090a5916028/share",
     suggestFeature: "https://forum.kx.com/c/ideas-feature-requests",
     reportBug: "https://github.com/KxSystems/kx-vscode/issues/new?labels=bug",
   };
@@ -202,8 +203,6 @@ export namespace ext {
   export const functions: Array<string> = [];
   export const variables: Array<string> = [];
   export const tables: Array<string> = [];
-  // eslint-disable-next-line prefer-const
-  export let keywords: Array<string> = [];
 
   export const qObjectCategories = [
     "Dictionaries",
