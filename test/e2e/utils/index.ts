@@ -131,14 +131,19 @@ export const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
 
 // Generous enough for a loaded CI runner; it only costs that long when
 // something is actually wrong.
-export async function until(condition: () => boolean, what: string) {
+export async function until(
+  condition: () => boolean,
+  what: string | (() => string),
+) {
   for (let attempt = 0; attempt < 500; attempt++) {
     if (condition()) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.fail(`timed out waiting for ${what}`);
+  assert.fail(
+    `timed out waiting for ${typeof what === "string" ? what : what()}`,
+  );
 }
 
 export async function activate() {
@@ -222,4 +227,103 @@ export async function waitForLanguageServer(uri: vscode.Uri) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.fail("the language server did not answer");
+}
+
+/**
+ * Runs every cell of a notebook on the KX kernel, and waits for each to show
+ * what came back. The outputs are cleared first, so what is waited for is this
+ * run's and not a previous one's.
+ */
+export async function executeNotebook(notebook: vscode.NotebookDocument) {
+  await vscode.window.showNotebookDocument(notebook);
+  await vscode.commands.executeCommand("notebook.selectKernel", {
+    id: "kx-notebook-1",
+    extension: "KX.kdb",
+  });
+  await vscode.commands.executeCommand("notebook.clearAllCellsOutputs");
+  await until(
+    () => notebook.getCells().every((cell) => cell.outputs.length === 0),
+    "the previous outputs to be cleared",
+  );
+  await vscode.commands.executeCommand("notebook.execute");
+  await until(
+    () => notebook.getCells().every((cell) => cell.outputs.length > 0),
+    `every cell of ${path.basename(notebook.uri.path)} to show its result`,
+  );
+  return outputs(notebook);
+}
+
+/**
+ * Closes a notebook without saving what running it changed, so a fixture is
+ * left as committed and closing the window raises no save prompt.
+ */
+export async function discardNotebook(notebook: vscode.NotebookDocument) {
+  if (notebook.isClosed) {
+    return;
+  }
+  await vscode.window.showNotebookDocument(notebook);
+  await vscode.commands.executeCommand(
+    "workbench.action.revertAndCloseActiveEditor",
+  );
+}
+
+export const SETTINGS = path.join(WORKSPACE, ".vscode", "settings.json");
+
+export function keepSettings() {
+  const original = fs.readFileSync(SETTINGS, "utf8");
+  return async () => {
+    const current = fs.readFileSync(SETTINGS, "utf8");
+    if (current === original) {
+      return;
+    }
+    fs.writeFileSync(SETTINGS, original);
+    const expected = JSON.parse(original);
+    const changed = JSON.parse(current);
+    const keys = Object.keys({ ...changed, ...expected }).filter(
+      (key) => JSON.stringify(changed[key]) !== JSON.stringify(expected[key]),
+    );
+    await until(
+      () =>
+        keys.every(
+          (key) =>
+            JSON.stringify(
+              vscode.workspace.getConfiguration().inspect(key)?.workspaceValue,
+            ) === JSON.stringify(expected[key]),
+        ),
+      `the workspace settings to be restored: ${keys.join(", ")}`,
+    );
+  };
+}
+
+export const assigned = (map: "connectionMap" | "targetMap" | "timeoutMap") =>
+  (vscode.workspace.getConfiguration("kdb").inspect(map)?.workspaceValue ??
+    {}) as { [key: string]: string | number };
+
+export async function assign(
+  map: "connectionMap" | "targetMap" | "timeoutMap",
+  entries: { [key: string]: string | number | undefined },
+) {
+  await vscode.workspace
+    .getConfiguration("kdb")
+    .update(
+      map,
+      { ...assigned(map), ...entries },
+      vscode.ConfigurationTarget.Workspace,
+    );
+}
+
+export function scratch(name: string) {
+  const folder = `scratch-${name}`;
+  const directory = path.join(WORKSPACE, folder);
+  return {
+    directory,
+    uri: (file: string) => vscode.Uri.file(path.join(directory, file)),
+    relative: (file: string) => `${folder}/${file}`,
+    write: (file: string, content: string) => {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, file), content);
+      return vscode.Uri.file(path.join(directory, file));
+    },
+    clear: () => fs.rmSync(directory, { recursive: true, force: true }),
+  };
 }

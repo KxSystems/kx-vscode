@@ -444,7 +444,64 @@ describe("Executing on a kdb+ connection", () => {
         .join("\n");
 
       assert.ok(output.includes(FAILURE), `the error is not shown:\n${output}`);
+
+      // The failure has to stop the run, not just be shown. notebook.execute
+      // only resolves once the execute handler has returned, so by now any
+      // later cell the run went on to would already have been sent and ended.
+      await until(
+        () => notebook.cellAt(0).executionSummary?.success === false,
+        "the failing cell to be marked failed",
+      );
+      assert.strictEqual(
+        kdb.queries().length,
+        1,
+        "a cell after the failing one still ran",
+      );
+      assert.strictEqual(
+        notebook.cellAt(1).outputs.length,
+        0,
+        "the cell after the failing one produced output",
+      );
+      assert.strictEqual(
+        // Queued but never started: VS Code leaves an empty summary.
+        notebook.cellAt(1).executionSummary?.executionOrder,
+        undefined,
+        "the cell after the failing one was executed",
+      );
     });
+  });
+
+  describe("when the globals poll does not answer with a table", () => {
+    after(() => {
+      kdb.globals = undefined;
+    });
+
+    // The poll follows every query, and its answer arrives on node-q's socket
+    // callback: a throw there escapes as an uncaught exception and can drop a
+    // response sharing its chunk, leaving later queries on the connection
+    // waiting for answers that were handed to someone else.
+    for (const [shape, globals] of [
+      ["a dictionary", { a: 1, b: 2 }],
+      ["a string", "wrapped"],
+    ] as const) {
+      it(`keeps running queries when it answers with ${shape}`, async () => {
+        kdb.globals = globals;
+        await focus(Q_WORKBOOK);
+
+        for (const attempt of ["first", "second"]) {
+          const code = await run("kdb.execute.fileQuery");
+          await until(
+            () => kdb.requests.some((r) => r.fn === ".vscode.listMem"),
+            `the globals poll after the ${attempt} run`,
+          );
+
+          assert.ok(
+            code.includes(TWO_STATEMENTS),
+            `the ${attempt} run did not reach the connection:\n${code}`,
+          );
+        }
+      });
+    }
   });
 
   describe("the connection console", () => {
@@ -551,6 +608,30 @@ describe("Executing on a kdb+ connection", () => {
         before,
         "the console printed the result as well",
       );
+    });
+  });
+
+  describe("behind a gateway that wraps every result", () => {
+    after(async () => {
+      kdb.envelope = undefined;
+      await vscode.commands.executeCommand("kdb.results.destination.terminal");
+    });
+
+    // Its envelope reuses the wrapper's key names, but the data is not the
+    // structured text the results view asks for.
+    it("finishes the query rather than leaving it running", async () => {
+      await vscode.commands.executeCommand("kdb.results.destination.view");
+      await focus(Q_FILE);
+      kdb.envelope = { error: false, data: "OK" };
+
+      kdb.clear();
+      let finished = false;
+      vscode.commands
+        .executeCommand("kdb.execute.fileQuery")
+        .then(() => (finished = true));
+
+      await until(() => finished, "the query to finish");
+      assert.strictEqual(kdb.queries().length, 1, "the query was not sent");
     });
   });
 

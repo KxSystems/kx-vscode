@@ -15,6 +15,10 @@
     "context.q": "TESTLOCAL",
     "offer.q": "TESTOFFER",
     "error.kxnb": "TESTLOCAL",
+    "rowLimit.kxnb": "TESTLOCAL",
+    "rowLimit.kdb.q": "TESTLOCAL",
+    "rowLimit.kdb.py": "TESTLOCAL",
+    "rowLimit.repl.kxnb": "REPL",
     "pinned.q": "REPL",
     "insights.q": "TESTINSIGHTS",
     "insights.py": "TESTINSIGHTS",
@@ -31,6 +35,7 @@
     "lambda.target.q": "TESTINSIGHTS",
     "populate.kxnb": "TESTINSIGHTS",
     "image.kxnb": "TESTINSIGHTS",
+    "rowLimit.insights.kxnb": "TESTINSIGHTS",
     "timeout.q": "TESTINSIGHTS",
     "timeout.target.q": "TESTINSIGHTS",
     "recent.q": "TESTRECENT",
@@ -52,5 +57,6 @@
   "files.simpleDialog.enable": true,
   "explorer.confirmDelete": false,
   "explorer.confirmDragAndDrop": false,
-  "explorer.confirmPasteNative": false
+  "explorer.confirmPasteNative": false,
+  "files.enableTrash": false
 }

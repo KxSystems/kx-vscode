@@ -23,6 +23,20 @@ npm run package        # vsce package → .vsix
 
 F5 launches the Extension Development Host (needs a prior `build` or `watch`).
 
+### Manual testing (agent-driven)
+
+An agent can test the extension like a human tester: it drives a real VS Code
+window (via Playwright) against real authenticated q, one command at a time,
+reading what is on screen and adapting. Read
+[tools/manual-test/README.md](tools/manual-test/README.md) first; it covers
+setup, the commands and the pinned VS Code version.
+
+It is slow and token-expensive, so use it only when asked, or for what
+`test:e2e` (below) can't cover: real q, real webview rendering and interaction,
+exploratory or release walkthroughs. Otherwise prefer `test:e2e`. On native
+Windows, where e2e doesn't run, tell the user `test:e2e` would be faster under
+WSL.
+
 ### Tests
 
 **Mocha**, with **Sinon** for stubs and **proxyquire**/**mock-fs** for module
@@ -112,6 +126,10 @@ asset.
   REST/WebSocket), `ReplConnection`.
 - **`src/services/`** — VS Code providers: tree data, webview/custom-editor,
   notebook, completion/quickfix.
+- **`src/debugger/`**: the q debug adapter (DAP, inline in the extension host),
+  driving a local q through its `q))` debugger prompt in a **q Debug**
+  terminal. It reads program structure from the language server's
+  `kdb.qls.*` requests (`server/src/structure.ts`).
 - **`src/commands/`**, **`src/models/`**, **`src/utils/`**,
   **`src/validators/`** — command handlers, data models, helpers (config,
   telemetry, secret storage, execution console) and input validators.

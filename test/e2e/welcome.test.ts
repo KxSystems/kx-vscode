@@ -14,7 +14,9 @@
 import * as assert from "node:assert";
 import * as vscode from "vscode";
 
-import { activate, file, focus, until } from "./utils";
+import { activate, file, focus, settle, until } from "./utils";
+import * as dialog from "./utils/dialog";
+import * as prompt from "./utils/prompt";
 import { Webview, webview } from "./utils/webview";
 
 /**
@@ -216,6 +218,35 @@ describe("Welcome", () => {
         before: false,
         posted: [true],
       });
+    });
+  });
+
+  describe("Install KDB-X", () => {
+    const LICENSE = "Paste the base64 encoded license string";
+
+    beforeEach(() => {
+      dialog.clear();
+      prompt.clear();
+    });
+
+    after(() => dialog.uninstall());
+
+    it("asks for the license and installs nothing without one", async () => {
+      dialog.cancels("input", LICENSE);
+
+      await vscode.commands.executeCommand("kdb.install.kdbx");
+      await settle();
+
+      const [asked] = dialog.raised("input");
+      assert.strictEqual(asked?.prompt, LICENSE);
+      assert.strictEqual(asked.options.ignoreFocusOut, true);
+      assert.ok(
+        !vscode.window.terminals.some(
+          (terminal) => terminal.name === "Install KDB-X",
+        ),
+        "an install terminal was opened",
+      );
+      assert.deepStrictEqual(prompt.raised("KDB-X"), []);
     });
   });
 });
