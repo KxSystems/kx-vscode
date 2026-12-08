@@ -15,6 +15,8 @@ import {
   DebugSession,
   InitializedEvent,
   StoppedEvent,
+  ContinuedEvent,
+  InvalidatedEvent,
   TerminatedEvent,
   ExitedEvent,
   OutputEvent,
@@ -34,26 +36,66 @@ import type { LanguageClient } from "vscode-languageclient/node";
 
 import {
   debugWorkingDirectory,
+  focusAfterStop,
   getOrCreateDebugTerminal,
 } from "./debugTerminal";
+import { emitOnNewLine, LiveOutputForwarder } from "./outputForwarder";
 import {
-  bannerStart,
+  frameDisplayName,
   funcName,
-  isCaretLine,
+  HEADER_RE,
   isTrapMarker,
+  markCurrent,
   parseBacktrace,
   parseCurrentPosition,
+  shiftCaret,
   suspendBanner,
+  wrapLine,
   type QFrame,
   type QPosition,
 } from "./qBacktrace";
-import { QProcess, type QCommandResult } from "./qProcess";
-import type {
-  LambdaSpan,
-  LineIdentifier,
-  StatementSeparator,
-  StructureRequests,
-} from "../../server/src/protocol";
+import { QProcess, type QCommandResult, type StopReason } from "./qProcess";
+import {
+  ANON_PREFIX,
+  anonKey,
+  blankOut,
+  CAPTURE,
+  dbgCall,
+  isConsoleCommand,
+  isSafeLookup,
+  NAMESPACE_PROBE,
+  offsetIn,
+  qIdentVector,
+  qSymbolVector,
+  qText,
+  sliceLines,
+  trapKeyOf,
+  withoutComment,
+  type QLambdaTarget,
+} from "./qText";
+import {
+  errorLine,
+  isStringArray,
+  isValueView,
+  lastJson,
+  type EvaluateBody,
+  type ShownValue,
+  type ValueView,
+} from "./qValues";
+import {
+  Stepper,
+  type ProgramCounter,
+  type StepPosition,
+  type StopKind,
+} from "./stepping";
+import {
+  statementAt,
+  statementStart,
+  StructureClient,
+  type ProgramStructure,
+  type QStatement,
+} from "./structureClient";
+import { Traps } from "./traps";
 
 const THREAD_ID = 1;
 
@@ -63,13 +105,17 @@ const GLOBALS_VAR_REF = 999;
 
 const VALUE_REF_BASE = 100000;
 
-const MAX_STEPS = 100000;
-
 const MAX_FRAME_MOVES = 128;
 
 const MAX_POPS = 64;
 
 const STOP_GRACE_MS = 2000;
+
+const EXCEPTION_WIDTH = 100;
+
+const RETURN_RE = /^[:']/;
+
+const UNWIND_RE = /^(?:\\$|')/;
 
 interface QLaunchRequestArguments extends DebugProtocol.LaunchRequestArguments {
   program: string;
@@ -79,365 +125,30 @@ interface QLaunchRequestArguments extends DebugProtocol.LaunchRequestArguments {
   verboseTrace?: boolean;
 }
 
-interface QLambdaTarget {
-  name: string;
-  descentPath: number[];
-
-  backtraceName?: string;
-}
-
-interface QStatement {
-  startLine: number;
-  startColumn: number;
-  endLine: number;
-  text: string;
-
-  namespace: string;
-}
-
-const SAFE_LOOKUP_RE = /^[.a-zA-Z][\w.]*$/;
-function isSafeLookup(expression: string): boolean {
-  return SAFE_LOOKUP_RE.test(expression.trim());
-}
-
-const CAPTURE = ".dbg.v::(";
-const NAMESPACE_PROBE = '.dbg.ns:string system"d"';
-
-function isConsoleCommand(text: string): boolean {
-  return text.endsWith(";") || text.startsWith("\\") || /^[kps]\)/.test(text);
-}
-
-function withoutComment(text: string): string {
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quoted) {
-      if (c === "\\") i++;
-      else if (c === '"') quoted = false;
-    } else if (c === '"') {
-      quoted = true;
-    } else if (c === "/" && (i === 0 || /\s/.test(text[i - 1]))) {
-      return text.slice(0, i).trimEnd();
-    }
-  }
-  return text;
-}
-
-type ValueView = [string, number];
-
-function isValueView(value: unknown): value is ValueView {
-  return (
-    Array.isArray(value) &&
-    value.length === 2 &&
-    typeof value[0] === "string" &&
-    Number.isInteger(value[1])
-  );
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((v) => typeof v === "string");
-}
-
-function lastJson(output: string): unknown {
-  const lines = output.trimEnd().split("\n");
-  try {
-    return JSON.parse(lines[lines.length - 1]);
-  } catch {
-    return undefined;
-  }
-}
-
-function errorLine(output: string): string {
-  const lines = output.trim().split("\n");
-  return lines.find((line) => line.trimStart().startsWith("'")) ?? lines[0];
-}
-
-interface ShownValue {
-  line: string;
-  ref: number;
-}
-
-interface EvaluateBody {
-  result: string;
-  variablesReference: number;
-}
-
-function qText(value: string): string {
-  return `(),"${value
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, "\\n")
-    .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t")}"`;
-}
-
-const HEADER_RE = /^((?:>>|\s\s)\[\d+\]\s\s?)(.*?):(\d+):\s(.*)$/;
-
-function shiftCaret(lines: string[], at: number, delta: number, from: number) {
-  const next = lines[at + 1];
-  if (delta === 0 || next === undefined || !isCaretLine(next)) return;
-  const caret = next.indexOf("^");
-  if (caret < from) return;
-  lines[at + 1] = " ".repeat(Math.max(from, caret - delta)) + next.slice(caret);
-}
-
-const EXCEPTION_WIDTH = 100;
-
-function wrapLine(line: string, width: number): string[] {
-  const parts: string[] = [];
-  for (let at = 0; at < line.length; at += width) {
-    parts.push(line.slice(at, at + width));
-  }
-  return parts.length > 0 ? parts : [""];
-}
-
-type StepMode = "over" | "into" | "out";
-
 interface ForwardedResult extends QCommandResult {
   trapped: boolean;
 }
 
-interface ProgramCounter {
-  index: number;
-  length: number;
+interface ReportedStop {
   depth: number;
-  position: number;
+  reason: StopKind;
+  stopReason: StopReason | undefined;
+  errorMessage: string | undefined;
+  trace: string;
+  topLevel?: QStatement;
 }
 
-function isPhantomStep(
-  prev: ProgramCounter | undefined,
-  next: ProgramCounter | undefined,
-): boolean {
-  return (
-    prev !== undefined &&
-    next !== undefined &&
-    prev.depth === next.depth &&
-    next.length > 3 &&
-    next.index === next.length - 3 &&
-    next.index - prev.index > 2
-  );
+function resumes(line: string, exception: boolean): boolean {
+  return line === "\\" || RETURN_RE.test(line) || (!exception && line === ">");
 }
 
-const ANON_PREFIX = ".dbg.a";
-
-function anonKey(line: number, column: number): string {
-  return `${line}:${column}`;
-}
-
-function offsetIn(
-  stmt: { startLine: number; startColumn: number; text: string },
-  line: number,
-  column: number,
-): number {
-  const lines = stmt.text.split("\n");
-  const row = line - stmt.startLine;
-  let offset = 0;
-  for (let i = 0; i < row; i++) offset += lines[i].length + 1;
-  return offset + (row === 0 ? column - stmt.startColumn : column);
-}
-
-function sliceLines(lines: string[], span: LambdaSpan): string {
-  if (span.line === span.endLine) {
-    return lines[span.line - 1].slice(span.column, span.endColumn);
-  }
-  return [
-    lines[span.line - 1].slice(span.column),
-    ...lines.slice(span.line, span.endLine - 1),
-    lines[span.endLine - 1].slice(0, span.endColumn),
-  ].join("\n");
-}
-
-function blankOut(text: string, replacement: string): string {
-  return text
-    .split("\n")
-    .map((part, i) =>
-      i === 0 ? replacement.padEnd(part.length) : " ".repeat(part.length),
-    )
-    .join("\n");
-}
-
-function qLongList(nums: number[]): string {
-  return `\`long$(${nums.join(";")})`;
-}
-
-function qSymbolVector(names: string[]): string {
-  if (names.length === 0) return "`symbol$()";
-  if (names.length === 1) return `enlist \`${names[0]}`;
-  return "`" + names.join("`");
-}
-function qIdentVector(names: string[]): string {
-  if (names.length === 1) return `enlist ${names[0]}`;
-  return `(${names.join(";")})`;
-}
-
-function trapKeyOf(target: QLambdaTarget): string {
-  return `${stripLeadingDots(target.name)}#${target.descentPath.join(",")}`;
-}
-
-function dbgCall(fn: string, target: QLambdaTarget): string {
-  return `.dbg.${fn}[\`${target.name};${qLongList(target.descentPath)}]`;
+function sameStack(a: string, b: string): boolean {
+  const unmarked = (trace: string) => trace.replace(/^>>/gm, "  ");
+  return unmarked(a) === unmarked(b);
 }
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-function couldBeSuspendPrefix(text: string): boolean {
-  return (
-    text === "" ||
-    /^#\d*\s*$/.test(text) ||
-    /^>{1,2}(\[\d*\]?\s?)?$/.test(text) ||
-    /^ {1,2}(\[\d*\]?\s?)?$/.test(text)
-  );
-}
-
-function emitOnNewLine(driver: QProcess, text: string): void {
-  driver.emit("data", (driver.atLineStart ? "" : "\n") + text);
-}
-
-class LiveOutputForwarder {
-  private held: string[] = [];
-  private partial = "";
-  private partialShown = false;
-  private shownLine = "";
-  private previous: string | undefined;
-  private sawContent = false;
-
-  public constructor(
-    private readonly hideBanner: boolean,
-    private readonly driver: QProcess,
-  ) {}
-
-  public push(chunk: string): void {
-    const parts = chunk.split("\n");
-    const tail = parts.pop() ?? "";
-    for (const part of parts) this.pushLine(part);
-    this.pushPartial(tail);
-  }
-
-  public finish(trapped: boolean): void {
-    const lines = this.partial ? [...this.held, this.partial] : this.held;
-    if (this.driver.suspended) {
-      let start = bannerStart(lines, this.previous);
-      if (!trapped && isTrapMarker(lines[start]) && start + 1 < lines.length) {
-        start++;
-      }
-      this.emitLines(lines.slice(0, start));
-    } else {
-      this.emitLines(this.held);
-      this.emit(this.partial);
-    }
-    this.held = [];
-    this.partial = "";
-  }
-
-  private pushLine(text: string): void {
-    if (this.partialShown) {
-      this.partialShown = false;
-      this.previous = this.shownLine + text;
-      this.shownLine = "";
-      this.emit(text + "\n");
-      return;
-    }
-    const line = this.partial + text;
-    this.partial = "";
-    if (!this.hideBanner) {
-      this.emit(line + "\n");
-      return;
-    }
-    this.held.push(line);
-    const start = bannerStart(this.held, this.previous);
-    this.emitLines(this.held.slice(0, start));
-    this.held = this.held.slice(start);
-  }
-
-  private pushPartial(text: string): void {
-    if (text.length === 0) return;
-    if (this.partialShown) {
-      this.shownLine += text;
-      this.emit(text);
-      return;
-    }
-    this.partial += text;
-    if (
-      !this.hideBanner ||
-      (this.held.length === 0 && !couldBeSuspendPrefix(this.partial))
-    ) {
-      this.partialShown = true;
-      this.shownLine = this.partial;
-      this.emit(this.partial);
-      this.partial = "";
-    }
-  }
-
-  private emitLines(lines: string[]): void {
-    if (lines.length > 0) this.previous = lines[lines.length - 1];
-    this.emit(lines.map((line) => line + "\n").join(""));
-  }
-
-  private emit(text: string): void {
-    if (text.length === 0) return;
-    if (!this.sawContent) {
-      const stripped = text.replace(/^\n+/, "");
-      if (stripped.length === 0) return;
-
-      this.sawContent = true;
-      emitOnNewLine(this.driver, stripped);
-      return;
-    }
-    this.driver.emit("data", text);
-  }
-}
-
-function stripLeadingDots(name: string): string {
-  return name.replace(/^\.+/, "");
-}
-
-function statementAt(
-  statements: QStatement[],
-  line: number,
-): QStatement | undefined {
-  return statements.find((s) => line >= s.startLine && line <= s.endLine);
-}
-
-function frameDisplayName(frame: QFrame, mappedFile?: string): string {
-  const name = funcName(frame.text);
-  if (name?.startsWith(ANON_PREFIX)) return "<lambda>";
-  return name ?? (mappedFile ? path.basename(mappedFile) : frame.text);
-}
-
-function statementId(
-  seps: StatementSeparator[],
-  line: number | undefined,
-  col: number | undefined,
-): number {
-  if (line === undefined) return 0;
-  let id = 0;
-  for (const s of seps) {
-    if (s.line < line || (s.line === line && s.column <= (col ?? 0))) id++;
-  }
-  return id;
-}
-
-function statementStart(
-  seps: StatementSeparator[],
-  lineText: string,
-  line: number,
-  col: number,
-): number {
-  let start = 0;
-  for (const s of seps) {
-    const before = s.line < line || (s.line === line && s.column < col);
-    if (!before) continue;
-    start = s.line === line ? s.column + 1 : 0;
-  }
-  while (
-    start < lineText.length &&
-    (lineText[start] === " " || lineText[start] === "\t")
-  ) {
-    start++;
-  }
-  return start;
 }
 
 class QDebugSession extends DebugSession {
@@ -469,10 +180,6 @@ class QDebugSession extends DebugSession {
 
   private topLevelPaused: QStatement | undefined;
 
-  private readonly armedTraps = new Map<string, QLambdaTarget>();
-
-  private readonly stepInTraps = new Map<string, QLambdaTarget>();
-
   private static readonly tempDirPrograms = new Map<string, string>();
 
   private tempDir: string | undefined;
@@ -489,6 +196,8 @@ class QDebugSession extends DebugSession {
   private qCurrentIndex = 0;
 
   private qExecIndex = 0;
+
+  private qTypedIndex = 0;
 
   private currentMarker: { line: number; col: number } | undefined;
   private readonly sourceCache = new Map<string, string>();
@@ -513,18 +222,102 @@ class QDebugSession extends DebugSession {
 
   private pendingOp: Promise<unknown> = Promise.resolve();
 
+  private ended = false;
+
+  private reported: ReportedStop | undefined;
+
+  private readonly outerStops: ReportedStop[] = [];
+
+  private adhoc:
+    { stmt: QStatement; reason: "breakpoint" | "step" } | undefined;
+
+  private typedStop = false;
+
+  private following: string[] | undefined;
+
+  private focusing: vscode.Disposable | undefined;
+
+  private invalidates = false;
+
+  private readonly onInput = (line: string) => {
+    if (this.following) {
+      this.following.push(line);
+      return Promise.resolve();
+    }
+    if (!this.reported) return undefined;
+    this.following = [];
+    return this.settle(async () => {
+      try {
+        await this.runTyped(line);
+      } finally {
+        this.sendFollowing();
+      }
+    });
+  };
+
+  private readonly structure: ProgramStructure;
+
+  private readonly traps: Traps;
+
+  private readonly stepper: Stepper;
+
   public constructor(
-    private readonly getClient: () => LanguageClient | undefined,
+    getClient: () => LanguageClient | undefined,
     private readonly debugHelperScript: string,
   ) {
     super();
     this.setDebuggerLinesStartAt1(true);
     this.setDebuggerColumnsStartAt1(false);
+    this.structure = new StructureClient(getClient, (file, line, column) =>
+      file === this.programPath
+        ? this.anonAliases.get(anonKey(line, column))
+        : undefined,
+    );
+    this.traps = new Traps(
+      {
+        suspended: () => this.driver?.suspended === true,
+        programPath: () => this.programPath,
+        evaluate: (expr) => this.evaluate(expr),
+        evaluateName: (expr) => this.evaluateName(expr),
+        frames: () => this.frames(),
+      },
+      this.structure,
+      this.requestedBreakpoints,
+    );
+    this.stepper = new Stepper(
+      {
+        driver: () => this.driver,
+        topLevelPaused: () => this.topLevelPaused,
+        programPath: () => this.programPath,
+        position: () => this.position(),
+        stepPosition: () => this.stepPosition(),
+        programCounter: () => this.programCounter(),
+        backtrace: () => this.backtrace(),
+        resetFramePointer: () => this.resetFramePointer(),
+        mapToProgram: (file) => this.mapToProgram(file),
+        programColumn: (pos) => this.programColumn(pos),
+        lineOf: (pos) => this.lineOf(pos),
+        ensureVirtualSource: (name) => this.ensureVirtualSource(name),
+        isBreakpointLine: (file, line) => this.isBreakpointLine(file, line),
+        advanceStatement: (stmt, stepInto) =>
+          this.advanceStatement(stmt, stepInto),
+        pauseAfterStep: () => this.pauseAfterStep(),
+        runStatements: () => this.runStatements(),
+        reportStopped: (reason) => this.reportStopped(reason),
+        reportOuterStop: () => this.reportOuterStop(),
+        notify: (message) =>
+          this.sendEvent(new OutputEvent(message, "console")),
+      },
+      this.structure,
+      this.traps,
+    );
   }
 
   protected initializeRequest(
     response: DebugProtocol.InitializeResponse,
+    args?: DebugProtocol.InitializeRequestArguments,
   ): void {
+    this.invalidates = args?.supportsInvalidatedEvent === true;
     response.body = response.body ?? {};
     response.body.supportsConfigurationDoneRequest = true;
     response.body.supportsEvaluateForHovers = true;
@@ -561,8 +354,10 @@ class QDebugSession extends DebugSession {
     this.requestedBreakpoints.set(file, lines);
 
     const [lambdas, statements] = await Promise.all([
-      Promise.all(lines.map((line) => this.breakpointLambdaAt(file, line))),
-      this.topLevelStatements(file),
+      Promise.all(
+        lines.map((line) => this.structure.breakpointLambdaAt(file, line)),
+      ),
+      this.structure.topLevelStatements(file),
     ]);
     response.body = {
       breakpoints: lines.map((line, i) =>
@@ -582,7 +377,7 @@ class QDebugSession extends DebugSession {
       await this.settle(async () => {
         if (!this.driver?.suspended) return;
         const onStack = await this.onStackTrapKeys();
-        await this.syncBreakpoints(this.loadedThroughLine, {
+        await this.traps.syncBreakpoints(this.loadedThroughLine, {
           armOnly: true,
           skipKeys: onStack,
         });
@@ -641,12 +436,13 @@ class QDebugSession extends DebugSession {
     }
 
     this.onExited = (code: number) => {
-      this.sendEvent(new TerminatedEvent());
+      this.terminate();
       this.sendEvent(new ExitedEvent(code));
 
       QDebugSession.releasing = this.release();
     };
     this.driver.on("exit", this.onExited);
+    this.driver.inputHandler = this.onInput;
 
     this.started = true;
     this.sendResponse(response);
@@ -836,9 +632,14 @@ class QDebugSession extends DebugSession {
     }
 
     const topLevel = this.topLevelPaused !== undefined;
+    let depth = 0;
     const body =
       topLevel || this.driver?.suspended
-        ? await this.settle(() => this.evaluateBody(expression, args))
+        ? await this.settle(() => {
+            depth = this.reported?.depth ?? 0;
+            const run = () => this.evaluateBody(expression, args);
+            return args.context === "watch" ? run() : this.leaveStop(run);
+          })
         : undefined;
     if (body === undefined) {
       this.sendErrorResponse(response, {
@@ -851,7 +652,10 @@ class QDebugSession extends DebugSession {
     this.sendResponse(response);
 
     if (!topLevel && !this.driver?.suspended && !this.topLevelPaused) {
-      this.sendEvent(new TerminatedEvent());
+      if (this.adhoc) await this.settle(() => this.runStatements());
+      else this.terminate();
+    } else if (this.driver?.suspended && this.driver.promptDepth < depth) {
+      await this.settle(() => this.reportOuterStop());
     }
   }
 
@@ -864,7 +668,7 @@ class QDebugSession extends DebugSession {
   ): Promise<void> {
     response.body = { allThreadsContinued: true };
     this.sendResponse(response);
-    await this.settle(() => this.resume());
+    await this.settle(() => this.leaveStop(() => this.resume()));
   }
 
   protected nextRequest(response: DebugProtocol.NextResponse): void {
@@ -873,7 +677,7 @@ class QDebugSession extends DebugSession {
 
   private async onNext(response: DebugProtocol.NextResponse): Promise<void> {
     this.sendResponse(response);
-    await this.settle(() => this.stepStatement());
+    await this.settle(() => this.leaveStop(() => this.stepper.stepStatement()));
   }
 
   protected stepInRequest(response: DebugProtocol.StepInResponse): void {
@@ -884,7 +688,7 @@ class QDebugSession extends DebugSession {
     response: DebugProtocol.StepInResponse,
   ): Promise<void> {
     this.sendResponse(response);
-    await this.settle(() => this.stepInto());
+    await this.settle(() => this.leaveStop(() => this.stepper.stepInto()));
   }
 
   protected stepOutRequest(response: DebugProtocol.StepOutResponse): void {
@@ -895,12 +699,12 @@ class QDebugSession extends DebugSession {
     response: DebugProtocol.StepOutResponse,
   ): Promise<void> {
     this.sendResponse(response);
-    await this.settle(() => this.stepOut());
+    await this.settle(() => this.leaveStop(() => this.stepper.stepOut()));
   }
 
   protected terminateRequest(response: DebugProtocol.TerminateResponse): void {
     this.sendResponse(response);
-    this.sendEvent(new TerminatedEvent());
+    this.terminate();
     QDebugSession.releasing = this.release();
   }
 
@@ -915,6 +719,13 @@ class QDebugSession extends DebugSession {
     if (this.released) return;
     this.released = true;
     this.cancelled = true;
+    this.adhoc = undefined;
+    this.reported = undefined;
+    this.following = undefined;
+    this.cancelFocus();
+    if (this.driver?.inputHandler === this.onInput) {
+      this.driver.inputHandler = undefined;
+    }
     if (QDebugSession.current === this) QDebugSession.current = undefined;
     if (this.onExited && this.driver) {
       this.driver.off("exit", this.onExited);
@@ -927,10 +738,7 @@ class QDebugSession extends DebugSession {
       const driver = this.driver;
       await this.abortToTop().catch(() => undefined);
 
-      for (const target of [
-        ...this.armedTraps.values(),
-        ...this.stepInTraps.values(),
-      ]) {
+      for (const target of this.traps.all()) {
         await driver
           .sendCommand(dbgCall("bu", target), false)
           .catch(() => undefined);
@@ -949,8 +757,7 @@ class QDebugSession extends DebugSession {
     }
 
     if (this.driver) this.driver.verbose = false;
-    this.armedTraps.clear();
-    this.stepInTraps.clear();
+    this.traps.clear();
     if (this.tempDir) {
       await rm(this.tempDir, { recursive: true, force: true }).catch(
         () => undefined,
@@ -1019,14 +826,14 @@ class QDebugSession extends DebugSession {
       this.sendEvent(
         new OutputEvent(`Cannot read program: ${programPath}\n`, "stderr"),
       );
-      this.sendEvent(new TerminatedEvent());
+      this.terminate();
       return;
     }
     this.programPath = programPath;
     this.tempDir = mkdtempSync(path.join(tmpdir(), "kdb-debug-"));
 
     QDebugSession.tempDirPrograms.set(path.basename(this.tempDir), programPath);
-    this.statements = await this.topLevelStatements(programPath);
+    this.statements = await this.structure.topLevelStatements(programPath);
     this.stmtIndex = 0;
 
     this.currentNamespace = ".";
@@ -1038,6 +845,10 @@ class QDebugSession extends DebugSession {
 
   private async runStatements(): Promise<void> {
     if (!this.driver) return;
+    if (this.adhoc) {
+      this.reportTopLevelStopped(this.adhoc.stmt, this.adhoc.reason);
+      return;
+    }
     try {
       while (this.stmtIndex < this.statements.length) {
         if (this.cancelled) return;
@@ -1055,17 +866,17 @@ class QDebugSession extends DebugSession {
         if (this.cancelled) return;
 
         if (this.driver.suspended) {
-          if (await this.handleSuspension()) return;
+          if (await this.stepper.handleSuspension()) return;
         }
       }
       await this.flushValue();
-      this.sendEvent(new TerminatedEvent());
+      this.terminate();
     } catch (err) {
       if (this.cancelled) return;
       this.sendEvent(
         new OutputEvent(`Debugger error: ${errText(err)}\n`, "stderr"),
       );
-      this.sendEvent(new TerminatedEvent());
+      this.terminate();
     }
   }
 
@@ -1076,7 +887,8 @@ class QDebugSession extends DebugSession {
       this.requestedBreakpoints.get(this.programPath) ?? []
     ).filter((line) => line >= stmt.startLine && line <= stmt.endLine);
     for (const line of lines) {
-      if (!(await this.breakpointLambdaAt(this.programPath, line))) return true;
+      if (!(await this.structure.breakpointLambdaAt(this.programPath, line)))
+        return true;
     }
     return false;
   }
@@ -1086,13 +898,25 @@ class QDebugSession extends DebugSession {
     reason: "breakpoint" | "step" = "breakpoint",
   ): void {
     this.topLevelPaused = stmt;
+    this.adhoc = undefined;
+    this.outerStops.length = 0;
+    this.reported = {
+      depth: 1,
+      reason,
+      stopReason: undefined,
+      errorMessage: undefined,
+      trace: "",
+      topLevel: stmt,
+    };
     this.currentFrames = [];
     this.forgetValues();
     this.qCurrentIndex = 0;
     this.currentMarker = { line: stmt.startLine, col: stmt.startColumn };
 
     this.terminal?.show(true);
+    this.driver?.showPrompt();
     this.sendEvent(new StoppedEvent(reason, THREAD_ID));
+    if (this.typedStop) this.focusTerminal();
   }
 
   private async pauseAfterStep(): Promise<void> {
@@ -1110,8 +934,8 @@ class QDebugSession extends DebugSession {
   ): Promise<void> {
     this.topLevelPaused = undefined;
     this.stmtIndex++;
-    await this.syncBreakpoints(this.loadedThroughLine);
-    if (!stepInto) await this.recoverStepInTraps();
+    await this.traps.syncBreakpoints(this.loadedThroughLine);
+    if (!stepInto) await this.traps.recoverStepIn();
     this.stepIntoRoots = stepInto;
     try {
       await this.loadStatement(stmt);
@@ -1119,47 +943,6 @@ class QDebugSession extends DebugSession {
       this.stepIntoRoots = false;
     }
     this.loadedThroughLine = Math.max(this.loadedThroughLine, stmt.endLine);
-  }
-
-  private async stepOverTopLevel(stmt: QStatement): Promise<void> {
-    if (!this.driver) return;
-    await this.advanceStatement(stmt);
-
-    if (this.driver.suspended) {
-      if (await this.handleSuspension()) return;
-    }
-    await this.pauseAfterStep();
-  }
-
-  private async stepIntoTopLevel(stmt: QStatement): Promise<void> {
-    if (!this.driver) return;
-    await this.armStepInTraps(
-      this.programPath,
-      stmt.startLine,
-      stmt.endLine,
-      undefined,
-    );
-    await this.advanceStatement(stmt, true);
-
-    if (this.driver.suspended) {
-      if (this.driver.stopReason === "exception") {
-        await this.reportStopped("exception");
-        return;
-      }
-
-      const trace = await this.backtrace();
-      await this.recoverStepInTraps(parseBacktrace(trace));
-      const pos = parseCurrentPosition(trace);
-      await this.reportStopped(
-        this.isBreakpointLine(this.mapToProgram(pos?.file), pos?.line)
-          ? "breakpoint"
-          : "step",
-      );
-      return;
-    }
-
-    await this.recoverStepInTraps();
-    await this.pauseAfterStep();
   }
 
   private async loadStatement(stmt: QStatement): Promise<QCommandResult> {
@@ -1205,7 +988,7 @@ class QDebugSession extends DebugSession {
     if (!this.driver || !this.tempDir || source === undefined) {
       return stmt.text;
     }
-    const spans = await this.rootLambdas(
+    const spans = await this.structure.rootLambdas(
       this.programPath,
       stmt.startLine,
       stmt.endLine,
@@ -1241,10 +1024,10 @@ class QDebugSession extends DebugSession {
         blankOut(text.slice(from, to), `(${alias})`) +
         text.slice(to);
     }
-    await this.syncBreakpoints(stmt.endLine, { armOnly: true });
+    await this.traps.syncBreakpoints(stmt.endLine, { armOnly: true });
     if (this.stepIntoRoots) {
       for (const alias of aliases) {
-        await this.armStepInTrap({ name: alias, descentPath: [] });
+        await this.traps.armStepInTrap({ name: alias, descentPath: [] });
       }
     }
     return text;
@@ -1293,31 +1076,46 @@ class QDebugSession extends DebugSession {
       return;
     }
     await this.resetFramePointer();
-    if (this.driver.stopReason === "breakpoint") {
+    const reason = this.driver.stopReason;
+    if (reason === "breakpoint") {
       await this.resumeFromBreakpoint();
-    } else if (this.driver.stopReason === "exception") {
-      await this.abortToTop();
-      if (!this.cancelled) this.sendEvent(new TerminatedEvent());
-    } else {
-      await this.abortToTop();
-      await this.runStatements();
+      return;
     }
+    if (this.outerStops.length > 0) {
+      await this.popTo(this.driver.promptDepth - 1);
+      if (this.driver.suspended) {
+        await this.reportOuterStop();
+        return;
+      }
+    }
+    await this.abortToTop();
+    if (reason !== "exception" || this.adhoc) await this.runStatements();
+    else if (!this.cancelled) this.terminate();
   }
 
   private async resumeFromBreakpoint(): Promise<void> {
     const resumeLine = await this.pausedLambdaLine();
     if (resumeLine !== undefined) {
-      const outcome = await this.advanceToBreakpoint(resumeLine);
+      const outcome = await this.stepper.advanceToBreakpoint(resumeLine);
       if (outcome === "exited") {
         await this.runStatements();
+      } else if (outcome === "returned") {
+        await this.reportOuterStop();
       } else {
         await this.reportStopped(outcome);
       }
       return;
     }
 
+    const depth = this.driver?.promptDepth ?? 0;
     await this.continueFromBreakpoint();
-    if (this.driver?.suspended && (await this.handleSuspension())) return;
+    if (this.driver?.suspended) {
+      if (this.driver.promptDepth < depth) {
+        await this.reportOuterStop();
+        return;
+      }
+      if (await this.stepper.handleSuspension()) return;
+    }
     await this.runStatements();
   }
 
@@ -1325,226 +1123,9 @@ class QDebugSession extends DebugSession {
     const pos = await this.position();
     const file = this.mapToProgram(pos?.file);
     if (file === undefined || pos?.line === undefined) return undefined;
-    const here = await this.lambdaPathAt(file, pos.line);
+    const here = await this.structure.lambdaPathAt(file, pos.line);
     if (!here) return undefined;
     return pos.line;
-  }
-
-  private async beginStep(
-    topLevel: (stmt: QStatement) => Promise<void>,
-  ): Promise<boolean> {
-    if (this.topLevelPaused) {
-      await topLevel(this.topLevelPaused);
-      return false;
-    }
-    if (!this.driver?.suspended) {
-      await this.runStatements();
-      return false;
-    }
-    await this.resetFramePointer();
-    return true;
-  }
-
-  private async stepOrigin() {
-    const start = await this.position();
-    if (start?.file === undefined) await this.ensureVirtualSource(start?.name);
-    const startLine = this.lineOf(start);
-    const file = this.mapToProgram(start?.file);
-    const lambda =
-      file && startLine !== undefined
-        ? await this.lambdaPathAt(file, startLine, this.programColumn(start))
-        : undefined;
-    const separators =
-      file && startLine !== undefined
-        ? await this.statementSeparators(file, startLine)
-        : [];
-    let prevId = statementId(separators, startLine, start?.col);
-    const leftStatement = (pos: QPosition | undefined): boolean => {
-      const line = this.lineOf(pos);
-      if (line === undefined || line === lambda?.startLine) return false;
-      const id = statementId(separators, line, pos?.col);
-      if (line !== startLine || id !== prevId) return true;
-      prevId = id;
-      return false;
-    };
-    return { start, startLine, file, lambda, leftStatement };
-  }
-
-  private async enterTrap(
-    pos: QPosition,
-    mode: StepMode,
-    startIndex?: number,
-  ): Promise<"stopped" | "ignored" | number> {
-    const file = this.mapToProgram(pos.file);
-    if (this.isBreakpointLine(file, pos.line)) {
-      await this.reportStopped("breakpoint");
-      return "stopped";
-    }
-    if (mode !== "into") {
-      const lambda =
-        file !== undefined && pos.line !== undefined
-          ? await this.lambdaPathAt(file, pos.line)
-          : undefined;
-      if (
-        lambda &&
-        pos.index !== undefined &&
-        (this.armedTraps.has(trapKeyOf(lambda)) ||
-          (this.stepInTraps.has(trapKeyOf(lambda)) &&
-            startIndex !== undefined &&
-            pos.index > startIndex))
-      ) {
-        return pos.index;
-      }
-      if (mode === "out") return "ignored";
-    }
-    await this.reportStopped("step");
-    return "stopped";
-  }
-
-  private async stepUntil(
-    stops: (pos: QPosition | undefined) => boolean,
-    skipPhantoms = true,
-    mode: StepMode = "over",
-    startIndex?: number,
-  ): Promise<boolean> {
-    if (!this.driver) return false;
-    let pc = skipPhantoms ? await this.programCounter() : undefined;
-    let pendingTrap = false;
-    let trapIndex: number | undefined;
-    let guard = 0;
-    while (this.driver.suspended && guard++ < MAX_STEPS) {
-      const { pos, trapped } = await this.stepPosition();
-      if (!this.driver.suspended) break;
-      if (this.driver.stopReason === "exception") {
-        await this.reportStopped("exception");
-        return true;
-      }
-      if (trapped) pendingTrap = true;
-      if (skipPhantoms) {
-        const prevPc = pc;
-        pc = await this.programCounter();
-        if (isPhantomStep(prevPc, pc) || (pc && pc.position < 0)) continue;
-      }
-      const trap = pendingTrap;
-      pendingTrap = false;
-      if (trapIndex !== undefined) {
-        if (pos?.index === undefined || pos.index >= trapIndex) {
-          if (this.isBreakpointLine(this.mapToProgram(pos?.file), pos?.line)) {
-            await this.reportStopped("breakpoint");
-            return true;
-          }
-          continue;
-        }
-        trapIndex = undefined;
-      } else if (trap && pos) {
-        const outcome = await this.enterTrap(pos, mode, startIndex);
-        if (outcome === "stopped") return true;
-        if (typeof outcome === "number") {
-          trapIndex = outcome;
-          continue;
-        }
-      }
-      if (stops(pos)) {
-        await this.reportStopped("step");
-        return true;
-      }
-    }
-    if (!this.driver.suspended) return false;
-    this.sendEvent(
-      new OutputEvent(
-        `Stopped stepping after ${MAX_STEPS} steps.\n`,
-        "console",
-      ),
-    );
-    await this.reportStopped("pause");
-    return true;
-  }
-
-  private async stepStatement(): Promise<void> {
-    if (!(await this.beginStep((stmt) => this.stepOverTopLevel(stmt)))) return;
-    const { start, leftStatement } = await this.stepOrigin();
-    if (await this.stepUntil(leftStatement, true, "over", start?.index)) return;
-    await this.pauseAfterStep();
-  }
-
-  private async stepInto(): Promise<void> {
-    if (!(await this.beginStep((stmt) => this.stepIntoTopLevel(stmt)))) return;
-    const { start, startLine, file, lambda, leftStatement } =
-      await this.stepOrigin();
-    await this.armStepInTraps(
-      file,
-      startLine,
-      startLine,
-      lambda?.name || undefined,
-      this.programColumn(start),
-    );
-    const startIndex = start?.index;
-    const descended = (pos: QPosition | undefined) =>
-      pos?.index !== undefined &&
-      startIndex !== undefined &&
-      pos.index > startIndex;
-    if (
-      await this.stepUntil(
-        (pos) => descended(pos) || leftStatement(pos),
-        true,
-        "into",
-      )
-    ) {
-      return;
-    }
-    await this.recoverStepInTraps();
-    await this.pauseAfterStep();
-  }
-
-  private async stepOut(): Promise<void> {
-    if (!(await this.beginStep((stmt) => this.stepOverTopLevel(stmt)))) return;
-    const startIndex = (await this.position())?.index;
-    const returned = (pos: QPosition | undefined) =>
-      pos?.index !== undefined &&
-      startIndex !== undefined &&
-      pos.index < startIndex;
-    if (await this.stepUntil(returned, false, "out")) return;
-    await this.recoverStepInTraps();
-    await this.pauseAfterStep();
-  }
-
-  private async armStepInTraps(
-    file: string | undefined,
-    startLine: number | undefined,
-    endLine: number | undefined,
-    enclosingFn: string | undefined,
-    column?: number,
-  ): Promise<void> {
-    if (file === undefined || startLine === undefined) return;
-
-    const names = await this.identifiersOnLines(
-      file,
-      startLine,
-      endLine ?? startLine,
-    );
-    for (const { name, canon } of names) {
-      if (canon === enclosingFn) continue;
-      const target =
-        (await this.resolveLocalStepInTarget(enclosingFn, name)) ??
-        (await this.resolveBoundStepInTarget(enclosingFn, name)) ??
-        (await this.resolveGlobalStepInTarget(canon));
-      if (target) await this.armStepInTrap(target);
-    }
-    if (enclosingFn === undefined || column === undefined) return;
-    for (const target of await this.statementLambdas(file, startLine, column)) {
-      await this.armStepInTrap(target);
-    }
-  }
-
-  private async armStepInTrap(target: QLambdaTarget): Promise<void> {
-    const key = trapKeyOf(target);
-    if (this.stepInTraps.has(key) || this.armedTraps.has(key)) return;
-    const res = await this.evaluate(dbgCall("bs", target));
-    if (!res.errored) this.stepInTraps.set(key, target);
-  }
-
-  private async disarm(target: QLambdaTarget): Promise<void> {
-    await this.evaluate(dbgCall("bu", target));
   }
 
   private programColumn(pos: QPosition | undefined): number | undefined {
@@ -1555,55 +1136,6 @@ class QDebugSession extends DebugSession {
     return owner && pos.line === owner.startLine
       ? pos.col + owner.startColumn
       : pos.col;
-  }
-
-  private async resolveLocalStepInTarget(
-    enclosingFn: string | undefined,
-    name: string,
-  ): Promise<QLambdaTarget | undefined> {
-    if (enclosingFn === undefined) return undefined;
-    const res = await this.evaluate(
-      `.dbg.childIndex[\`${enclosingFn};${name}]`,
-    );
-    if (res.errored || !/^\d+$/.test(res.output.trim())) return undefined;
-    return { name: enclosingFn, descentPath: [Number(res.output.trim())] };
-  }
-
-  private async resolveBoundStepInTarget(
-    enclosingFn: string | undefined,
-    name: string,
-  ): Promise<QLambdaTarget | undefined> {
-    if (enclosingFn === undefined) return undefined;
-    const bound = await this.evaluateName(`.dbg.bound[${name}]`);
-    if (
-      bound === undefined ||
-      stripLeadingDots(bound) === stripLeadingDots(enclosingFn)
-    ) {
-      return undefined;
-    }
-    return this.resolveGlobalStepInTarget(bound);
-  }
-
-  private async resolveGlobalStepInTarget(
-    name: string,
-  ): Promise<QLambdaTarget | undefined> {
-    const res = await this.evaluate(
-      `100h~type ${dbgCall("nested", { name, descentPath: [] })}`,
-    );
-    if (res.errored || res.output.trim() !== "1b") return undefined;
-
-    const backtraceName = await this.evaluateName(
-      dbgCall("traceName", { name, descentPath: [] }),
-    );
-    if (backtraceName && backtraceName !== name) {
-      const same = await this.evaluate(
-        `(get\`${name})~@[get;\`${backtraceName};::]`,
-      );
-      if (!same.errored && same.output.trim() === "1b") {
-        return { name: backtraceName, descentPath: [], backtraceName };
-      }
-    }
-    return { name, descentPath: [], backtraceName };
   }
 
   private async evaluateJson(expr: string): Promise<unknown> {
@@ -1628,95 +1160,6 @@ class QDebugSession extends DebugSession {
       : [];
   }
 
-  private async recoverStepInTraps(frames?: QFrame[]): Promise<void> {
-    if (this.stepInTraps.size === 0) return;
-    const onStack = new Set<string>();
-    if (this.driver?.suspended) {
-      for (const f of frames ?? (await this.frames())) {
-        const name = funcName(f.text);
-        if (name) onStack.add(stripLeadingDots(name));
-      }
-    }
-    for (const [key, target] of [...this.stepInTraps]) {
-      if (
-        onStack.has(stripLeadingDots(target.name)) ||
-        (target.backtraceName !== undefined &&
-          onStack.has(stripLeadingDots(target.backtraceName)))
-      ) {
-        continue;
-      }
-      await this.disarm(target);
-      this.stepInTraps.delete(key);
-    }
-  }
-
-  private async handleSuspension(): Promise<boolean> {
-    if (!this.driver) return false;
-    if (this.driver.stopReason === "exception") {
-      await this.reportStopped("exception");
-      return true;
-    }
-
-    const outcome = await this.advanceToBreakpoint();
-    if (outcome === "exited") return false;
-    await this.reportStopped(outcome);
-    return true;
-  }
-
-  private async advanceToBreakpoint(
-    resumeLine?: number,
-  ): Promise<"breakpoint" | "exception" | "pause" | "exited"> {
-    if (!this.driver) return "exited";
-    let leftResumeLine = false;
-    let pos: QPosition | undefined;
-    if (resumeLine === undefined) {
-      pos = await this.position();
-    } else {
-      ({ pos, trapped: leftResumeLine } = await this.stepPosition());
-    }
-    let pc = await this.programCounter();
-    let prevPc: ProgramCounter | undefined;
-    const step = async () => {
-      const next = await this.stepPosition();
-      prevPc = pc;
-      pc = await this.programCounter();
-      if (next.trapped) leftResumeLine = true;
-      return next.pos;
-    };
-    let guard = 0;
-    while (this.driver.suspended && guard++ < MAX_STEPS) {
-      if (this.driver.stopReason === "exception") return "exception";
-      if (resumeLine !== undefined && pos?.line === resumeLine) {
-        if (!leftResumeLine) {
-          pos = await step();
-          continue;
-        }
-      } else if (resumeLine !== undefined) {
-        leftResumeLine = true;
-      }
-      if (
-        this.isBreakpointLine(this.mapToProgram(pos?.file), pos?.line) &&
-        !isPhantomStep(prevPc, pc)
-      ) {
-        return "breakpoint";
-      }
-      pos = await step();
-      if (pos === undefined && this.driver.suspended) {
-        return "exception";
-      }
-    }
-    if (this.driver.suspended) {
-      this.sendEvent(
-        new OutputEvent(
-          `Stopped searching for a breakpoint after ${MAX_STEPS} steps.\n`,
-          "console",
-        ),
-      );
-      return "pause";
-    }
-    return "exited";
-  }
-
   private isBreakpointLine(file: string | undefined, line?: number): boolean {
     if (file === undefined || line === undefined) return false;
     return (this.requestedBreakpoints.get(file) ?? []).includes(line);
@@ -1737,7 +1180,8 @@ class QDebugSession extends DebugSession {
   }
 
   private async reportStopped(
-    reason: "breakpoint" | "step" | "exception" | "pause",
+    reason: StopKind,
+    printed = false,
   ): Promise<void> {
     if (this.cancelled) return;
     const exceptionText =
@@ -1745,6 +1189,17 @@ class QDebugSession extends DebugSession {
     this.lastExceptionMessage = exceptionText;
     const trace = await this.backtrace();
     const allFrames = parseBacktrace(trace);
+    const depth = this.driver?.promptDepth ?? 0;
+    this.reported = {
+      depth,
+      reason,
+      stopReason: this.driver?.stopReason,
+      errorMessage: exceptionText,
+      trace,
+    };
+    while ((this.outerStops.at(-1)?.depth ?? 0) >= depth) {
+      this.outerStops.pop();
+    }
 
     this.currentFrames = allFrames.filter((f) => !this.isTempLoaderFrame(f));
     this.forgetValues();
@@ -1754,15 +1209,199 @@ class QDebugSession extends DebugSession {
       0;
 
     this.qExecIndex = this.qCurrentIndex;
+    this.qTypedIndex = this.qCurrentIndex;
 
-    await this.recoverStepInTraps(this.currentFrames);
+    await this.traps.recoverStepIn(this.currentFrames);
     await this.captureMarker(parseCurrentPosition(trace));
     await this.resolveVirtualSources();
-    if (reason === "exception") this.emitExceptionReport();
+    if (reason === "exception" && !printed) this.emitExceptionReport();
 
     this.terminal?.show(true);
-
+    this.driver?.showPrompt();
     this.sendEvent(new StoppedEvent(reason, THREAD_ID));
+    if (this.typedStop) this.focusTerminal();
+  }
+
+  private async reportOuterStop(): Promise<void> {
+    const driver = this.driver;
+    if (!driver) return;
+    const outer = this.outerStops.find(
+      (stop) => stop.depth === driver.promptDepth,
+    );
+    if (outer) {
+      driver.restoreStopReason(outer.stopReason, outer.errorMessage);
+      await this.reportStopped(outer.reason, true);
+    } else {
+      await this.reportStopped(
+        driver.stopReason === "exception" ? "exception" : "step",
+      );
+    }
+  }
+
+  private focusTerminal(): void {
+    this.cancelFocus();
+    if (this.terminal) this.focusing = focusAfterStop(this.terminal);
+  }
+
+  private cancelFocus(): void {
+    this.focusing?.dispose();
+    this.focusing = undefined;
+  }
+
+  private terminate(): void {
+    this.ended = true;
+    this.adhoc = undefined;
+    this.reported = undefined;
+    this.outerStops.length = 0;
+    this.sendEvent(new TerminatedEvent());
+  }
+
+  private async leaveStop<T>(op: () => Promise<T>): Promise<T> {
+    const stop = this.reported;
+    this.reported = undefined;
+    this.cancelFocus();
+    try {
+      return await op();
+    } finally {
+      if (stop && !this.reported && !this.ended && !this.cancelled) {
+        this.reported = stop;
+        this.driver?.showPrompt();
+      }
+    }
+  }
+
+  private async runTyped(line: string): Promise<void> {
+    const driver = this.driver;
+    if (!driver) return;
+    const before = this.cancelled || this.ended ? undefined : this.reported;
+    if (!before) {
+      const sent = driver.sendCommand(line);
+      this.sendFollowing();
+      await sent;
+      return;
+    }
+    const continued =
+      before.depth >= 2 && resumes(line, before.stopReason === "exception");
+    if (before.topLevel) {
+      await this.traps.syncBreakpoints(this.loadedThroughLine);
+    } else {
+      await this.navigateTo(this.qTypedIndex);
+    }
+    if (continued) this.sendEvent(new ContinuedEvent(THREAD_ID, true));
+    await this.leaveStop(async () => {
+      const result = await this.sendTyped(line, before.depth, continued);
+      if (this.cancelled) return;
+      this.typedStop = true;
+      try {
+        await this.syncWithQ(before, line, result, continued);
+      } finally {
+        this.typedStop = false;
+      }
+    });
+  }
+
+  private async sendTyped(
+    line: string,
+    depth: number,
+    forwarded: boolean,
+  ): Promise<QCommandResult> {
+    const driver = this.driver;
+    if (!driver) throw new Error("no active debug session");
+    const finished = await this.leaveFreshTrap(line, depth);
+    if (finished) {
+      this.sendFollowing();
+      return finished;
+    }
+    const sent = forwarded
+      ? this.sendForwarded(line)
+      : driver.sendCommand(line);
+    this.sendFollowing();
+    return sent;
+  }
+
+  private sendFollowing(): void {
+    const lines = this.following ?? [];
+    this.following = undefined;
+    for (const line of lines) {
+      void this.driver?.passInput(line).catch(() => undefined);
+    }
+  }
+
+  private async syncWithQ(
+    before: ReportedStop,
+    command: string,
+    result: QCommandResult,
+    continued: boolean,
+  ): Promise<void> {
+    const driver = this.driver;
+    if (!driver) return;
+    const depth = driver.promptDepth;
+
+    if (before.topLevel) {
+      if (!driver.suspended) {
+        this.currentNamespace = driver.namespace || ".";
+        this.refreshValues();
+        return;
+      }
+      this.topLevelPaused = undefined;
+      this.adhoc = {
+        stmt: before.topLevel,
+        reason: before.reason === "step" ? "step" : "breakpoint",
+      };
+      if (!(await this.stepper.handleSuspension())) await this.runStatements();
+      return;
+    }
+
+    if (!driver.suspended) {
+      const unwound =
+        command === "\\" || (command.startsWith("'") && result.errored);
+      if (this.adhoc) await this.runStatements();
+      else if (unwound) this.terminate();
+      else if (command === ">") await this.pauseAfterStep();
+      else await this.runStatements();
+      return;
+    }
+
+    if (depth < before.depth) {
+      await this.reportOuterStop();
+      return;
+    }
+
+    const trace = await this.backtrace();
+    if (depth === before.depth && sameStack(trace, before.trace)) {
+      driver.restoreStopReason(before.stopReason, before.errorMessage);
+      if (continued) {
+        await this.reportStopped(before.reason, true);
+        return;
+      }
+      const current = parseBacktrace(trace).find((f) => f.current);
+      if (current) this.qCurrentIndex = current.index;
+      this.qTypedIndex = this.qCurrentIndex;
+      this.refreshValues();
+      return;
+    }
+
+    if (depth > before.depth) {
+      this.outerStops.push(before);
+      if (driver.stopReason === "exception") {
+        await this.reportStopped("exception", !continued);
+      } else if (!(await this.stepper.handleSuspension())) {
+        await this.runStatements();
+      }
+    } else if (driver.stopReason === "exception") {
+      await this.reportStopped("exception", !continued);
+    } else if (RETURN_RE.test(command)) {
+      if (!(await this.stepper.handleSuspension())) await this.runStatements();
+    } else {
+      await this.reportStopped("step");
+    }
+  }
+
+  private refreshValues(): void {
+    this.forgetValues();
+    if (this.invalidates) {
+      this.sendEvent(new InvalidatedEvent(["variables"], THREAD_ID));
+    }
   }
 
   private emitExceptionReport(): void {
@@ -1894,62 +1533,12 @@ class QDebugSession extends DebugSession {
     const file = this.mapToProgram(pos.file);
     const text = file !== undefined ? this.readSource(file) : undefined;
     if (text === undefined || file === undefined) return;
-    const separators = await this.statementSeparators(file, pos.line);
+    const separators = await this.structure.statementSeparators(file, pos.line);
     const lineText = text.split("\n")[pos.line - 1] ?? "";
     this.currentMarker = {
       line: pos.line,
       col: statementStart(separators, lineText, pos.line, col),
     };
-  }
-
-  private async syncBreakpoints(
-    throughLine: number,
-    opts: { armOnly?: boolean; skipKeys?: Set<string> } = {},
-  ): Promise<void> {
-    const wanted = new Set<string>();
-    for (const [file, lines] of this.requestedBreakpoints) {
-      const isProgram = file === this.programPath;
-      for (const line of lines) {
-        const lambda = await this.breakpointLambdaAt(file, line);
-        if (!lambda || lambda.name === "") continue;
-
-        let name = lambda.name;
-        if (!isProgram) {
-          const resolved = await this.evaluateName(
-            `.dbg.resolveName[${qText(file)};${qText(lambda.name)}]`,
-          );
-          if (resolved === undefined) continue;
-          name = resolved;
-        }
-        const target = { name, descentPath: lambda.descentPath };
-        const key = trapKeyOf(target);
-        wanted.add(key);
-
-        if (isProgram && lambda.rootLine > throughLine) continue;
-        if (this.armedTraps.has(key)) {
-          const stillTrapped = await this.evaluate(dbgCall("trapped", target));
-          if (!stillTrapped.errored && stillTrapped.output.trim() === "1b") {
-            continue;
-          }
-          this.armedTraps.delete(key);
-        }
-
-        if (this.stepInTraps.delete(key)) {
-          this.armedTraps.set(key, target);
-          continue;
-        }
-        if (opts.skipKeys?.has(key)) continue;
-        const res = await this.evaluate(dbgCall("bs", target));
-        if (!res.errored) this.armedTraps.set(key, target);
-      }
-    }
-
-    if (opts.armOnly) return;
-    for (const [key, target] of [...this.armedTraps]) {
-      if (wanted.has(key)) continue;
-      await this.disarm(target);
-      this.armedTraps.delete(key);
-    }
   }
 
   private async onStackTrapKeys(): Promise<Set<string>> {
@@ -1963,13 +1552,13 @@ class QDebugSession extends DebugSession {
 
   private async navigateTo(index: number): Promise<void> {
     let guard = 0;
-    while (this.qCurrentIndex > index && guard++ < MAX_FRAME_MOVES) {
-      await this.frameUp();
-      this.qCurrentIndex--;
-    }
-    while (this.qCurrentIndex < index && guard++ < MAX_FRAME_MOVES) {
-      await this.frameDown();
-      this.qCurrentIndex++;
+    while (this.qCurrentIndex !== index && guard++ < MAX_FRAME_MOVES) {
+      const up = this.qCurrentIndex > index;
+      const moved =
+        (await this.moveFrame(up)) ?? this.qCurrentIndex + (up ? -1 : 1);
+      if (moved === this.qCurrentIndex) return;
+      this.qCurrentIndex = moved;
+      if (up ? moved < index : moved > index) return;
     }
   }
 
@@ -1988,7 +1577,7 @@ class QDebugSession extends DebugSession {
   private async frameLambda(frame: QFrame): Promise<QLambdaTarget | undefined> {
     const file = this.mapToProgram(frame.file);
     if (file !== undefined && frame.line !== undefined) {
-      const lam = await this.lambdaPathAt(file, frame.line);
+      const lam = await this.structure.lambdaPathAt(file, frame.line);
       if (lam && lam.name !== "") {
         return { name: lam.name, descentPath: lam.descentPath };
       }
@@ -2181,18 +1770,23 @@ class QDebugSession extends DebugSession {
   }
 
   private async abortToTop(): Promise<void> {
-    if (!this.driver) return;
-    let guard = 0;
-    while (this.driver.suspended && !this.driver.exited && guard++ < MAX_POPS) {
-      if (
-        this.driver.stopReason === "breakpoint" &&
-        (await this.programCounter())?.index === 0
-      ) {
-        await this.driver.sendCommand(">", false);
-        continue;
-      }
-      await this.driver.sendCommand("\\", false);
+    await this.popTo(1);
+  }
+
+  private async atFreshTrap(): Promise<boolean> {
+    return this.driver?.suspended === true && (await this.atTrap());
+  }
+
+  private async leaveFreshTrap(
+    line: string,
+    depth: number,
+  ): Promise<QCommandResult | undefined> {
+    const driver = this.driver;
+    if (!driver || !UNWIND_RE.test(line) || !(await this.atFreshTrap())) {
+      return undefined;
     }
+    const stepped = await driver.sendCommand(">", false);
+    return driver.promptDepth < depth ? stepped : undefined;
   }
 
   private async popTo(target: number): Promise<void> {
@@ -2203,7 +1797,8 @@ class QDebugSession extends DebugSession {
       !this.driver.exited &&
       guard++ < MAX_POPS
     ) {
-      await this.driver.sendCommand("\\", false);
+      const fresh = await this.atFreshTrap();
+      await this.driver.sendCommand(fresh ? ">" : "\\", false);
     }
   }
 
@@ -2211,10 +1806,11 @@ class QDebugSession extends DebugSession {
     if (!this.driver) throw new Error("no active debug session");
     const before = this.driver.promptDepth;
     const reason = this.driver.stopReason;
+    const message = this.driver.errorMessage;
     const result = await this.driver.sendCommand(expr, false);
     if (result.depth >= before) {
       if (result.depth > before) await this.popTo(before);
-      this.driver.restoreStopReason(reason);
+      this.driver.restoreStopReason(reason, message);
     }
     return result;
   }
@@ -2224,6 +1820,14 @@ class QDebugSession extends DebugSession {
     const outputs: string[] = [];
     let result: QCommandResult | undefined;
     for (const line of lines) {
+      const finished = await this.leaveFreshTrap(
+        line,
+        this.driver?.promptDepth ?? 0,
+      );
+      if (finished) {
+        result = finished;
+        break;
+      }
       result = await this.evaluate(line);
       if (result.output.length > 0) outputs.push(result.output);
     }
@@ -2278,10 +1882,7 @@ class QDebugSession extends DebugSession {
     };
   }
 
-  private async stepPosition(): Promise<{
-    pos: QPosition | undefined;
-    trapped: boolean;
-  }> {
+  private async stepPosition(): Promise<StepPosition> {
     if (!this.driver) return { pos: undefined, trapped: false };
     const result = await this.sendForwarded(">");
     if (!this.driver.suspended) return { pos: undefined, trapped: false };
@@ -2298,18 +1899,20 @@ class QDebugSession extends DebugSession {
     return (await this.evaluateJson(".dbg.atTrap[]")) === true;
   }
 
-  private async frameUp(): Promise<void> {
-    await this.evaluate("`");
-  }
-
-  private async frameDown(): Promise<void> {
-    await this.evaluate(".");
+  private async moveFrame(up: boolean): Promise<number | undefined> {
+    const result = await this.evaluate(up ? "`" : ".");
+    return parseBacktrace(result.output)[0]?.index;
   }
 
   private async backtrace(): Promise<string> {
     if (!this.driver) return "";
     const result = await this.driver.sendCommand(".Q.bt[]", false);
-    return this.cleanBacktrace(result.output);
+    const trace = this.cleanBacktrace(result.output);
+    if (this.driver.promptDepth < 3) return trace;
+    const current = await this.evaluateJson(".dbg.current[]");
+    return typeof current === "number" && current >= 0
+      ? markCurrent(trace, current)
+      : trace;
   }
 
   private async frames(): Promise<QFrame[]> {
@@ -2322,148 +1925,6 @@ class QDebugSession extends DebugSession {
 
   private continueFromBreakpoint(): Promise<QCommandResult> {
     return this.sendForwarded(":");
-  }
-
-  private async request<M extends keyof StructureRequests>(
-    method: M,
-    params: StructureRequests[M][0],
-    fallback: StructureRequests[M][1],
-  ): Promise<StructureRequests[M][1]> {
-    const client = this.getClient();
-    if (!client) return fallback;
-    try {
-      return await client.sendRequest<StructureRequests[M][1]>(method, params);
-    } catch {
-      return fallback;
-    }
-  }
-
-  private breakpointLambdaAt(file: string, line1Based: number) {
-    return this.lambdaPathAt(file, line1Based, undefined, true);
-  }
-
-  private async lambdaPathAt(
-    file: string,
-    line1Based: number,
-    column?: number,
-    body?: boolean,
-  ): Promise<
-    (QLambdaTarget & { startLine: number; rootLine: number }) | undefined
-  > {
-    const result = await this.request(
-      "kdb.qls.lambdaPath",
-      { path: file, line: line1Based - 1, anonymous: true, column, body },
-      null,
-    );
-    if (!result) return undefined;
-    return {
-      name: this.resolveName(
-        file,
-        result.name,
-        result.rootLine,
-        result.rootColumn,
-      ),
-      descentPath: result.path,
-      startLine: result.startLine + 1,
-      rootLine: result.rootLine + 1,
-    };
-  }
-
-  private resolveName(
-    file: string,
-    name: string,
-    rootLine: number,
-    rootColumn: number | undefined,
-  ): string {
-    if (name !== "" || file !== this.programPath) return name;
-    return this.anonAliases.get(anonKey(rootLine + 1, rootColumn ?? 0)) ?? "";
-  }
-
-  private async statementLambdas(
-    file: string,
-    line1Based: number,
-    column: number,
-  ): Promise<QLambdaTarget[]> {
-    const result = await this.request(
-      "kdb.qls.statementLambdas",
-      { path: file, line: line1Based - 1, column },
-      [],
-    );
-    return result
-      .map((target) => ({
-        name: this.resolveName(
-          file,
-          target.name,
-          target.rootLine,
-          target.rootColumn,
-        ),
-        descentPath: target.path,
-      }))
-      .filter((target) => target.name !== "");
-  }
-
-  private async rootLambdas(
-    file: string,
-    startLine1Based: number,
-    endLine1Based: number,
-  ): Promise<LambdaSpan[]> {
-    const result = await this.request(
-      "kdb.qls.rootLambdas",
-      {
-        path: file,
-        startLine: startLine1Based - 1,
-        endLine: endLine1Based - 1,
-      },
-      [],
-    );
-    return result.map((span) => ({
-      ...span,
-      line: span.line + 1,
-      endLine: span.endLine + 1,
-    }));
-  }
-
-  private async topLevelStatements(file: string): Promise<QStatement[]> {
-    const result = await this.request(
-      "kdb.qls.topLevelStatements",
-      { path: file },
-      [],
-    );
-    return result.map((s) => ({
-      startLine: s.startLine + 1,
-      startColumn: s.startChar,
-      endLine: s.endLine + 1,
-      text: s.text,
-      namespace: s.namespace,
-    }));
-  }
-
-  private async statementSeparators(
-    file: string,
-    line1Based: number,
-  ): Promise<StatementSeparator[]> {
-    const result = await this.request(
-      "kdb.qls.statementSeparators",
-      { path: file, line: line1Based - 1 },
-      [],
-    );
-    return result.map((s) => ({ line: s.line + 1, column: s.column }));
-  }
-
-  private identifiersOnLines(
-    file: string,
-    startLine1Based: number,
-    endLine1Based: number,
-  ): Promise<LineIdentifier[]> {
-    return this.request(
-      "kdb.qls.identifiersOnLines",
-      {
-        path: file,
-        startLine: startLine1Based - 1,
-        endLine: endLine1Based - 1,
-      },
-      [],
-    );
   }
 }
 

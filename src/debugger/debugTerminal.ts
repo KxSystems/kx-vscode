@@ -25,6 +25,20 @@ const BACKSPACE = "\x7f";
 const CTRL_C = "\x03";
 const ESC = "\x1b";
 
+const FOCUS_FALLBACK_MS = 2000;
+
+const ASTRAL_START = 0x10000;
+
+export const DEBUG_TYPE = "q";
+
+function columnsOf(text: string): number {
+  let columns = 0;
+  for (const ch of text) {
+    columns += (ch.codePointAt(0) ?? 0) >= ASTRAL_START ? 2 : 1;
+  }
+  return columns;
+}
+
 export interface DebugTerminal {
   process: QProcess;
   terminal: vscode.Terminal;
@@ -43,26 +57,59 @@ class DebugPty implements vscode.Pseudoterminal {
   private opened = false;
   private backlog: string[] = [];
   private prevCharWasCR = false;
+  private tail = "";
+  private promptShown = false;
+  private columns = 0;
 
   public constructor(private readonly qProcess: QProcess) {
     this.qProcess.on("data", (text: string) => this.handleOutput(text));
+    this.qProcess.on("prompt", () => this.showPrompt());
     this.qProcess.on("exit", (code: number | null) =>
       this.closeEmitter.fire(code ?? 0),
     );
   }
 
   private handleOutput(text: string): void {
-    if (this.opened) {
-      this.writeOutput(text);
-    } else {
-      this.backlog.push(text);
-    }
+    if (text.length === 0) return;
+    const start = this.promptShown && !/^[\r\n]/.test(text) ? "\n" : "";
+    this.promptShown = false;
+    this.writeOutput(start + text);
   }
 
-  public open(): void {
+  private showPrompt(): void {
+    const prompt = this.qProcess.prompt;
+    const line = prompt + this.lineBuffer;
+    if (this.tail !== line) {
+      this.emit(this.redraw(prompt, line));
+      this.tail = line;
+    }
+    this.promptShown = true;
+  }
+
+  private redraw(prompt: string, line: string): string {
+    if (this.tail === prompt) return this.lineBuffer;
+    if (this.tail === "") return line;
+    if (this.tail === this.lineBuffer) return this.eraseTail() + line;
+    return "\n" + line;
+  }
+
+  private eraseTail(): string {
+    const rows =
+      this.columns > 0
+        ? Math.floor((columnsOf(this.tail) - 1) / this.columns)
+        : 0;
+    return rows > 0 ? `\r\x1b[${rows}A\x1b[J` : "\r\x1b[K";
+  }
+
+  public open(dimensions?: vscode.TerminalDimensions): void {
     this.opened = true;
-    for (const text of this.backlog) this.writeOutput(text);
+    if (dimensions) this.setDimensions(dimensions);
+    for (const text of this.backlog) this.writeEmitter.fire(text);
     this.backlog = [];
+  }
+
+  public setDimensions(dimensions: vscode.TerminalDimensions): void {
+    this.columns = dimensions.columns;
   }
 
   public close(): void {
@@ -77,7 +124,8 @@ class DebugPty implements vscode.Pseudoterminal {
         this.qProcess.interrupt();
       } else {
         this.lineBuffer = "";
-        this.writeOutput(`^C\n${this.qProcess.prompt}`);
+        this.writeOutput("^C\n");
+        this.showPrompt();
       }
       return;
     }
@@ -92,19 +140,17 @@ class DebugPty implements vscode.Pseudoterminal {
       this.prevCharWasCR = ch === ENTER;
 
       if (ch === ENTER || ch === "\n") {
+        this.promptShown = false;
         this.writeOutput("\r\n");
-        if (this.qProcess.busy) {
-          this.qProcess.write(this.lineBuffer + "\n");
-        } else {
-          void this.qProcess
-            .sendCommand(this.lineBuffer)
-            .catch(() => undefined);
-        }
+        void this.qProcess.sendInput(this.lineBuffer).catch(() => undefined);
         this.lineBuffer = "";
       } else if (ch === BACKSPACE) {
-        if (this.lineBuffer.length > 0) {
-          this.lineBuffer = this.lineBuffer.slice(0, -1);
-          this.writeOutput("\b \b");
+        const last = Array.from(this.lineBuffer).at(-1);
+        if (last !== undefined) {
+          this.lineBuffer = this.lineBuffer.slice(0, -last.length);
+          this.tail = this.tail.slice(0, -last.length);
+          const back = "\b".repeat(columnsOf(last));
+          this.emit(back + " ".repeat(back.length) + back);
         }
       } else {
         this.lineBuffer += ch;
@@ -114,7 +160,18 @@ class DebugPty implements vscode.Pseudoterminal {
   }
 
   private writeOutput(text: string): void {
-    this.writeEmitter.fire(text.replace(/(?<!\r)\n/g, "\r\n"));
+    const end = text.lastIndexOf("\n");
+    this.tail = end < 0 ? this.tail + text : text.slice(end + 1);
+    this.emit(text);
+  }
+
+  private emit(text: string): void {
+    const converted = text.replace(/(?<!\r)\n/g, "\r\n");
+    if (this.opened) {
+      this.writeEmitter.fire(converted);
+    } else {
+      this.backlog.push(converted);
+    }
   }
 }
 
@@ -176,6 +233,31 @@ export function getOrCreateDebugTerminal(
     if (terminals.get(cwd) === session) terminals.delete(cwd);
   });
   return session;
+}
+
+export function focusAfterStop(terminal: vscode.Terminal): vscode.Disposable {
+  let done = false;
+  const cancel = () => {
+    done = true;
+    listener.dispose();
+    clearTimeout(timer);
+  };
+  const focus = () => {
+    if (done) return;
+    cancel();
+    terminal.show(false);
+  };
+  const listener = vscode.debug.onDidChangeActiveStackItem((item) => {
+    if (
+      item instanceof vscode.DebugStackFrame &&
+      item.session.type === DEBUG_TYPE
+    ) {
+      focus();
+    }
+  });
+  const timer = setTimeout(focus, FOCUS_FALLBACK_MS);
+  timer.unref?.();
+  return new vscode.Disposable(cancel);
 }
 
 export function killDebugTerminal(): void {

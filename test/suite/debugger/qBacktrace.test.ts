@@ -14,6 +14,7 @@
 import * as assert from "assert";
 
 import {
+  markCurrent,
   parseBacktrace,
   parseCurrentPosition,
 } from "../../../src/debugger/qBacktrace";
@@ -129,6 +130,32 @@ describe("qBacktrace", () => {
 
     it("should return no frames for empty output", () => {
       assert.deepStrictEqual(parseBacktrace(""), []);
+    });
+  });
+
+  describe("markCurrent", () => {
+    it("should move the current marker to the frame asked for", () => {
+      assert.deepStrictEqual(
+        parseBacktrace(markCurrent(STACK, 2)).map((f) => [f.index, f.current]),
+        [
+          [3, false],
+          [2, true],
+          [0, false],
+        ],
+      );
+    });
+
+    it("should leave caret and source lines alone", () => {
+      const marked = markCurrent(VIRTUAL, 0).split("\n");
+      assert.deepStrictEqual(marked, [
+        "  [1]  vfn:",
+        "  b:a+1;",
+        "  'boom",
+        caret(3),
+        "  }",
+        ">>[0]  vfn 1",
+        caret(7),
+      ]);
     });
   });
 
