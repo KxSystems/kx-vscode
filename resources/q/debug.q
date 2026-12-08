@@ -137,6 +137,12 @@
   i:1+first where {".Q.dbg"~x[1;0]} each fs;
   (fs; i; $[i<count fs; fs[i;0]; ()]) };
 
+.dbg.current:{
+  p:.Q.Ll`;
+  while[112h=type p:.Q.Lu(0b;p);
+    if[".Q.dbg"~first (.Q.Lp p) 1; :.dbg.out ((.Q.Lx(p;"k";enlist "v")) 1) 3]];
+  .dbg.out -1 };
+
 .dbg.pc:{
   f:.dbg.frame[]; fs:f 0; i:f 1; v:f 2;
   .dbg.out $[2=count v; (v 1; $[100h=type v 0; count first value v 0; -1]; count[fs]-i; fs[i;2]); -1 -1 -1 0];

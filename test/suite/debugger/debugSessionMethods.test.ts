@@ -37,11 +37,14 @@ class StubDriver extends EventEmitter {
   public readonly commands: string[] = [];
   public readonly data: string[] = [];
   public readonly restoreStopReason = sinon.spy(
-    (reason: "breakpoint" | "exception" | undefined) => {
+    (reason: "breakpoint" | "exception" | undefined, errorMessage?: string) => {
       this.stopReason = reason;
+      this.errorMessage = errorMessage;
     },
   );
+  public readonly passInput = sinon.spy(async (_line: string) => undefined);
   public readonly kill = sinon.spy();
+  public readonly showPrompt = sinon.spy();
   private readonly handlers: [RegExp, Handler][] = [];
 
   public constructor() {
@@ -287,9 +290,9 @@ describe("QDebugSession methods", () => {
 
     it("forwards stepping requests", async () => {
       const resume = sinon.stub(s, "resume").resolves();
-      const stepStatement = sinon.stub(s, "stepStatement").resolves();
-      const stepInto = sinon.stub(s, "stepInto").resolves();
-      const stepOut = sinon.stub(s, "stepOut").resolves();
+      const stepStatement = sinon.stub(s.stepper, "stepStatement").resolves();
+      const stepInto = sinon.stub(s.stepper, "stepInto").resolves();
+      const stepOut = sinon.stub(s.stepper, "stepOut").resolves();
       await s.onContinue(response());
       await s.onNext(response());
       await s.onStepIn(response());
@@ -846,6 +849,51 @@ describe("QDebugSession methods", () => {
       sinon.assert.calledWith(driver.restoreStopReason, "breakpoint");
     });
 
+    it("restores the error message of the stop after a nested suspension", async () => {
+      driver.promptDepth = 2;
+      driver.stopReason = "exception";
+      driver.errorMessage = "type";
+      driver.on2(/^boom$/, () => {
+        driver.promptDepth = 3;
+        driver.errorMessage = "err";
+        return "'err";
+      });
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth--;
+        return "";
+      });
+      await s.evaluate("boom");
+      assert.strictEqual(driver.stopReason, "exception");
+      assert.strictEqual(driver.errorMessage, "type");
+    });
+
+    it("steps off a fresh trap before the console aborts or throws from it", async () => {
+      driver.stopReason = "breakpoint";
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      for (const expression of ["\\", "'boom"]) {
+        driver.promptDepth = 2;
+        driver.commands.length = 0;
+        await s.evaluateLines(expression);
+        assert.deepStrictEqual(driver.commands, [
+          ".dbg.atTrap[]",
+          ">",
+          expression,
+        ]);
+      }
+    });
+
+    it("leaves out a console abort once stepping off the trap has finished the call", async () => {
+      driver.promptDepth = 2;
+      driver.stopReason = "breakpoint";
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^>$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.evaluateLines("\\\n1+1");
+      assert.deepStrictEqual(driver.commands, [".dbg.atTrap[]", ">"]);
+    });
+
     it("throws when there is no driver", async () => {
       s.driver = undefined;
       await assert.rejects(s.evaluate("1"), /no active debug session/);
@@ -1002,6 +1050,29 @@ describe("QDebugSession methods", () => {
       );
     });
 
+    it("shows the prompt in the terminal right before reporting a stop", async () => {
+      driver.promptDepth = 2;
+      driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: x\n   ^`);
+      const stopped = sinon.spy();
+      session.onDidSendMessage((m: any) => {
+        if (m.event === "stopped") stopped();
+      });
+      await s.reportStopped("breakpoint");
+      sinon.assert.callOrder(driver.showPrompt, stopped);
+
+      driver.promptDepth = 1;
+      s.reportTopLevelStopped({
+        startLine: 1,
+        startColumn: 0,
+        endLine: 1,
+        text: "x",
+        namespace: "",
+      });
+      sinon.assert.calledTwice(driver.showPrompt);
+      assert.ok(driver.showPrompt.secondCall.calledBefore(stopped.secondCall));
+      assert.ok(stopped.firstCall.calledBefore(driver.showPrompt.secondCall));
+    });
+
     it("pauses on a top-level breakpoint, then steps over it", async () => {
       s.statements = [
         { startLine: 1, startColumn: 0, endLine: 1, text: "a", namespace: "" },
@@ -1012,11 +1083,11 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(events("stopped")[0].body.reason, "breakpoint");
       assert.strictEqual(s.topLevelPaused, s.statements[0]);
 
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[1].body.reason, "step");
       assert.strictEqual(s.topLevelPaused, s.statements[1]);
 
-      await s.stepOut();
+      await s.stepper.stepOut();
       assert.strictEqual(events("terminated").length, 1);
     });
 
@@ -1034,7 +1105,7 @@ describe("QDebugSession methods", () => {
       s.topLevelPaused = s.statements[0];
       answer("kdb.qls.identifiersOnLines", [{ name: "f", canon: ".f" }]);
       driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.ok(driver.commands.includes(".dbg.bs[`.f;`long$()]"));
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
@@ -1055,7 +1126,7 @@ describe("QDebugSession methods", () => {
         driver.stopReason = "breakpoint";
         return "";
       });
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1078,8 +1149,8 @@ describe("QDebugSession methods", () => {
         return "";
       });
       driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: f:{x}\n   ^`);
-      await s.stepInto();
-      assert.ok(s.stepInTraps.size > 0);
+      await s.stepper.stepInto();
+      assert.ok(s.traps.stepIn.size > 0);
       assert.strictEqual(events("stopped")[0].body.reason, "step");
       assert.strictEqual(
         driver.commands.filter((c) => c === ".Q.bt[]").length,
@@ -1089,11 +1160,11 @@ describe("QDebugSession methods", () => {
 
     it("reads the backtrace once when a step stops", async () => {
       driver.promptDepth = 2;
-      s.stepInTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.stepIn.set("f#", { name: "f", descentPath: [] });
       driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: f:{x}\n   ^`);
-      assert.strictEqual(await s.stepUntil(() => true, false), true);
+      assert.strictEqual(await s.stepper.stepUntil(() => true, false), true);
       assert.strictEqual(events("stopped")[0].body.reason, "step");
-      assert.deepStrictEqual([...s.stepInTraps.keys()], ["f#"]);
+      assert.deepStrictEqual([...s.traps.stepIn.keys()], ["f#"]);
       assert.strictEqual(
         driver.commands.filter((c) => c === ".Q.bt[]").length,
         1,
@@ -1117,7 +1188,7 @@ describe("QDebugSession methods", () => {
         driver.errorMessage = "type";
         return "";
       });
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("stopped")[0].body.reason, "exception");
     });
 
@@ -1132,7 +1203,7 @@ describe("QDebugSession methods", () => {
         },
       ];
       s.topLevelPaused = s.statements[0];
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
       s.requestedBreakpoints.set("/lib.q", [3]);
       answer("kdb.qls.lambdaPath", {
         name: "f",
@@ -1147,7 +1218,7 @@ describe("QDebugSession methods", () => {
       });
       driver.on2(/^\.Q\.bt\[\]$/, ">>[1]  /lib.q:3: f:{x}");
       driver.on2(/^\.dbg\.resolveName/, '"f"');
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("stopped")[0].body.reason, "breakpoint");
     });
 
@@ -1486,7 +1557,7 @@ describe("QDebugSession methods", () => {
         clock.steps++;
         return { pos: { file: "/lib.q", line: 1 }, trapped: false };
       });
-      const outcome = await s.advanceToBreakpoint();
+      const outcome = await s.stepper.advanceToBreakpoint();
       assert.strictEqual(outcome, "pause");
       assert.ok(events("output")[0].body.output.includes("Stopped searching"));
       assert.strictEqual(clock.steps, 100000);
@@ -1498,11 +1569,25 @@ describe("QDebugSession methods", () => {
       sinon
         .stub(s, "stepPosition")
         .resolves({ pos: undefined, trapped: false });
-      assert.strictEqual(await s.advanceToBreakpoint(), "exception");
+      assert.strictEqual(await s.stepper.advanceToBreakpoint(), "exception");
       driver.stopReason = "exception";
-      assert.strictEqual(await s.advanceToBreakpoint(), "exception");
+      assert.strictEqual(await s.stepper.advanceToBreakpoint(), "exception");
       s.driver = undefined;
-      assert.strictEqual(await s.advanceToBreakpoint(), "exited");
+      assert.strictEqual(await s.stepper.advanceToBreakpoint(), "exited");
+    });
+
+    it("stops searching for a breakpoint once the call returns to an outer stop", async () => {
+      driver.promptDepth = 3;
+      driver.stopReason = "breakpoint";
+      sinon.stub(s, "stepPosition").callsFake(async () => {
+        driver.promptDepth = 2;
+        return { pos: undefined, trapped: false };
+      });
+      assert.strictEqual(await s.stepper.advanceToBreakpoint(), "returned");
+      const outer = sinon.stub(s, "reportOuterStop").resolves();
+      driver.promptDepth = 3;
+      assert.strictEqual(await s.stepper.handleSuspension(), true);
+      sinon.assert.calledOnce(outer);
     });
   });
 
@@ -1527,7 +1612,7 @@ describe("QDebugSession methods", () => {
       suspendedAt("/lib.q", 2);
       const lines = [1, 2, 3];
       driver.on2(/^>$/, () => `>>[1]  /lib.q:${lines.shift()}: f:{x}`);
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1536,7 +1621,7 @@ describe("QDebugSession methods", () => {
       const pcs = ["[0,9,2,1]", "[6,9,2,1]", "[1,9,2,-1]", "[2,9,2,1]"];
       driver.on2(/^\.dbg\.pc\[\]$/, () => pcs.shift() ?? "[3,9,2,1]");
       driver.on2(/^>$/, () => ">>[1]  /lib.q:3: f:{x}");
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1546,7 +1631,7 @@ describe("QDebugSession methods", () => {
         driver.stopReason = "exception";
         return "";
       });
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[0].body.reason, "exception");
     });
 
@@ -1557,13 +1642,13 @@ describe("QDebugSession methods", () => {
         pos: { file: "/lib.q", line: 3 },
         trapped: true,
       });
-      assert.strictEqual(await s.stepUntil(() => false, false), true);
+      assert.strictEqual(await s.stepper.stepUntil(() => false, false), true);
       assert.strictEqual(events("stopped")[0].body.reason, "breakpoint");
     });
 
     it("runs through an armed trap to its breakpoint", async () => {
       suspendedAt("/lib.q", 5);
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
       s.requestedBreakpoints.set("/lib.q", [3]);
       const stepPosition = sinon.stub(s, "stepPosition");
       stepPosition.onFirstCall().resolves({
@@ -1574,14 +1659,17 @@ describe("QDebugSession methods", () => {
         pos: { file: "/lib.q", line: 3, index: 2 },
         trapped: false,
       });
-      assert.strictEqual(await s.stepUntil(() => true, false, "out"), true);
+      assert.strictEqual(
+        await s.stepper.stepUntil(() => true, false, "out"),
+        true,
+      );
       sinon.assert.calledTwice(stepPosition);
       assert.strictEqual(events("stopped")[0].body.reason, "breakpoint");
     });
 
     it("returns to the caller when an armed trap misses its breakpoint", async () => {
       suspendedAt("/main.q", 5);
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
       s.requestedBreakpoints.set("/lib.q", [9]);
       const stepPosition = sinon.stub(s, "stepPosition");
       stepPosition.onCall(0).resolves({
@@ -1596,8 +1684,8 @@ describe("QDebugSession methods", () => {
         pos: { file: "/main.q", line: 6, index: 1 },
         trapped: false,
       });
-      const advance = sinon.spy(s, "advanceToBreakpoint");
-      assert.strictEqual(await s.stepUntil(() => true, false), true);
+      const advance = sinon.spy(s.stepper, "advanceToBreakpoint");
+      assert.strictEqual(await s.stepper.stepUntil(() => true, false), true);
       sinon.assert.calledThrice(stepPosition);
       sinon.assert.notCalled(advance);
       assert.strictEqual(events("stopped").length, 1);
@@ -1606,7 +1694,7 @@ describe("QDebugSession methods", () => {
 
     it("ends stepping when an armed trap runs to the end", async () => {
       suspendedAt("/lib.q", 5);
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
       const stepPosition = sinon.stub(s, "stepPosition");
       stepPosition.onFirstCall().resolves({
         pos: { file: "/lib.q", line: 2, index: 2 },
@@ -1616,19 +1704,25 @@ describe("QDebugSession methods", () => {
         driver.promptDepth = 1;
         return { pos: undefined, trapped: false };
       });
-      assert.strictEqual(await s.stepUntil(() => true, false, "out"), false);
+      assert.strictEqual(
+        await s.stepper.stepUntil(() => true, false, "out"),
+        false,
+      );
       assert.strictEqual(events("stopped").length, 0);
     });
 
     it("stops at the first line of an armed trap when stepping in", async () => {
       suspendedAt("/lib.q", 5);
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
       s.requestedBreakpoints.set("/lib.q", [3]);
       sinon.stub(s, "stepPosition").resolves({
         pos: { file: "/lib.q", line: 2, index: 2 },
         trapped: true,
       });
-      assert.strictEqual(await s.stepUntil(() => false, false, "into"), true);
+      assert.strictEqual(
+        await s.stepper.stepUntil(() => false, false, "into"),
+        true,
+      );
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1647,7 +1741,10 @@ describe("QDebugSession methods", () => {
         pos: { file: "/lib.q", line: 3, index: 2 },
         trapped: false,
       });
-      assert.strictEqual(await s.stepUntil(() => false, true, "into"), true);
+      assert.strictEqual(
+        await s.stepper.stepUntil(() => false, true, "into"),
+        true,
+      );
       sinon.assert.calledTwice(stepPosition);
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
@@ -1661,7 +1758,7 @@ describe("QDebugSession methods", () => {
         trapped: false,
       });
       const stops = (pos: any) => pos?.line === 5;
-      assert.strictEqual(await s.stepUntil(stops, false, "into"), true);
+      assert.strictEqual(await s.stepper.stepUntil(stops, false, "into"), true);
       sinon.assert.calledTwice(stepPosition);
       assert.strictEqual(events("stopped").length, 1);
     });
@@ -1713,13 +1810,13 @@ describe("QDebugSession methods", () => {
         pos: { file: "/lib.q", line: 3 },
         trapped: true,
       });
-      assert.strictEqual(await s.stepUntil(() => false, false), true);
+      assert.strictEqual(await s.stepper.stepUntil(() => false, false), true);
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
     it("steps over a call trapped for stepping in only when it is nested", async () => {
       suspendedAt("/lib.q", 5);
-      s.stepInTraps.set("f#", { name: "..f", descentPath: [] });
+      s.traps.stepIn.set("f#", { name: "..f", descentPath: [] });
       const stepPosition = sinon.stub(s, "stepPosition");
       stepPosition.onCall(0).resolves({
         pos: { file: "/lib.q", line: 2, index: 3 },
@@ -1734,7 +1831,7 @@ describe("QDebugSession methods", () => {
         trapped: true,
       });
       assert.strictEqual(
-        await s.stepUntil(() => false, false, "over", 2),
+        await s.stepper.stepUntil(() => false, false, "over", 2),
         true,
       );
       sinon.assert.calledThrice(stepPosition);
@@ -1751,7 +1848,7 @@ describe("QDebugSession methods", () => {
         trapped: false,
       });
       const stops = (pos: any) => pos?.line === 4;
-      assert.strictEqual(await s.stepUntil(stops, false, "out"), true);
+      assert.strictEqual(await s.stepper.stepUntil(stops, false, "out"), true);
       sinon.assert.calledTwice(stepPosition);
       assert.strictEqual(events("stopped").length, 1);
       assert.strictEqual(events("stopped")[0].body.reason, "step");
@@ -1764,16 +1861,16 @@ describe("QDebugSession methods", () => {
         driver.promptDepth = 1;
         return "";
       });
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
       assert.strictEqual(s.topLevelPaused, s.statements[0]);
     });
 
     it("runs on when stepping over while not suspended", async () => {
       const run = sinon.stub(s, "runStatements").resolves();
-      await s.stepStatement();
-      await s.stepInto();
-      await s.stepOut();
+      await s.stepper.stepStatement();
+      await s.stepper.stepInto();
+      await s.stepper.stepOut();
       sinon.assert.calledThrice(run);
     });
 
@@ -1789,7 +1886,7 @@ describe("QDebugSession methods", () => {
       ]);
       driver.on2(/^\.dbg\.childIndex/, "0");
       driver.on2(/^>$/, () => ">>[2]  /lib.q:7: g:{x}");
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.ok(driver.commands.some((c) => c.startsWith(".dbg.bs[`f;")));
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
@@ -1797,7 +1894,7 @@ describe("QDebugSession methods", () => {
     it("steps into, stopping on the next line of the same function", async () => {
       suspendedAt("/lib.q", 2, 1);
       driver.on2(/^>$/, () => ">>[1]  /lib.q:3: f:{x}");
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1807,7 +1904,7 @@ describe("QDebugSession methods", () => {
         driver.stopReason = "exception";
         return "";
       });
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("stopped")[0].body.reason, "exception");
     });
 
@@ -1817,14 +1914,14 @@ describe("QDebugSession methods", () => {
         driver.promptDepth = 1;
         return "";
       });
-      await s.stepInto();
+      await s.stepper.stepInto();
       assert.strictEqual(events("terminated").length, 1);
     });
 
     it("steps out to the caller", async () => {
       suspendedAt("/lib.q", 2, 2);
       driver.on2(/^>$/, () => ">>[1]  /lib.q:9: g:{x}");
-      await s.stepOut();
+      await s.stepper.stepOut();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
     });
 
@@ -1834,7 +1931,7 @@ describe("QDebugSession methods", () => {
         driver.stopReason = "exception";
         return "";
       });
-      await s.stepOut();
+      await s.stepper.stepOut();
       assert.strictEqual(events("stopped")[0].body.reason, "exception");
     });
 
@@ -1850,7 +1947,7 @@ describe("QDebugSession methods", () => {
           pos: { file: "/lib.q", line: 2, index },
           trapped: false,
         });
-        await s[command]();
+        await s.stepper[command]();
         sinon.assert.callCount(stepPosition, 100000);
         assert.ok(
           events("output").some((e: any) =>
@@ -1871,7 +1968,7 @@ describe("QDebugSession methods", () => {
         driver.promptDepth = 1;
         return "";
       });
-      await s.stepOut();
+      await s.stepper.stepOut();
       assert.strictEqual(events("terminated").length, 1);
     });
 
@@ -1881,7 +1978,7 @@ describe("QDebugSession methods", () => {
       driver.on2(/^\.Q\.bt\[\]$/, ">>[1]  g@:{x}\n  a:1\n  ^");
       driver.on2(/^\.dbg\.src/, '"{x}\\n  a:1\\n  b:2"');
       driver.on2(/^>$/, () => ">>[1]  g@:{x}\n  b:2\n  ^");
-      await s.stepStatement();
+      await s.stepper.stepStatement();
       assert.strictEqual(events("stopped")[0].body.reason, "step");
       assert.strictEqual(s.virtualSourceText.size, 1);
     });
@@ -1900,19 +1997,19 @@ describe("QDebugSession methods", () => {
         }
         return { name: "late", path: [], startLine: 3, rootLine: 3 };
       });
-      await s.syncBreakpoints(2);
-      assert.ok(s.armedTraps.has("f#0"));
-      assert.ok(!s.armedTraps.has("late#"));
+      await s.traps.syncBreakpoints(2);
+      assert.ok(s.traps.armed.has("f#0"));
+      assert.ok(!s.traps.armed.has("late#"));
 
       driver.on2(/^\.dbg\.trapped/, "0b");
-      await s.syncBreakpoints(2);
+      await s.traps.syncBreakpoints(2);
       assert.strictEqual(
         driver.commands.filter((c) => c.startsWith(".dbg.bs[`f;")).length,
         2,
       );
 
-      s.armedTraps.set("gone#", { name: "gone", descentPath: [] });
-      await s.syncBreakpoints(2);
+      s.traps.armed.set("gone#", { name: "gone", descentPath: [] });
+      await s.traps.syncBreakpoints(2);
       assert.ok(driver.commands.includes(".dbg.bu[`gone;`long$()]"));
     });
 
@@ -1923,10 +2020,10 @@ describe("QDebugSession methods", () => {
           ? { name: "f", path: [0], startLine: 1, rootLine: 0 }
           : null,
       );
-      s.stepInTraps.set("f#0", { name: "f", descentPath: [0] });
-      await s.syncBreakpoints(2);
-      assert.ok(s.armedTraps.has("f#0"));
-      assert.strictEqual(s.stepInTraps.size, 0);
+      s.traps.stepIn.set("f#0", { name: "f", descentPath: [0] });
+      await s.traps.syncBreakpoints(2);
+      assert.ok(s.traps.armed.has("f#0"));
+      assert.strictEqual(s.traps.stepIn.size, 0);
       assert.ok(!driver.commands.some((c) => c.startsWith(".dbg.bs")));
     });
 
@@ -1937,21 +2034,21 @@ describe("QDebugSession methods", () => {
           ? { name: "f", path: [0], startLine: 1, rootLine: 0 }
           : null,
       );
-      s.stepInTraps.set("f#0", { name: "f", descentPath: [0] });
-      await s.syncBreakpoints(2, {
+      s.traps.stepIn.set("f#0", { name: "f", descentPath: [0] });
+      await s.traps.syncBreakpoints(2, {
         armOnly: true,
         skipKeys: new Set(["f#0"]),
       });
-      assert.ok(s.armedTraps.has("f#0"));
-      assert.strictEqual(s.stepInTraps.size, 0);
+      assert.ok(s.traps.armed.has("f#0"));
+      assert.strictEqual(s.traps.stepIn.size, 0);
       assert.ok(!driver.commands.some((c) => c.startsWith(".dbg.bs")));
     });
 
     it("leaves a breakpoint trap alone when stepping in by its backtrace name", async () => {
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
-      await s.armStepInTrap({ name: "..f", descentPath: [] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
+      await s.traps.armStepInTrap({ name: "..f", descentPath: [] });
       assert.deepStrictEqual(driver.commands, []);
-      assert.strictEqual(s.stepInTraps.size, 0);
+      assert.strictEqual(s.traps.stepIn.size, 0);
     });
 
     it("keeps a step-in trap set by its backtrace name as the breakpoint trap", async () => {
@@ -1961,10 +2058,10 @@ describe("QDebugSession methods", () => {
           ? { name: "g", path: [], startLine: 1, rootLine: 0 }
           : null,
       );
-      await s.armStepInTrap({ name: "..g", descentPath: [] });
-      await s.syncBreakpoints(2, { armOnly: true });
-      assert.ok(s.armedTraps.has("g#"));
-      assert.strictEqual(s.stepInTraps.size, 0);
+      await s.traps.armStepInTrap({ name: "..g", descentPath: [] });
+      await s.traps.syncBreakpoints(2, { armOnly: true });
+      assert.ok(s.traps.armed.has("g#"));
+      assert.strictEqual(s.traps.stepIn.size, 0);
       assert.deepStrictEqual(driver.commands, [".dbg.bs[`..g;`long$()]"]);
     });
 
@@ -1982,35 +2079,35 @@ describe("QDebugSession methods", () => {
       );
       driver.on2(/^\.dbg\.resolveName\[.*"a"\]$/, '".m.a"');
       driver.on2(/^\.dbg\.resolveName\[.*"b"\]$/, "not json");
-      await s.syncBreakpoints(0, { skipKeys: new Set(["m.a#"]) });
-      assert.strictEqual(s.armedTraps.size, 0);
+      await s.traps.syncBreakpoints(0, { skipKeys: new Set(["m.a#"]) });
+      assert.strictEqual(s.traps.armed.size, 0);
       assert.ok(!driver.commands.some((c) => c.startsWith(".dbg.bs")));
     });
 
     it("drops step-in traps for functions no longer on the stack", async () => {
       driver.promptDepth = 2;
-      s.stepInTraps.set("f#", { name: "f", descentPath: [] });
-      s.stepInTraps.set("g#", {
+      s.traps.stepIn.set("f#", { name: "f", descentPath: [] });
+      s.traps.stepIn.set("g#", {
         name: "g",
         descentPath: [],
         backtraceName: "..g",
       });
-      s.stepInTraps.set("h#", { name: "h", descentPath: [] });
-      await s.recoverStepInTraps([
+      s.traps.stepIn.set("h#", { name: "h", descentPath: [] });
+      await s.traps.recoverStepIn([
         frame({ text: "f:{x}" }),
         frame({ text: "..g:{x}" }),
       ]);
-      assert.deepStrictEqual([...s.stepInTraps.keys()], ["f#", "g#"]);
+      assert.deepStrictEqual([...s.traps.stepIn.keys()], ["f#", "g#"]);
       driver.promptDepth = 1;
-      await s.recoverStepInTraps();
-      assert.strictEqual(s.stepInTraps.size, 0);
+      await s.traps.recoverStepIn();
+      assert.strictEqual(s.traps.stepIn.size, 0);
     });
 
     it("resolves step-in targets and their backtrace names", async () => {
       driver.on2(/^\.dbg\.childIndex/, "x");
-      assert.strictEqual(await s.resolveLocalStepInTarget("f", "g"), undefined);
+      assert.strictEqual(await s.traps.resolveLocalTarget("f", "g"), undefined);
       assert.strictEqual(
-        await s.resolveLocalStepInTarget(undefined, "g"),
+        await s.traps.resolveLocalTarget(undefined, "g"),
         undefined,
       );
       driver.on2(/^\.dbg\.traceName/, "'err");
@@ -2039,23 +2136,23 @@ describe("QDebugSession methods", () => {
 
     it("resolves a local holding a global function to that function", async () => {
       assert.strictEqual(
-        await s.resolveBoundStepInTarget(undefined, "fn"),
+        await s.traps.resolveBoundTarget(undefined, "fn"),
         undefined,
       );
       assert.deepStrictEqual(driver.commands, []);
       driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
       driver.on2(/^\.dbg\.bound/, '""');
       assert.strictEqual(
-        await s.resolveBoundStepInTarget("g", "fn"),
+        await s.traps.resolveBoundTarget("g", "fn"),
         undefined,
       );
       driver.on2(/^\.dbg\.bound/, '"..g"');
       assert.strictEqual(
-        await s.resolveBoundStepInTarget("g", "fn"),
+        await s.traps.resolveBoundTarget("g", "fn"),
         undefined,
       );
       driver.on2(/^\.dbg\.bound/, '"..f"');
-      assert.deepStrictEqual(await s.resolveBoundStepInTarget("g", "fn"), {
+      assert.deepStrictEqual(await s.traps.resolveBoundTarget("g", "fn"), {
         name: "..f",
         descentPath: [],
         backtraceName: "..f",
@@ -2069,14 +2166,14 @@ describe("QDebugSession methods", () => {
         .on2(/^\.dbg\.bound\[f\]$/, '"..g"')
         .on2(/^100h~type/, "1b")
         .on2(/^\.dbg\.traceName/, '"..g"');
-      await s.armStepInTraps(program, 2, 2, "apply");
-      assert.deepStrictEqual([...s.stepInTraps.keys()], ["g#"]);
+      await s.traps.armStepIn(program, 2, 2, "apply");
+      assert.deepStrictEqual([...s.traps.stepIn.keys()], ["g#"]);
       assert.ok(driver.commands.includes(".dbg.bs[`..g;`long$()]"));
     });
 
     it("arms nothing to step into without a position", async () => {
-      await s.armStepInTraps(undefined, 1, 1, undefined);
-      await s.armStepInTraps("/a.q", undefined, 1, undefined);
+      await s.traps.armStepIn(undefined, 1, 1, undefined);
+      await s.traps.armStepIn("/a.q", undefined, 1, undefined);
       assert.deepStrictEqual(driver.commands, []);
     });
 
@@ -2107,14 +2204,14 @@ describe("QDebugSession methods", () => {
     it("aborts, disarms traps, leaves the namespace and removes the temp dir", async () => {
       driver.promptDepth = 2;
       driver.stopReason = "breakpoint";
-      driver.on2(/^\.dbg\.pc\[\]$/, "[0,9,2,1]");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
       driver.on2(/^>$/, () => {
         driver.promptDepth = 1;
         return "";
       });
       s.onExited = () => undefined;
-      s.armedTraps.set("f#", { name: "f", descentPath: [] });
-      s.stepInTraps.set("g#1", { name: "g", descentPath: [1] });
+      s.traps.armed.set("f#", { name: "f", descentPath: [] });
+      s.traps.stepIn.set("g#1", { name: "g", descentPath: [1] });
       (QDebugSession as any).current = session;
       const temp = s.tempDir;
       await s.release();
@@ -2373,12 +2470,12 @@ describe("QDebugSession methods", () => {
       });
       assert.deepStrictEqual(await s.frames(), []);
       assert.strictEqual(await s.position(), undefined);
-      assert.strictEqual(await s.handleSuspension(), false);
+      assert.strictEqual(await s.stepper.handleSuspension(), false);
       await s.abortToTop();
       await s.popTo(1);
       await s.enterNamespace(".x");
-      await s.stepOverTopLevel({});
-      await s.stepIntoTopLevel({});
+      await s.stepper.stepOverTopLevel({});
+      await s.stepper.stepIntoTopLevel({});
     });
 
     it("moves the frame pointer up and down", async () => {
@@ -2401,6 +2498,61 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(driver.promptDepth, 1);
     });
 
+    it("steps off a fresh trap instead of aborting it on the way to the top", async () => {
+      driver.promptDepth = 3;
+      driver.stopReason = "exception";
+      let fresh = false;
+      driver.on2(/^\.dbg\.atTrap\[\]$/, () => String(fresh));
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth--;
+        fresh = driver.promptDepth === 2;
+        return "";
+      });
+      driver.on2(/^>$/, () => {
+        fresh = false;
+        return "";
+      });
+      await s.abortToTop();
+      assert.deepStrictEqual(driver.commands, [
+        ".dbg.atTrap[]",
+        "\\",
+        ".dbg.atTrap[]",
+        ">",
+        ".dbg.atTrap[]",
+        "\\",
+      ]);
+      assert.strictEqual(driver.promptDepth, 1);
+    });
+
+    it("follows the frame q moves to, without going past the one asked for", async () => {
+      driver.promptDepth = 3;
+      s.qCurrentIndex = 7;
+      driver.on2(/^`$/, "  [4]  /lib.q:2: h:{x}");
+      await s.navigateTo(5);
+      assert.strictEqual(s.qCurrentIndex, 4);
+      await s.navigateTo(2);
+      assert.strictEqual(s.qCurrentIndex, 4);
+      assert.deepStrictEqual(driver.commands, ["`", "`"]);
+    });
+
+    it("marks the frame of the innermost stop as current from three levels deep", async () => {
+      driver.promptDepth = 3;
+      driver.on2(
+        /^\.Q\.bt\[\]$/,
+        "  [4]  /lib.q:5: g:{x}\n  [3]  g[]\n>>[1]  /lib.q:3: h:{x}",
+      );
+      driver.on2(/^\.dbg\.current\[\]$/, "4");
+      const current = (await s.frames()).filter((f: QFrame) => f.current);
+      assert.deepStrictEqual(
+        current.map((f: QFrame) => f.index),
+        [4],
+      );
+      driver.promptDepth = 2;
+      driver.commands.length = 0;
+      await s.backtrace();
+      assert.deepStrictEqual(driver.commands, [".Q.bt[]"]);
+    });
+
     it("prints a captured value on its own line", async () => {
       s.pendingValue = true;
       driver.atLineStart = false;
@@ -2413,22 +2565,40 @@ describe("QDebugSession methods", () => {
   describe("language server requests", () => {
     it("answers empty without a client", async () => {
       client = undefined;
-      assert.strictEqual(await s.lambdaPathAt("/a.q", 1), undefined);
-      assert.deepStrictEqual(await s.statementLambdas("/a.q", 1, 0), []);
-      assert.deepStrictEqual(await s.rootLambdas("/a.q", 1, 1), []);
-      assert.deepStrictEqual(await s.topLevelStatements("/a.q"), []);
-      assert.deepStrictEqual(await s.statementSeparators("/a.q", 1), []);
-      assert.deepStrictEqual(await s.identifiersOnLines("/a.q", 1, 1), []);
+      assert.strictEqual(await s.structure.lambdaPathAt("/a.q", 1), undefined);
+      assert.deepStrictEqual(
+        await s.structure.statementLambdas("/a.q", 1, 0),
+        [],
+      );
+      assert.deepStrictEqual(await s.structure.rootLambdas("/a.q", 1, 1), []);
+      assert.deepStrictEqual(await s.structure.topLevelStatements("/a.q"), []);
+      assert.deepStrictEqual(
+        await s.structure.statementSeparators("/a.q", 1),
+        [],
+      );
+      assert.deepStrictEqual(
+        await s.structure.identifiersOnLines("/a.q", 1, 1),
+        [],
+      );
     });
 
     it("answers empty when the server fails", async () => {
       requests.rejects(new Error("down"));
-      assert.strictEqual(await s.lambdaPathAt("/a.q", 1), undefined);
-      assert.deepStrictEqual(await s.statementLambdas("/a.q", 1, 0), []);
-      assert.deepStrictEqual(await s.rootLambdas("/a.q", 1, 1), []);
-      assert.deepStrictEqual(await s.topLevelStatements("/a.q"), []);
-      assert.deepStrictEqual(await s.statementSeparators("/a.q", 1), []);
-      assert.deepStrictEqual(await s.identifiersOnLines("/a.q", 1, 1), []);
+      assert.strictEqual(await s.structure.lambdaPathAt("/a.q", 1), undefined);
+      assert.deepStrictEqual(
+        await s.structure.statementLambdas("/a.q", 1, 0),
+        [],
+      );
+      assert.deepStrictEqual(await s.structure.rootLambdas("/a.q", 1, 1), []);
+      assert.deepStrictEqual(await s.structure.topLevelStatements("/a.q"), []);
+      assert.deepStrictEqual(
+        await s.structure.statementSeparators("/a.q", 1),
+        [],
+      );
+      assert.deepStrictEqual(
+        await s.structure.identifiersOnLines("/a.q", 1, 1),
+        [],
+      );
     });
 
     it("names an anonymous lambda by its hoisted alias", async () => {
@@ -2440,15 +2610,22 @@ describe("QDebugSession methods", () => {
         rootLine: 2,
         rootColumn: 4,
       });
-      assert.strictEqual((await s.lambdaPathAt(program, 3)).name, ".dbg.a7");
-      assert.strictEqual((await s.lambdaPathAt("/other.q", 3)).name, "");
+      assert.strictEqual(
+        (await s.structure.lambdaPathAt(program, 3)).name,
+        ".dbg.a7",
+      );
+      assert.strictEqual(
+        (await s.structure.lambdaPathAt("/other.q", 3)).name,
+        "",
+      );
       answer("kdb.qls.statementLambdas", [
         { name: "", path: [0], rootLine: 2, rootColumn: 4 },
         { name: "", path: [1], rootLine: 0 },
       ]);
-      assert.deepStrictEqual(await s.statementLambdas(program, 3, 0), [
-        { name: ".dbg.a7", descentPath: [0] },
-      ]);
+      assert.deepStrictEqual(
+        await s.structure.statementLambdas(program, 3, 0),
+        [{ name: ".dbg.a7", descentPath: [0] }],
+      );
     });
 
     it("converts spans and statements to one-based lines", async () => {
@@ -2456,12 +2633,699 @@ describe("QDebugSession methods", () => {
         { line: 0, column: 1, endLine: 2, endColumn: 3 },
       ]);
       answer("kdb.qls.statementSeparators", [{ line: 0, column: 5 }]);
-      assert.deepStrictEqual(await s.rootLambdas("/a.q", 1, 1), [
+      assert.deepStrictEqual(await s.structure.rootLambdas("/a.q", 1, 1), [
         { line: 1, column: 1, endLine: 3, endColumn: 3 },
       ]);
-      assert.deepStrictEqual(await s.statementSeparators("/a.q", 1), [
+      assert.deepStrictEqual(await s.structure.statementSeparators("/a.q", 1), [
         { line: 1, column: 5 },
       ]);
+    });
+  });
+
+  describe("lines typed in the terminal", () => {
+    const stmt = {
+      startLine: 1,
+      startColumn: 0,
+      endLine: 1,
+      text: "a",
+      namespace: "",
+    };
+    let focus: sinon.SinonStub;
+
+    function stoppedIn(trace: string) {
+      let current = trace;
+      driver.promptDepth = 2;
+      driver.stopReason = "breakpoint";
+      driver.on2(/^\.Q\.bt\[\]$/, () => current);
+      return (next: string) => {
+        current = next;
+      };
+    }
+
+    beforeEach(() => {
+      focus = sinon.stub(debugTerminal, "focusAfterStop");
+      s.invalidates = true;
+    });
+
+    it("passes a line straight to q before anything has stopped", async () => {
+      await s.runTyped("1+1");
+      assert.deepStrictEqual(driver.commands, ["1+1"]);
+      assert.strictEqual(messages.length, 0);
+    });
+
+    it("passes a line straight to q once the run has ended", async () => {
+      s.reportTopLevelStopped(stmt);
+      s.terminate();
+      messages.length = 0;
+      await s.runTyped("1+1");
+      assert.deepStrictEqual(driver.commands, ["1+1"]);
+      assert.strictEqual(messages.length, 0);
+    });
+
+    it("learns from the client whether it takes invalidated events", () => {
+      s.initializeRequest(response(), { supportsInvalidatedEvent: true });
+      assert.strictEqual(s.invalidates, true);
+      s.initializeRequest(response(), {});
+      assert.strictEqual(s.invalidates, false);
+    });
+
+    it("refreshes the globals and follows the namespace after a line typed at a top-level pause", async () => {
+      s.reportTopLevelStopped(stmt);
+      const generation = s.valueGeneration;
+      driver.on2(/^\\d \.foo$/, () => {
+        driver.namespace = ".foo";
+        return "";
+      });
+      await s.runTyped("\\d .foo");
+      assert.deepStrictEqual(events("invalidated")[0].body.areas, [
+        "variables",
+      ]);
+      assert.strictEqual(events("stopped").length, 1);
+      assert.ok(s.valueGeneration > generation);
+      assert.strictEqual(s.currentNamespace, ".foo");
+      assert.strictEqual(s.topLevelPaused, stmt);
+    });
+
+    it("refreshes values without telling a client that cannot take it", async () => {
+      s.invalidates = false;
+      s.reportTopLevelStopped(stmt);
+      await s.runTyped("x:1");
+      assert.strictEqual(events("invalidated").length, 0);
+    });
+
+    it("keeps the stop through a mistyped name and follows the frame pointer", async () => {
+      const move = stoppedIn(
+        `>>[2]  ${program}:3: h:{x}\n  [1]  ${program}:2: g:{x}`,
+      );
+      await s.reportStopped("breakpoint");
+      driver.on2(/^nosuchname$/, () => {
+        driver.stopReason = "exception";
+        return "'nosuchname";
+      });
+      await s.runTyped("nosuchname");
+      assert.strictEqual(driver.stopReason, "breakpoint");
+
+      driver.on2(/^`$/, () => {
+        move(`  [2]  ${program}:3: h:{x}\n>>[1]  ${program}:2: g:{x}`);
+        return "";
+      });
+      await s.runTyped("`");
+      assert.strictEqual(s.qCurrentIndex, 1);
+      assert.strictEqual(events("stopped").length, 1);
+      assert.strictEqual(events("continued").length, 0);
+      assert.strictEqual(events("invalidated").length, 2);
+      sinon.assert.notCalled(focus);
+    });
+
+    it("follows a step typed in the terminal and gives it back the focus", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^>$/, () => {
+        move(`>>[1]  ${program}:2: f:{x}`);
+        return "";
+      });
+      await s.runTyped(">");
+      const [continued] = events("continued");
+      const stopped = events("stopped")[1];
+      assert.strictEqual(continued.body.allThreadsContinued, true);
+      assert.strictEqual(stopped.body.reason, "step");
+      assert.ok(messages.indexOf(continued) < messages.indexOf(stopped));
+      sinon.assert.calledOnceWithExactly(focus, s.terminal);
+    });
+
+    it("reports a typed step as a step, on a breakpoint line too", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      s.requestedBreakpoints.set(program, [1, 2]);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^>$/, () => {
+        move(`>>[1]  ${program}:2: f:{x}`);
+        return "";
+      });
+      await s.runTyped(">");
+      assert.strictEqual(events("stopped")[1].body.reason, "step");
+    });
+
+    it("steps off a trap it has just reached before passing on a typed abort", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.runTyped("\\");
+      assert.deepStrictEqual(driver.commands.slice(-3), [
+        ".dbg.atTrap[]",
+        ">",
+        "\\",
+      ]);
+      assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("drops a typed abort once stepping off the trap has finished the call", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^>$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.runTyped("\\");
+      assert.deepStrictEqual(driver.commands.slice(-2), [".dbg.atTrap[]", ">"]);
+      assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("steps off a trap it has just reached before passing on a typed throw", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^'boom$/, () => {
+        driver.stopReason = "exception";
+        move(`>>[0]  ${program}:1: f:{x}`);
+        return "'boom";
+      });
+      await s.runTyped("'boom");
+      const at = driver.commands.indexOf(".dbg.atTrap[]");
+      assert.deepStrictEqual(driver.commands.slice(at, at + 3), [
+        ".dbg.atTrap[]",
+        ">",
+        "'boom",
+      ]);
+      assert.strictEqual(events("stopped")[1].body.reason, "exception");
+    });
+
+    it("passes a spaced abort or step to q as an ordinary line", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      await s.runTyped(" \\");
+      await s.runTyped(" >");
+      assert.ok(!driver.commands.includes(".dbg.atTrap[]"));
+      assert.ok(!driver.commands.includes(">"));
+      assert.strictEqual(events("continued").length, 0);
+      assert.strictEqual(events("stopped").length, 1);
+    });
+
+    it("takes a typed > at an exception stop as the expression q sees there", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      driver.stopReason = "exception";
+      await s.reportStopped("exception");
+      driver.on2(/^>$/, ">");
+      await s.runTyped(">");
+      assert.strictEqual(events("continued").length, 0);
+      assert.strictEqual(events("stopped").length, 1);
+    });
+
+    it("hides the banner of a typed step the way the toolbar does", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      const forwarded = sinon.spy(s, "sendForwarded");
+      driver.on2(/^>$/, () => {
+        move(`>>[1]  ${program}:2: f:{x}`);
+        return "";
+      });
+      await s.runTyped(">");
+      sinon.assert.calledWith(forwarded, ">");
+      await s.runTyped("1+1");
+      sinon.assert.neverCalledWith(forwarded, "1+1");
+    });
+
+    it("reports where q is when a typed line finds the stack has moved", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      move(`>>[1]  ${program}:2: f:{x}`);
+      const advance = sinon.stub(s.stepper, "handleSuspension").resolves(true);
+      await s.runTyped("a");
+      sinon.assert.notCalled(advance);
+      assert.strictEqual(events("stopped")[1].body.reason, "step");
+    });
+
+    it("runs on when a typed continue prints a line that starts with a quote", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^:$/, () => {
+        driver.promptDepth = 1;
+        return "'done";
+      });
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.runTyped(":");
+      sinon.assert.calledOnce(run);
+      assert.strictEqual(events("terminated").length, 0);
+    });
+
+    it("goes back to the frame typed in the terminal before the next typed line", async () => {
+      const move = stoppedIn(
+        `>>[2]  ${program}:3: h:{x}\n  [1]  ${program}:2: g:{x}`,
+      );
+      await s.reportStopped("breakpoint");
+      driver.on2(/^`$/, () => {
+        move(`  [2]  ${program}:3: h:{x}\n>>[1]  ${program}:2: g:{x}`);
+        return `  [1]  ${program}:2: g:{x}`;
+      });
+      driver.on2(/^\.$/, () => {
+        move(`>>[2]  ${program}:3: h:{x}\n  [1]  ${program}:2: g:{x}`);
+        return `  [2]  ${program}:3: h:{x}`;
+      });
+      await s.runTyped("`");
+      await s.navigateTo(2);
+      driver.commands.length = 0;
+      await s.runTyped("y");
+      assert.deepStrictEqual(driver.commands.slice(0, 2), ["`", "y"]);
+    });
+
+    it("passes lines typed before a typed line reaches q straight after it", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      let passed = -1;
+      driver.on2(/^x:read0 0$/, () => {
+        passed = driver.passInput.callCount;
+        return "";
+      });
+      const typed = s.onInput("x:read0 0");
+      const next = s.onInput("hello");
+      assert.ok(next);
+      await Promise.all([typed, next]);
+      assert.strictEqual(passed, 0);
+      sinon.assert.calledOnceWithExactly(driver.passInput, "hello");
+      assert.ok(!driver.commands.includes("hello"));
+    });
+
+    it("leaves lines typed during a console evaluation to q, then shows the prompt", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      const stop = s.reported;
+      let during: unknown = "unset";
+      driver.on2(/^x:read0 0$/, () => {
+        during = s.onInput("hello");
+        return "";
+      });
+      driver.showPrompt.resetHistory();
+      await s.onEvaluate(response(), {
+        expression: "x:read0 0",
+        context: "repl",
+      });
+      assert.strictEqual(during, undefined);
+      assert.strictEqual(s.reported, stop);
+      sinon.assert.calledOnce(driver.showPrompt);
+    });
+
+    it("keeps the stop while a watch expression is evaluated", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      const stop = s.reported;
+      let during: unknown;
+      driver.on2(/^\.dbg\.watchable /, () => {
+        during = s.reported;
+        return "0b";
+      });
+      await s.onEvaluate(response(), { expression: "x", context: "watch" });
+      assert.strictEqual(during, stop);
+    });
+
+    it("stops waiting to focus the terminal once the stop is left", async () => {
+      const waiting = { dispose: sinon.spy() };
+      focus.returns(waiting);
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^>$/, () => {
+        move(`>>[1]  ${program}:2: f:{x}`);
+        return "";
+      });
+      await s.runTyped(">");
+      sinon.assert.calledOnce(focus);
+      sinon.assert.notCalled(waiting.dispose);
+      await s.leaveStop(async () => undefined);
+      sinon.assert.calledOnce(waiting.dispose);
+    });
+
+    it("stops again where it was when a typed resume does not move", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      await s.runTyped(":42");
+      assert.strictEqual(events("continued").length, 1);
+      assert.strictEqual(events("stopped").length, 2);
+      assert.strictEqual(events("stopped")[1].body.reason, "breakpoint");
+    });
+
+    it("takes typed lines only while it is stopped", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      assert.strictEqual(s.onInput("x"), undefined);
+      await s.reportStopped("breakpoint");
+      const typed = s.onInput("1+1");
+      assert.ok(typed);
+      await typed;
+      assert.ok(driver.commands.includes("1+1"));
+      s.terminate();
+      assert.strictEqual(s.onInput("y"), undefined);
+    });
+
+    it("leaves lines typed while a resume runs to q, then takes them at the stop again", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      const stop = s.reported;
+      const seen: unknown[] = [];
+      const typeDuring = async () => {
+        seen.push(s.onInput("x"));
+      };
+      sinon.stub(s, "resume").callsFake(typeDuring);
+      sinon.stub(s.stepper, "stepStatement").callsFake(typeDuring);
+      sinon.stub(s.stepper, "stepInto").callsFake(typeDuring);
+      sinon.stub(s.stepper, "stepOut").callsFake(typeDuring);
+      await s.onContinue(response());
+      await s.onNext(response());
+      await s.onStepIn(response());
+      await s.onStepOut(response());
+      assert.deepStrictEqual(seen, [
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+      assert.strictEqual(s.reported, stop);
+    });
+
+    it("leaves lines typed while a typed line runs to q", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      let during: unknown = "unset";
+      driver.on2(/^x:read0 0$/, () => {
+        during = s.onInput("hello");
+        return "";
+      });
+      await s.runTyped("x:read0 0");
+      assert.strictEqual(during, undefined);
+      const again = s.onInput("x");
+      assert.ok(again);
+      await again;
+    });
+
+    it("reports an exception a typed line raises", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^'boom$/, () => {
+        driver.stopReason = "exception";
+        move(`>>[0]  ${program}:1: f:{x}`);
+        return "'boom";
+      });
+      await s.runTyped("'boom");
+      assert.strictEqual(events("stopped")[1].body.reason, "exception");
+    });
+
+    it("advances to the breakpoint a typed continue reaches, or runs on", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^:$/, () => {
+        move(`>>[1]  ${program}:5: g:{x}`);
+        return "#0";
+      });
+      const handled = sinon.stub(s.stepper, "handleSuspension").resolves(true);
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.runTyped(":");
+      sinon.assert.calledOnce(handled);
+      sinon.assert.notCalled(run);
+
+      move(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      handled.resolves(false);
+      await s.runTyped(":");
+      sinon.assert.calledOnce(run);
+    });
+
+    it("runs the rest of the program when a typed continue ends the statement", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^:5$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.runTyped(":5");
+      sinon.assert.calledOnce(run);
+      assert.strictEqual(events("terminated").length, 0);
+    });
+
+    it("pauses after a typed step that ends the statement", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^>$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      const pause = sinon.stub(s, "pauseAfterStep").resolves();
+      await s.runTyped(">");
+      sinon.assert.calledOnce(pause);
+    });
+
+    it("ends the run when a typed abort leaves the stop", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.runTyped("\\");
+      assert.strictEqual(events("terminated").length, 1);
+      await s.runTyped("x");
+      assert.strictEqual(events("stopped").length, 1);
+      assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("ends the run when a typed throw unwinds the stop", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^'boom$/, () => {
+        driver.promptDepth = 1;
+        return "'boom";
+      });
+      await s.runTyped("'boom");
+      assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("reports a stop nested in a typed call, then the outer one again", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^g\[\]$/, () => {
+        driver.promptDepth = 3;
+        driver.stopReason = "exception";
+        move(
+          `>>[3]  ${program}:5: g:{x}\n  [2]  g[]\n  [1]  ${program}:3: h:{x}`,
+        );
+        return "'type";
+      });
+      await s.runTyped("g[]");
+      assert.strictEqual(events("stopped")[1].body.reason, "exception");
+
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 2;
+        move(`>>[1]  ${program}:3: h:{x}`);
+        return "";
+      });
+      await s.runTyped("\\");
+      assert.strictEqual(driver.stopReason, "breakpoint");
+      assert.strictEqual(events("stopped")[2].body.reason, "breakpoint");
+      assert.deepStrictEqual(s.outerStops, []);
+    });
+
+    function typedInto(
+      move: (next: string) => void,
+      output: string,
+      reason?: "breakpoint" | "exception",
+    ) {
+      driver.on2(/^g\[\]$/, () => {
+        driver.promptDepth = 3;
+        if (reason) driver.stopReason = reason;
+        move(
+          `>>[3]  ${program}:5: g:{x}\n  [2]  g[]\n  [1]  ${program}:3: h:{x}`,
+        );
+        return output;
+      });
+    }
+
+    function backOut(move: (next: string) => void, command: RegExp) {
+      driver.on2(command, () => {
+        driver.promptDepth = 2;
+        move(`>>[1]  ${program}:3: h:{x}`);
+        return "";
+      });
+    }
+
+    it("prints q's banner for an error raised by a typed call only once", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      const report = sinon.spy(s, "emitExceptionReport");
+      typedInto(move, "'type", "exception");
+      await s.runTyped("g[]");
+      assert.strictEqual(events("stopped")[1].body.reason, "exception");
+      sinon.assert.notCalled(report);
+    });
+
+    it("advances a call typed at a stop to the breakpoint it reaches", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      typedInto(move, "#0");
+      const advance = sinon.stub(s.stepper, "handleSuspension").resolves(true);
+      await s.runTyped("g[]");
+      sinon.assert.calledOnce(advance);
+      assert.deepStrictEqual(
+        s.outerStops.map((stop: { depth: number }) => stop.depth),
+        [2],
+      );
+    });
+
+    it("continues an error nested in a typed call back to the outer stop", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      typedInto(move, "'type", "exception");
+      await s.runTyped("g[]");
+      backOut(move, /^\\$/);
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.onContinue(response());
+      assert.strictEqual(events("stopped")[2].body.reason, "breakpoint");
+      assert.strictEqual(driver.stopReason, "breakpoint");
+      assert.strictEqual(s.reported.depth, 2);
+      sinon.assert.notCalled(run);
+      assert.strictEqual(events("terminated").length, 0);
+    });
+
+    it("continues a breakpoint nested in a typed call back to the outer stop", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      typedInto(move, "#0");
+      sinon.stub(s.stepper, "handleSuspension").callsFake(async () => {
+        await s.reportStopped("breakpoint");
+        return true;
+      });
+      await s.runTyped("g[]");
+      backOut(move, /^:$/);
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.onContinue(response());
+      assert.strictEqual(events("stopped").length, 3);
+      assert.strictEqual(s.reported.depth, 2);
+      assert.deepStrictEqual(s.outerStops, []);
+      sinon.assert.notCalled(run);
+    });
+
+    it("steps out of a stop nested in a typed call back to the outer stop", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      typedInto(move, "#0");
+      sinon.stub(s.stepper, "handleSuspension").callsFake(async () => {
+        await s.reportStopped("breakpoint");
+        return true;
+      });
+      await s.runTyped("g[]");
+      backOut(move, /^>$/);
+      await s.onNext(response());
+      const stopped = events("stopped");
+      assert.strictEqual(stopped.length, 3);
+      assert.strictEqual(stopped[2].body.reason, "breakpoint");
+      assert.strictEqual(s.reported.depth, 2);
+    });
+
+    it("goes back to the outer stop when the console leaves a nested one", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      await s.reportStopped("breakpoint");
+      typedInto(move, "'type", "exception");
+      await s.runTyped("g[]");
+      backOut(move, /^\\$/);
+      await s.onEvaluate(response(), { expression: "\\", context: "repl" });
+      assert.strictEqual(events("stopped")[2].body.reason, "breakpoint");
+      assert.strictEqual(s.reported.depth, 2);
+    });
+
+    it("restores the error of the outer stop once a nested error is aborted", async () => {
+      const move = stoppedIn(`>>[1]  ${program}:3: h:{x}`);
+      driver.stopReason = "exception";
+      driver.errorMessage = "type";
+      await s.reportStopped("exception");
+      driver.on2(/^g\[\]$/, () => {
+        driver.promptDepth = 3;
+        driver.errorMessage = "oops";
+        move(
+          `>>[3]  ${program}:5: g:{x}\n  [2]  g[]\n  [1]  ${program}:3: h:{x}`,
+        );
+        return "'oops";
+      });
+      await s.runTyped("g[]");
+      backOut(move, /^\\$/);
+      await s.runTyped("\\");
+      assert.strictEqual(driver.stopReason, "exception");
+      assert.strictEqual(driver.errorMessage, "type");
+      assert.strictEqual(events("stopped").at(-1).body.reason, "exception");
+    });
+
+    it("debugs a call typed at a top-level pause, then pauses there again", async () => {
+      s.statements = [stmt];
+      s.reportTopLevelStopped(stmt);
+      driver.on2(/^f 1$/, () => {
+        driver.promptDepth = 2;
+        driver.stopReason = "breakpoint";
+        return "#0";
+      });
+      driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: f:{x}\n  [0]  f 1`);
+      sinon.stub(s.stepper, "handleSuspension").callsFake(async () => {
+        await s.reportStopped("breakpoint");
+        return true;
+      });
+      await s.runTyped("f 1");
+      assert.strictEqual(s.topLevelPaused, undefined);
+      assert.strictEqual(events("stopped").length, 2);
+
+      driver.on2(/^:$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.runTyped(":");
+      assert.strictEqual(events("stopped").length, 3);
+      assert.strictEqual(events("stopped")[2].body.reason, "breakpoint");
+      assert.strictEqual(s.topLevelPaused, stmt);
+      assert.strictEqual(s.adhoc, undefined);
+      assert.strictEqual(s.stmtIndex, 0);
+      sinon.assert.calledTwice(focus);
+    });
+
+    it("goes back to the top-level pause when an exception in a typed call is continued", async () => {
+      s.statements = [stmt];
+      s.reportTopLevelStopped(stmt);
+      driver.on2(/^f 1$/, () => {
+        driver.promptDepth = 2;
+        driver.stopReason = "exception";
+        return "'type";
+      });
+      driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: f:{x}\n  [0]  f 1`);
+      await s.runTyped("f 1");
+      assert.strictEqual(events("stopped")[1].body.reason, "exception");
+
+      driver.on2(/^\\$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      await s.resume();
+      assert.strictEqual(events("stopped").length, 3);
+      assert.strictEqual(s.topLevelPaused, stmt);
+      assert.strictEqual(events("terminated").length, 0);
+    });
+
+    it("takes typed lines from q only while it runs", async () => {
+      s.driver = undefined;
+      sinon.stub(debugTerminal, "getOrCreateDebugTerminal").returns({
+        process: driver as any,
+        terminal: { show } as any,
+        ready: Promise.resolve(),
+        cwd: "/w",
+        executable: "q",
+      });
+      await s.onLaunch(response(), { program });
+      assert.strictEqual((driver as any).inputHandler, s.onInput);
+      await s.release();
+      assert.strictEqual((driver as any).inputHandler, undefined);
+    });
+
+    it("leaves a newer session's input handler alone when released", async () => {
+      const other = sinon.stub();
+      (driver as any).inputHandler = other;
+      await s.release();
+      assert.strictEqual((driver as any).inputHandler, other);
     });
   });
 });

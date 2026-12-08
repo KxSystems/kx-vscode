@@ -267,8 +267,9 @@ describe("QProcess without q", () => {
     await reply("42\nq))");
     await local;
     assert.strictEqual(proc.stopReason, "breakpoint");
-    proc.restoreStopReason("exception");
+    proc.restoreStopReason("exception", "type");
     assert.strictEqual(proc.stopReason, "exception");
+    assert.strictEqual(proc.errorMessage, "type");
   });
 
   it("echoes output and the prompt by default", async () => {
@@ -384,6 +385,55 @@ describe("QProcess without q", () => {
       assert.deepStrictEqual(data, ["2\nq)"]);
     });
 
+    it("hides markers q answers in one batch under a single prompt", async () => {
+      await started();
+      const data: string[] = [];
+      proc.on("data", (text: string) => data.push(text));
+      const result = proc.sendCommand("slow", false);
+      proc.write("1+1\n");
+      await reply("8\nq)2\nq)");
+      assert.strictEqual(markers().length, 2);
+      await reply(`${marker(1)}\n${marker(2)}\nq)`);
+      assert.strictEqual((await result).output, "8");
+      assert.deepStrictEqual(data, ["2\nq)"]);
+    });
+
+    it("waits for the prompt after the last marker of a batch", async () => {
+      await started();
+      const data: string[] = [];
+      proc.on("data", (text: string) => data.push(text));
+      let settled = false;
+      const result = proc.sendCommand("slow", false).then((r) => {
+        settled = true;
+        return r;
+      });
+      proc.write("1+1\n");
+      await reply("8\nq)2\nq)");
+      await reply(`${marker(1)}\n${marker(2)}\n`);
+      assert.strictEqual(settled, false);
+      await reply("q");
+      assert.strictEqual(settled, false);
+      await reply(")");
+      assert.strictEqual((await result).output, "8");
+      assert.deepStrictEqual(data, ["2\nq)"]);
+      assert.strictEqual(markers().length, 2);
+    });
+
+    it("hides a marker q answers in one batch with a line typed after it", async () => {
+      await started();
+      const data: string[] = [];
+      proc.on("data", (text: string) => data.push(text));
+      const result = proc.sendCommand("slow", false);
+      proc.write("a\n");
+      await reply("8\nq)");
+      proc.write("b\n");
+      await reply(`1\n${marker(1)}\n2\nq)`);
+      assert.strictEqual(markers().length, 2);
+      await reply(`${marker(2)}\nq)`);
+      assert.strictEqual((await result).output, "8");
+      assert.deepStrictEqual(data, ["1\n2\nq)"]);
+    });
+
     it("settles at once when nothing was typed", async () => {
       await started();
       const result = proc.sendCommand("1");
@@ -484,6 +534,60 @@ describe("QProcess without q", () => {
     proc.interrupt();
     assert.deepStrictEqual(child.stdin.written, ["line\n"]);
     assert.deepStrictEqual(child.signals, ["SIGINT"]);
+  });
+
+  it("runs typed input itself unless a handler takes it", async () => {
+    await started();
+    const sent = proc.sendInput("1+1");
+    assert.deepStrictEqual(child.stdin.written, ["1+1\n"]);
+    await reply("2\nq)");
+    await sent;
+
+    const handler = sinon.stub().resolves("handled");
+    proc.inputHandler = handler;
+    assert.strictEqual(await proc.sendInput("2+2"), "handled");
+    sinon.assert.calledOnceWithExactly(handler, "2+2");
+    assert.deepStrictEqual(child.stdin.written, ["1+1\n"]);
+  });
+
+  it("passes a line on to q past the input handler", async () => {
+    await started();
+    const handler = sinon.stub().resolves("handled");
+    proc.inputHandler = handler;
+    void proc.sendCommand("slow", false).catch(() => undefined);
+    await proc.passInput("x");
+    sinon.assert.notCalled(handler);
+    assert.deepStrictEqual(child.stdin.written, ["slow\n", "x\n"]);
+  });
+
+  it("types a line ahead when the handler declines it while q is busy", async () => {
+    await started();
+    const handler = sinon.stub().returns(undefined);
+    proc.inputHandler = handler;
+    const slow = proc.sendCommand("slow", false);
+    await proc.sendInput("x");
+    sinon.assert.calledOnceWithExactly(handler, "x");
+    assert.deepStrictEqual(child.stdin.written, ["slow\n", "x\n"]);
+    await reply("8\nq)");
+    const marker = child.lines[child.lines.length - 1].slice(4, -2);
+    await reply(`1\nq)${marker}\nq)`);
+    assert.strictEqual((await slow).output, "8");
+
+    const idle = proc.sendInput("y");
+    assert.deepStrictEqual(child.lines.slice(-1), ["y"]);
+    await reply("2\nq)");
+    assert.strictEqual(((await idle) as { output: string }).output, "2");
+  });
+
+  it("asks for the prompt to be shown while q runs", async () => {
+    await started();
+    const shown = sinon.spy();
+    proc.on("prompt", shown);
+    proc.showPrompt();
+    sinon.assert.calledOnce(shown);
+    child.emit("exit", 0);
+    proc.showPrompt();
+    sinon.assert.calledOnce(shown);
   });
 
   it("signals the whole process group so children are interrupted too", async function () {
