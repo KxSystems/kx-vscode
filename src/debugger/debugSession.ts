@@ -1036,7 +1036,7 @@ class QDebugSession extends DebugSession {
       const to = offsetIn(stmt, span.endLine, span.endColumn);
       text =
         text.slice(0, from) +
-        blankOut(text.slice(from, to), `(${alias})`) +
+        blankOut(text.slice(from, to), alias) +
         text.slice(to);
     }
     await this.traps.syncBreakpoints(stmt.endLine, { armOnly: true });

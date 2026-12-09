@@ -98,6 +98,8 @@ const PASSED_FN_PROJECTION_FIXTURE = fixture("passedFnProjection.q");
 const PASSED_FN_RECURSIVE_FIXTURE = fixture("passedFnRecursive.q");
 const TERMINAL_SYNC_FIXTURE = fixture("terminalSync.q");
 const TERMINAL_SYNC_ERROR_FIXTURE = fixture("terminalSyncError.q");
+const LAMBDA_ADVERB_FIXTURE = fixture("lambdaAdverb.q");
+const LAMBDA_ADVERB_STEP_FIXTURE = fixture("lambdaAdverbStep.q");
 
 interface StackFrame {
   id: number;
@@ -2841,6 +2843,74 @@ describe("QDebugSession", function () {
         await client.request("continue", { threadId });
         await finished(client);
         assert.ok(printedSince(terminal, from).includes("after: 26"));
+      } finally {
+        client.close();
+      }
+    });
+  });
+
+  describe("KXI-75330", () => {
+    it("runs an anonymous function followed by an adverb", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, LAMBDA_ADVERB_FIXTURE, [8]);
+        const [frame] = await stackFrames(client, threadId);
+        assert.strictEqual(`${frame.name}:${frame.line}`, "<top level>:8");
+        assert.match(
+          terminals.outputOf(terminals.latest),
+          /^1 1 2 3 5 8 13 21 34 55 89 144\r?$/m,
+        );
+        const value = async (expression: string) =>
+          (
+            await client.request<{ result: string }>("evaluate", {
+              expression,
+              context: "repl",
+            })
+          ).result;
+        assert.strictEqual(await value("right"), "2 3");
+        assert.strictEqual(await value("total"), "6");
+        assert.strictEqual(await value("multi"), "10");
+        assert.strictEqual(await value("pairs"), "4 6");
+        assert.strictEqual(await value("left"), "11 12");
+        await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+
+    it("stops at a breakpoint in an anonymous function run by over", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, LAMBDA_ADVERB_STEP_FIXTURE, [3]);
+        assert.deepStrictEqual(
+          await stopsWithLocals(client, "continue", threadId),
+          ["<lambda>:3 x=0 y=1 a=()", "<lambda>:3 x=1 y=2 a=()"],
+        );
+        await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps into an anonymous function run by over", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, LAMBDA_ADVERB_STEP_FIXTURE, [1]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          [
+            "<lambda>:1",
+            "<lambda>:1",
+            "<lambda>:1",
+            "<top level>:2",
+            "<lambda>:3",
+            "<lambda>:4",
+            "<lambda>:3",
+            "<lambda>:4",
+            "<top level>:6",
+          ],
+        );
+        await client.request("disconnect", {});
       } finally {
         client.close();
       }
