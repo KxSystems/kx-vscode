@@ -51,6 +51,8 @@ const KILL_ESCALATION_MS = 300;
 
 const PROMPT_TAIL = "(q([.\\w]*)(\\)+))[ \\t]*";
 
+const PARTIAL_PROMPT_RE = /^(?:q[.\w]*\)*)?$/;
+
 interface Sync {
   entry: QueueEntry;
   output: string;
@@ -89,6 +91,9 @@ export class QProcess extends EventEmitter {
 
   public atLineStart = true;
 
+  public inputHandler:
+    ((line: string) => Promise<unknown> | undefined) | undefined;
+
   private buffer = "";
   private depth = 1;
   private ns = "";
@@ -101,7 +106,7 @@ export class QProcess extends EventEmitter {
 
   private readonly syncToken = `kdbdbg-${randomUUID()}`;
   private readonly syncRe = new RegExp(
-    `(?<=^|[\\n)])${this.syncToken}-(\\d+)\\n${PROMPT_TAIL}`,
+    `(?<=^|[\\n)])${this.syncToken}-(\\d+)\\n(?:${PROMPT_TAIL})?`,
     "g",
   );
   private syncSeq = 0;
@@ -178,8 +183,12 @@ export class QProcess extends EventEmitter {
       : undefined;
   }
 
-  public restoreStopReason(reason: StopReason | undefined): void {
+  public restoreStopReason(
+    reason: StopReason | undefined,
+    errorMessage: string | undefined,
+  ): void {
     this.lastStop = reason;
+    this.lastErrorMsg = errorMessage;
   }
 
   public sendCommand(
@@ -197,6 +206,20 @@ export class QProcess extends EventEmitter {
   public write(text: string): void {
     if (this.busy) this.typedAhead = true;
     this.proc.stdin?.write(text);
+  }
+
+  public showPrompt(): void {
+    if (!this.exitedFlag) this.emit("prompt");
+  }
+
+  public sendInput(line: string): Promise<unknown> {
+    return this.inputHandler?.(line) ?? this.passInput(line);
+  }
+
+  public passInput(line: string): Promise<unknown> {
+    if (!this.busy) return this.sendCommand(line);
+    this.write(line + "\n");
+    return Promise.resolve();
   }
 
   public interrupt(): void {
@@ -370,11 +393,17 @@ export class QProcess extends EventEmitter {
     let latest = false;
     this.syncRe.lastIndex = 0;
     for (let m = this.syncRe.exec(buffer); m; m = this.syncRe.exec(buffer)) {
+      const end = m.index + m[0].length;
+      const prompted = m[2] !== undefined;
+      if (!prompted && PARTIAL_PROMPT_RE.test(buffer.slice(end))) break;
       visible += buffer.slice(last, m.index);
-      last = m.index + m[0].length;
-      this.ns = m[3] ?? "";
-      this.depth = (m[4] ?? ")").length;
-      latest = Number(m[1]) === this.syncSeq && last === buffer.length;
+      last = end;
+      if (prompted) {
+        this.ns = m[3] ?? "";
+        this.depth = (m[4] ?? ")").length;
+      }
+      latest =
+        prompted && Number(m[1]) === this.syncSeq && end === buffer.length;
     }
     const rest = buffer.slice(last);
     const hold = this.partialMarker(rest);

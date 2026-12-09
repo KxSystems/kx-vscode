@@ -343,6 +343,90 @@ describe("Debugging q", function () {
     });
   });
 
+  describe("lines typed in the q Debug terminal", () => {
+    const terminal = () => {
+      const found = vscode.window.terminals.find((candidate) =>
+        candidate.name.startsWith("q Debug"),
+      );
+      assert.ok(found, "the q Debug terminal is not open");
+      return found;
+    };
+
+    async function typed(line: string, answer: string) {
+      await focused();
+      const from = sent.length;
+      terminal().sendText(line);
+      await until(
+        () => events(answer, from).length > 0,
+        `the debugger to answer ${line} with ${answer}`,
+      );
+      return from;
+    }
+
+    it("follows a step typed in the terminal", async () => {
+      vscode.debug.addBreakpoints([at("main.q", 3)]);
+      await stopped(await debug("main.q"));
+
+      const from = await typed(">", "stopped");
+
+      assert.strictEqual(events("continued", from).length, 1);
+      assert.strictEqual(events("stopped", from)[0].body.reason, "step");
+      const [top] = await frames();
+      assert.strictEqual(top.line, 3);
+    });
+
+    it("keeps the stop through a mistyped name, and runs on from it", async () => {
+      vscode.debug.addBreakpoints([at("main.q", 2), at("main.q", 5)]);
+      await stopped(await debug("main.q"));
+      await typed("nosuchname", "invalidated");
+      const from = sent.length;
+
+      await vscode.commands.executeCommand("workbench.action.debug.continue");
+
+      assert.strictEqual((await stopped(from)).reason, "breakpoint");
+      assert.strictEqual((await frames())[0].line, 5);
+    });
+
+    it("shows the locals of the frame it stopped in after moving up a frame", async () => {
+      vscode.debug.addBreakpoints([at("main.q", 2)]);
+      await stopped(await debug("main.q"));
+
+      await typed("`", "invalidated");
+
+      const [top] = await frames();
+      assert.strictEqual(valueOf(await locals(top), "x"), "3");
+    });
+
+    it("debugs a call typed at a top-level pause, then pauses there again", async () => {
+      vscode.debug.addBreakpoints([at("main.q", 4), at("main.q", 2)]);
+      await stopped(await debug("main.q"));
+      assert.strictEqual((await frames())[0].line, 4);
+
+      await typed("f 10", "stopped");
+      const [inCall] = await frames();
+      assert.strictEqual(inCall.line, 2);
+      assert.strictEqual(valueOf(await locals(inCall), "x"), "10");
+      await focused();
+      const from = sent.length;
+      await vscode.commands.executeCommand("workbench.action.debug.continue");
+
+      await stopped(from);
+      const [back] = await frames();
+      assert.strictEqual(back.name, "<top level>");
+      assert.strictEqual(back.line, 4);
+    });
+
+    it("ends the session when the terminal aborts the stop", async () => {
+      vscode.debug.addBreakpoints([at("main.q", 3)]);
+      await stopped(await debug("main.q"));
+
+      const from = await typed("\\", "terminated");
+
+      assert.strictEqual(events("continued", from).length, 1);
+      assert.strictEqual(events("stopped", from).length, 0);
+    });
+  });
+
   describe("Show Value in Console", () => {
     it("evaluates the variable in full for the console", async () => {
       vscode.debug.addBreakpoints([at("main.q", 3)]);

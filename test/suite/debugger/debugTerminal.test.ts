@@ -425,6 +425,219 @@ describe("DebugTerminal without q", () => {
     assert.deepStrictEqual(child.lines.slice(-1), ["2"]);
   });
 
+  it("shows the prompt q stopped at on its own line, and only once", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\n>>[1]  /w/a.q:2: f:{x}\n                 ^\nq.foo))");
+    await stopped;
+    session.process.showPrompt();
+    session.process.showPrompt();
+    assert.strictEqual(written, "q)\r\nq.foo))");
+  });
+
+  it("starts output after a shown prompt on a new line", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\n");
+    session.process.showPrompt();
+    session.process.emit("data", "hello\n");
+    session.process.showPrompt();
+    session.process.emit("data", "\nworld\n");
+    assert.strictEqual(written, "q)\r\nq)\r\nhello\r\nq)\r\nworld\r\n");
+  });
+
+  it("does not repeat a prompt q has printed", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    pty.handleInput!("g[]\r");
+    child.out("#1\nq))");
+    await new Promise((r) => setImmediate(r));
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(written, "");
+  });
+
+  it("redraws a line typed before a stop after the prompt", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\nout\n");
+    pty.handleInput!("ab");
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\nq))");
+    await stopped;
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(written, "\r\x1b[Kq))ab");
+    pty.handleInput!("\r");
+    assert.deepStrictEqual(child.lines.slice(-1), ["ab"]);
+  });
+
+  it("erases every row of a typed line that wrapped before redrawing it", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    pty.setDimensions!({ columns: 10, rows: 24 });
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\nout\n");
+    pty.handleInput!("abcdefghijklmnopqrstuvwxy");
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\nq))");
+    await stopped;
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(written, "\r\x1b[2A\x1b[Jq))abcdefghijklmnopqrstuvwxy");
+  });
+
+  it("adds a line typed while q ran after the prompt q has printed", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\nq))");
+    await stopped;
+    session.process.showPrompt();
+    pty.handleInput!(":\r");
+    pty.handleInput!("ab");
+    child.out("\nq))");
+    await new Promise((r) => setImmediate(r));
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(written, "ab");
+    pty.handleInput!("\r");
+    assert.deepStrictEqual(child.lines.slice(-1), ["ab"]);
+  });
+
+  it("erases a wide character with a single backspace", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    pty.handleInput!("a\u{1F600}\x7f\r");
+    assert.strictEqual(written, "q)a\u{1F600}\b\b  \b\b\r\n");
+    assert.deepStrictEqual(child.lines, ["a"]);
+  });
+
+  it("holds a prompt shown before the terminal opens", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\n");
+    session.process.showPrompt();
+    assert.strictEqual(written, "");
+    pty.open(undefined);
+    assert.strictEqual(written, "q)\r\nq)");
+  });
+
+  it("hands every typed line to the input handler first, busy or not", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    const handler = sinon.stub().resolves();
+    session.process.inputHandler = handler;
+    pty.handleInput!("x:1\r");
+    void session.process.sendCommand("f[]", false).catch(() => undefined);
+    pty.handleInput!("y:2\r");
+    assert.deepStrictEqual(handler.args, [["x:1"], ["y:2"]]);
+    assert.deepStrictEqual(child.lines, ["f[]"]);
+  });
+
+  function stackItems() {
+    let changed: ((item: unknown) => void) | undefined;
+    const dispose = sinon.spy();
+    sinon.stub(vscode.debug, "onDidChangeActiveStackItem").callsFake(((
+      listener: (item: unknown) => void,
+    ) => {
+      changed = listener;
+      return { dispose };
+    }) as never);
+    const frameOf = (type: string) =>
+      Object.assign(Object.create(vscode.DebugStackFrame.prototype), {
+        session: { type },
+        threadId: 1,
+        frameId: 3,
+      });
+    return { change: (item: unknown) => changed!(item), dispose, frameOf };
+  }
+
+  it("focuses the terminal once the debugger has shown where it stopped", () => {
+    const { change, dispose, frameOf } = stackItems();
+    const terminal = { show: sinon.spy() } as unknown as vscode.Terminal;
+    terminalModule.focusAfterStop(terminal);
+    sinon.assert.notCalled(terminal.show as sinon.SinonSpy);
+    change(frameOf("q"));
+    change(frameOf("q"));
+    sinon.assert.calledOnceWithExactly(terminal.show as sinon.SinonSpy, false);
+    sinon.assert.calledOnce(dispose);
+  });
+
+  it("waits for a frame of a q session, not any change of stack item", () => {
+    const { change, frameOf } = stackItems();
+    const terminal = { show: sinon.spy() } as unknown as vscode.Terminal;
+    terminalModule.focusAfterStop(terminal);
+    change(undefined);
+    change({ session: { type: "q" }, threadId: 1 });
+    change(frameOf("node"));
+    sinon.assert.notCalled(terminal.show as sinon.SinonSpy);
+    change(frameOf("q"));
+    sinon.assert.calledOnce(terminal.show as sinon.SinonSpy);
+  });
+
+  it("stops waiting to focus the terminal once disposed", () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const { change, dispose, frameOf } = stackItems();
+      const terminal = { show: sinon.spy() } as unknown as vscode.Terminal;
+      terminalModule.focusAfterStop(terminal).dispose();
+      sinon.assert.calledOnce(dispose);
+      change(frameOf("q"));
+      clock.tick(2000);
+      sinon.assert.notCalled(terminal.show as sinon.SinonSpy);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("focuses the terminal anyway when the debugger shows no frame", () => {
+    const clock = sinon.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout"],
+    });
+    try {
+      const terminal = { show: sinon.spy() } as unknown as vscode.Terminal;
+      terminalModule.focusAfterStop(terminal);
+      clock.tick(1999);
+      sinon.assert.notCalled(terminal.show as sinon.SinonSpy);
+      clock.tick(1);
+      sinon.assert.calledOnceWithExactly(
+        terminal.show as sinon.SinonSpy,
+        false,
+      );
+    } finally {
+      clock.restore();
+    }
+  });
+
   it("ignores input once q has exited", () => {
     const { pty, child } = open();
     listen(pty);

@@ -11,6 +11,10 @@
  * specific language governing permissions and limitations under the License.
  */
 
+import * as path from "node:path";
+
+import { ANON_PREFIX } from "./qText";
+
 export interface QFrame {
   index: number;
 
@@ -33,10 +37,39 @@ export const FRAME_LINE_RE = /^(?:>>|\s\s)\[\d+\]\s/;
 
 export const SUSPEND_MARKER_RE = /^#\d+\s*$/;
 
+export function markCurrent(trace: string, index: number): string {
+  return trace.replace(/^(?:>>| {2})(?=\[(\d+)\]\s)/gm, (_, frame: string) =>
+    Number(frame) === index ? ">>" : "  ",
+  );
+}
+
 const CARET_RE = /^\s*\^\s*$/;
 
 export function isCaretLine(line: string): boolean {
   return CARET_RE.test(line);
+}
+
+export const HEADER_RE = /^((?:>>|\s\s)\[\d+\]\s\s?)(.*?):(\d+):\s(.*)$/;
+
+export function shiftCaret(
+  lines: string[],
+  at: number,
+  delta: number,
+  from: number,
+): void {
+  const next = lines[at + 1];
+  if (delta === 0 || next === undefined || !isCaretLine(next)) return;
+  const caret = next.indexOf("^");
+  if (caret < from) return;
+  lines[at + 1] = " ".repeat(Math.max(from, caret - delta)) + next.slice(caret);
+}
+
+export function wrapLine(line: string, width: number): string[] {
+  const parts: string[] = [];
+  for (let at = 0; at < line.length; at += width) {
+    parts.push(line.slice(at, at + width));
+  }
+  return parts.length > 0 ? parts : [""];
 }
 
 export const TRAP_MARKER = "#0";
@@ -112,6 +145,12 @@ const FUNC_NAME_RE = /^([.\w]+)[@:]/;
 
 export function funcName(text: string): string | undefined {
   return FUNC_NAME_RE.exec(text)?.[1];
+}
+
+export function frameDisplayName(frame: QFrame, mappedFile?: string): string {
+  const name = funcName(frame.text);
+  if (name?.startsWith(ANON_PREFIX)) return "<lambda>";
+  return name ?? (mappedFile ? path.basename(mappedFile) : frame.text);
 }
 
 const FRAME_RE = /^(>>|\s\s)\[(\d+)\]\s\s?(.*)$/;
