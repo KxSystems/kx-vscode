@@ -88,12 +88,16 @@ export function sliceLines(lines: string[], span: LambdaSpan): string {
   ].join("\n");
 }
 
-export function blankOut(text: string, replacement: string): string {
-  return text
-    .split("\n")
-    .map((part, i) =>
-      i === 0 ? replacement.padEnd(part.length) : " ".repeat(part.length),
-    )
+export function blankOut(text: string, alias: string): string {
+  const parts = text.split("\n");
+  const last = parts.length - 1;
+  return parts
+    .map((part, i) => {
+      const open = i === 0 ? `(${alias}` : "";
+      const close = i === last ? ")" : "";
+      const gap = Math.max(0, part.length - open.length - close.length);
+      return open + " ".repeat(gap) + close;
+    })
     .join("\n");
 }
 
