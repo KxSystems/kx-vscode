@@ -1313,7 +1313,7 @@ describe("QDebugSession methods", () => {
         text: "r:{\n  x\n  }[1]",
         namespace: "",
       });
-      assert.strictEqual(text, "r:(.dbg.a0)\n   \n   [1]");
+      assert.strictEqual(text, "r:(.dbg.a0\n   \n  )[1]");
     });
 
     it("keeps the statement when there is nothing to hoist", async () => {
