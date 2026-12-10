@@ -20,6 +20,7 @@ import { ifDefined } from "lit/directives/if-defined.js";
 import { baseStyles } from "./baseStyles";
 import {
   DrillStep,
+  EXPLORER_PAGE_SIZE as PAGE_SIZE,
   ExplorerColumn,
   ExplorerColumnContext,
   ExplorerHostMessage,
@@ -31,7 +32,6 @@ import {
 } from "../../models/dataExplorer";
 import { quoteField } from "../../utils/delimited";
 
-const PAGE_SIZE = 250;
 // What the pager hides, in turn, to fit a narrower window
 const PAGER_HIDES = ["", "range", "range page", "range page labels"];
 // The most selected cells the view reports to the extension by name
@@ -257,9 +257,37 @@ const styles = css`
     color: var(--vscode-editorWarning-foreground);
   }
 
+  /* A result gone from q: what happened, and a button to run it again */
+  .expired {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5em 0.75em;
+  }
+
+  .expired button {
+    font: inherit;
+    padding: 0.25em 0.75em;
+    border: 1px solid
+      var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 4px;
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    cursor: pointer;
+  }
+
+  .expired button:hover {
+    background: var(--vscode-button-hoverBackground);
+  }
+
   .grid {
     flex: 1 1 auto;
     overflow: auto;
+  }
+
+  /* A page of a result kept on q is on its way: the page shown stays, dimmed */
+  .grid.loading {
+    opacity: 0.6;
   }
 
   /* Cells are selected as cells, not as text: a text selection copied by the
@@ -426,6 +454,11 @@ export class KdbDataExplorerView extends LitElement {
     result: { kind: "empty" },
   };
   @state() private page = 0;
+  // The page asked of the extension, for a result kept on q, until it comes
+  @state() private loadingPage?: number;
+  // A sort asked of q, for a result kept there, until its page comes: then
+  // the view is reported, even if unchanged, for whoever asked
+  private sortAsked = false;
   @state() private sort?: SortState;
   // The columns fitted to their data, by field, or every column
   @state() private fitted: Set<string> | "all" = new Set();
@@ -476,11 +509,27 @@ export class KdbDataExplorerView extends LitElement {
       ) {
         this.queryBar.value = next.query;
       }
+      const page = this.nextPage(next);
       this.explorer = next;
-      this.sort = undefined;
-      this.fitted = new Set();
+      this.loadingPage = undefined;
       this.clearSelection();
-      this.page = 0;
+      if (page !== undefined) {
+        // Another page of the result shown: its widths stay
+        this.page = page;
+        if (this.grid) this.grid.scrollTop = 0;
+      } else {
+        this.sort = undefined;
+        this.fitted = new Set();
+        this.page = 0;
+      }
+      // A result kept on q is sorted there, and says how
+      const kept =
+        next.result.kind === "table" ? next.result.table.page : undefined;
+      if (kept) this.sort = kept.sort;
+      if (this.sortAsked && next.result.kind !== "running") {
+        this.sortAsked = false;
+        this.reportView(true);
+      }
     } else if (event.data?.command === "fitColumns") {
       const field = event.data.field;
       if (field === undefined) {
@@ -495,11 +544,32 @@ export class KdbDataExplorerView extends LitElement {
     }
   };
 
+  // The page `next` holds when it is another page of the result shown, kept
+  // on q; undefined for anything else
+  private nextPage(next: ExplorerState) {
+    const shown = this.table?.page;
+    const result = next.result;
+    if (!shown || result.kind !== "table" || !result.table.page)
+      return undefined;
+    if (
+      next.query !== this.explorer.query ||
+      JSON.stringify(next.path) !== JSON.stringify(this.explorer.path)
+    ) {
+      return undefined;
+    }
+    return Math.floor(result.table.page.offset / PAGE_SIZE);
+  }
+
   // A sort asked for by the extension, such as an agent's: the same as
   // clicking the header until it shows that direction. An unknown column
   // leaves the table as it is; the report says what it shows either way.
   private applySort(field: string, direction?: SortDirection) {
     const table = this.table;
+    if (table?.page && table.columns.some((column) => column.field === field)) {
+      // Kept on q: the view is reported once q's sorted page comes
+      this.askSort(field, direction);
+      return;
+    }
     if (table?.columns.some((column) => column.field === field)) {
       this.sort = direction ? { field, direction } : undefined;
       this.goTo(0);
@@ -511,9 +581,13 @@ export class KdbDataExplorerView extends LitElement {
   // agent can read it back through the Data Explorer's MCP tools.
   private reportView(always = false) {
     const selected: DrillStep[] = [];
+    const table = this.table;
     for (const key of this.selection) {
       if (selected.length >= REPORTED_CELLS) break;
-      selected.push(parseKey(key));
+      const cell = parseKey(key);
+      selected.push(
+        table ? { ...cell, row: resultRow(table, cell.row) } : cell,
+      );
     }
     const view: ExplorerViewState = {
       sort: this.sort,
@@ -571,7 +645,10 @@ export class KdbDataExplorerView extends LitElement {
     const toggle = IS_MAC ? event.metaKey : event.ctrlKey;
     if (event.button !== 0 || event.shiftKey || toggle || event.altKey) return;
     if (!canDrill(table, row, column)) return;
-    this.drill([...this.explorer.path, { row, field: column.field }]);
+    this.drill([
+      ...this.explorer.path,
+      { row: resultRow(table, row), field: column.field },
+    ]);
   }
 
   private cellEnter(event: MouseEvent, row: number, column: ExplorerColumn) {
@@ -686,12 +763,24 @@ export class KdbDataExplorerView extends LitElement {
   }
 
   private get pages() {
-    const rows = this.table?.rows.length ?? 0;
+    const table = this.table;
+    const rows = table?.page?.count ?? table?.rows.length ?? 0;
     return Math.max(1, Math.ceil(rows / PAGE_SIZE));
   }
 
   private goTo(page: number) {
-    this.page = Math.min(Math.max(0, page), this.pages - 1);
+    const to = Math.min(Math.max(0, page), this.pages - 1);
+    const held = this.table?.page;
+    if (held && to !== Math.floor(held.offset / PAGE_SIZE)) {
+      // A result kept on q: the extension sends the page, and the page
+      // shown stays until it comes
+      this.page = to;
+      this.loadingPage = to;
+      this.post({ command: "page", page: to });
+      return;
+    }
+    this.page = to;
+    this.loadingPage = undefined;
     if (this.grid) this.grid.scrollTop = 0;
   }
 
@@ -809,8 +898,30 @@ export class KdbDataExplorerView extends LitElement {
               >`
             : nothing
         }
+        ${this.renderRan()}
       </div>
     `;
+  }
+
+  // When the query behind what is shown ran, and whether its result is kept
+  // on q: it stays while the user pages, sorts and drills
+  private renderRan() {
+    const ran = this.explorer.ran;
+    if (!ran || this.explorer.result.kind === "running") return nothing;
+    const time = new Date(ran.at).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return html`<span
+      class="counts ran"
+      title=${
+        ran.cached
+          ? "Paging, sorting and drilling read the result kept on q, without running the query again"
+          : ""
+      }
+      >Ran in ${duration(ran.ms)} at ${time} ·
+      ${ran.cached ? "cached" : (ran.note ?? "not cached")}</span
+    >`;
   }
 
   // Each click on a header moves its column on from unsorted to descending,
@@ -825,13 +936,26 @@ export class KdbDataExplorerView extends LitElement {
         : current === "descending"
           ? "ascending"
           : undefined;
+    if (this.table?.page) {
+      this.askSort(column.field, next);
+      return;
+    }
     this.sort = next ? { field: column.field, direction: next } : undefined;
     this.goTo(0);
   }
 
+  // Asks the extension to sort a result kept on q; its first page, sorted,
+  // comes back as the tab's state
+  private askSort(field: string, direction?: SortDirection) {
+    this.sortAsked = true;
+    this.loadingPage = 0;
+    this.post({ command: "sort", field, direction });
+  }
+
   private sortedOrder(table: ExplorerTable): number[] | undefined {
     const sort = this.sort;
-    if (!sort) return undefined;
+    // A page of a result kept on q comes sorted
+    if (!sort || table.page) return undefined;
     const column = table.columns.find((c) => c.field === sort.field);
     if (!column) return undefined;
     if (this.ordersFor !== table) {
@@ -964,7 +1088,7 @@ export class KdbDataExplorerView extends LitElement {
   }
 
   private renderPager(table: ExplorerTable) {
-    const total = table.rows.length;
+    const total = table.page?.count ?? table.rows.length;
     if (total <= PAGE_SIZE) return nothing;
     const first = this.page * PAGE_SIZE;
     const last = Math.min(first + PAGE_SIZE, total);
@@ -1036,7 +1160,8 @@ export class KdbDataExplorerView extends LitElement {
   }
 
   private renderTable(table: ExplorerTable) {
-    const first = this.page * PAGE_SIZE;
+    // A page of a result kept on q holds only that page's rows
+    const first = table.page ? 0 : this.page * PAGE_SIZE;
     const order = this.sortedOrder(table);
     // The rows on this page, by their position in the result
     const rows =
@@ -1112,7 +1237,7 @@ export class KdbDataExplorerView extends LitElement {
                             aria-selected=${this.isSelected(index, column)}
                             data-vscode-context=${columnContext(
                               column,
-                              index,
+                              resultRow(table, index),
                               canDrill(table, index, column),
                             )}
                             @mousedown=${(event: MouseEvent) =>
@@ -1171,12 +1296,26 @@ export class KdbDataExplorerView extends LitElement {
     switch (result.kind) {
       case "error":
         return message(result.message, "error");
+      case "expired":
+        return html`<div class="notice warning expired" role="alert">
+          <span .textContent=${result.message}></span>
+          <button @click=${() => this.post({ command: "rerun" })}>
+            Run again
+          </button>
+        </div>`;
       case "text":
         return message(result.text);
       case "table": {
-        const { rows, total, warnings, truncated } = result.table;
+        const { rows, total, warnings, truncated, page } = result.table;
         const notes = [...warnings];
-        if (truncated && total <= rows.length) {
+        if (page) {
+          // Every row q holds can be paged to; only a cut leaves some out
+          if (truncated && total > page.count) {
+            notes.push(
+              `Showing the first ${page.count.toLocaleString()} of ${total.toLocaleString()} rows.`,
+            );
+          }
+        } else if (truncated && total <= rows.length) {
           notes.push(`Showing the first ${rows.length.toLocaleString()} rows.`);
         } else if (total > rows.length) {
           notes.push(
@@ -1195,7 +1334,10 @@ export class KdbDataExplorerView extends LitElement {
     switch (result.kind) {
       case "table":
         return this.renderTable(result.table);
+      // The notice above says why there is nothing to show
       case "text":
+      case "error":
+      case "expired":
         return nothing;
       case "running":
         return this.renderOutline(
@@ -1211,12 +1353,24 @@ export class KdbDataExplorerView extends LitElement {
     return html`
       ${this.renderBar()} ${this.renderCrumbs()}
       ${table ? this.renderPager(table) : nothing} ${this.renderNotice()}
-      <div class="grid">${this.renderBody()}</div>
+      <div
+        class=${classes("grid", this.loadingPage !== undefined && "loading")}>
+        ${this.renderBody()}
+      </div>
     `;
   }
 }
 
 const IS_MAC = navigator.userAgent.includes("Mac");
+
+// A run's length: ms under a second, then seconds to one decimal place.
+// q times a run in whole ms, so 0 is anything under one.
+function duration(ms: number) {
+  if (ms < 1) return "under 1 ms";
+  return ms < 1000
+    ? `${Math.round(ms)} ms`
+    : `${(ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} s`;
+}
 
 // Chevrons drawn as lines in the text's colour, 16 units square
 const PREVIOUS = "M10 3.5 5.5 8l4.5 4.5";
@@ -1354,6 +1508,12 @@ function columnContext(
     drillable,
   };
   return JSON.stringify(context);
+}
+
+// The position in the result of row `index` of the table: on a page of a
+// result kept on q, the page's own rows count from 0
+function resultRow(table: ExplorerTable, index: number) {
+  return table.page?.rowIds[index] ?? index;
 }
 
 // A cell of a column of nested values, unless it is empty

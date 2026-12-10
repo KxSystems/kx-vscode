@@ -12,10 +12,19 @@
  */
 
 import * as assert from "assert";
+import { readFileSync } from "fs";
+import { resolve } from "path";
 import * as sinon from "sinon";
 
 import { LocalConnection } from "../../../src/classes/localConnection";
 import { ext } from "../../../src/extensionVariables";
+import {
+  explainKxdaNotAllowed,
+  KXDA_LOADER,
+  kxdaLoaderCall,
+  kxdaOpenCall,
+  kxdaOpenLambda,
+} from "../../../src/utils/kxda";
 import * as loggers from "../../../src/utils/loggers";
 import * as notifications from "../../../src/utils/notifications";
 
@@ -318,5 +327,322 @@ describe("LocalConnection", () => {
         );
       });
     }
+  });
+
+  describe("ensureKxda", () => {
+    const root = resolve(__dirname, "..", "..", "..", "..");
+    const source = readFileSync(
+      resolve(root, "resources", "q", "mod", "kxda", "init.q"),
+    ).toString();
+    let conn: LocalConnection;
+    let raw: sinon.SinonStub;
+    let context: typeof ext.context;
+
+    beforeEach(() => {
+      context = ext.context;
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+        extension: { packageJSON: { version: "1.2.3" } },
+      };
+      conn = new LocalConnection("127.0.0.1:5001", "kxdaLabel", []);
+      conn["connection"] = <any>{};
+      raw = sinon.stub(conn, "executeQueryRaw");
+      sinon.stub(notifications, "notify");
+    });
+
+    afterEach(() => {
+      ext.context = context;
+      sinon.restore();
+    });
+
+    it("first only looks, sending the loader as a lambda with no source", async () => {
+      raw.resolves("installed 1.0");
+      const mayWrite = sinon.stub().resolves(true);
+      const loaded = await conn.ensureKxda(mayWrite);
+      assert.deepStrictEqual(loaded, { how: "installed", version: "1.0" });
+      sinon.assert.calledOnceWithExactly(raw, KXDA_LOADER, [
+        "1.2.3",
+        "",
+        false,
+      ]);
+      sinon.assert.notCalled(mayWrite);
+    });
+
+    it("asks before writing, then sends init.q to write and load", async () => {
+      const path = "/home/u/.kx/vscode/1.2.3/mod/kxda/init.q";
+      raw.onFirstCall().resolves(`missing ${path}`);
+      raw.onSecondCall().resolves("written 1.0");
+      const mayWrite = sinon.stub().resolves(true);
+      const loaded = await conn.ensureKxda(mayWrite);
+      assert.deepStrictEqual(loaded, { how: "written", version: "1.0" });
+      sinon.assert.calledOnceWithExactly(mayWrite, path);
+      sinon.assert.calledTwice(raw);
+      sinon.assert.calledWithExactly(raw.secondCall, KXDA_LOADER, [
+        "1.2.3",
+        source,
+        true,
+      ]);
+    });
+
+    it("writes nothing when it isn't allowed, and says why", async () => {
+      const path = "/home/u/.kx/vscode/1.2.3/mod/kxda/init.q";
+      raw.resolves(`missing ${path}`);
+      const mayWrite = sinon.stub().resolves(false);
+      await assert.rejects(conn.ensureKxda(mayWrite), {
+        message: explainKxdaNotAllowed("kxdaLabel", path),
+      });
+      sinon.assert.calledOnce(raw);
+    });
+
+    it("writes nothing when no one is asked", async () => {
+      raw.resolves("missing /p/kxda/init.q");
+      await assert.rejects(conn.ensureKxda(), /wasn't allowed/);
+      sinon.assert.calledOnce(raw);
+    });
+
+    it("asks again on the next use after a refusal", async () => {
+      raw.onFirstCall().resolves("missing /p/kxda/init.q");
+      raw.onSecondCall().resolves("missing /p/kxda/init.q");
+      raw.onThirdCall().resolves("written 1.0");
+      const mayWrite = sinon.stub();
+      mayWrite.onFirstCall().resolves(false);
+      mayWrite.onSecondCall().resolves(true);
+      await assert.rejects(conn.ensureKxda(mayWrite), /wasn't allowed/);
+      const loaded = await conn.ensureKxda(mayWrite);
+      assert.strictEqual(loaded.how, "written");
+      sinon.assert.calledTwice(mayWrite);
+    });
+
+    it("sends it as text through runQQuery on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({ data: '"found 1.0"\n', error: false, errorMsg: "" });
+      const loaded = await conn.ensureKxda();
+      assert.deepStrictEqual(loaded, { how: "found", version: "1.0" });
+      sinon.assert.calledOnceWithExactly(raw, ".vscode.runQQuery", [
+        {
+          ctx: ".",
+          code: kxdaLoaderCall("1.2.3", "", false),
+          returnFormat: "text",
+          sampleFn: null,
+          sampleSize: null,
+        },
+      ]);
+    });
+
+    it("loads once per connection, however often it is asked", async () => {
+      raw.resolves("written 1.0");
+      await Promise.all([conn.ensureKxda(), conn.ensureKxda()]);
+      await conn.ensureKxda();
+      sinon.assert.calledOnce(raw);
+    });
+
+    it("loads again after a disconnect", async () => {
+      raw.onFirstCall().resolves("written 1.0");
+      raw.onSecondCall().resolves("found 1.0");
+      await conn.ensureKxda();
+      conn.disconnect();
+      conn["connection"] = <any>{};
+      const loaded = await conn.ensureKxda();
+      assert.deepStrictEqual(loaded, { how: "found", version: "1.0" });
+      sinon.assert.calledTwice(raw);
+    });
+
+    it("explains a q error, and tries again on the next use", async () => {
+      raw
+        .onFirstCall()
+        .rejects(new Error("kxda.load: could not write /t/kxda/init.q: no"));
+      raw.onSecondCall().resolves("written 1.0");
+      await assert.rejects(conn.ensureKxda(), /its user's folder/);
+      const loaded = await conn.ensureKxda();
+      assert.strictEqual(loaded.how, "written");
+      sinon.assert.calledTwice(raw);
+    });
+
+    it("explains an error runQQuery reports", async () => {
+      conn.useAPI = true;
+      raw.resolves({
+        data: null,
+        error: true,
+        errorMsg: "Only select statements are allowed",
+      });
+      await assert.rejects(
+        conn.ensureKxda(),
+        /refused or failed[^]*\nq error: 'Only select statements are allowed$/,
+      );
+    });
+
+    it("rejects a reply that isn't the loader's", async () => {
+      raw.resolves("something else");
+      await assert.rejects(conn.ensureKxda(), /unexpected reply/);
+    });
+  });
+
+  describe("kxdaOpen", () => {
+    const root = resolve(__dirname, "..", "..", "..", "..");
+    const evaluateQ = readFileSync(
+      resolve(root, "resources", "q", "evaluateQ.q"),
+    ).toString();
+    // .kxda.open's step-0 info, as node-q hands it over
+    const info = {
+      step: 0,
+      count: 3,
+      kind: "table",
+      columns: [{ name: "a", type: 7, attribute: "s", isKey: false }],
+      total: 3,
+      cut: false,
+      runtime: 12,
+    };
+    let conn: LocalConnection;
+    let raw: sinon.SinonStub;
+    let globals: sinon.SinonStub;
+    let context: typeof ext.context;
+
+    beforeEach(() => {
+      context = ext.context;
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+      };
+      conn = new LocalConnection("127.0.0.1:5001", "kxdaLabel", []);
+      conn["connection"] = <any>{};
+      raw = sinon.stub(conn, "executeQueryRaw");
+      globals = sinon.stub(<any>conn, "updateGlobal");
+    });
+
+    afterEach(() => {
+      ext.context = context;
+      sinon.restore();
+    });
+
+    it("sends .kxda.open as a lambda with evaluateQ as its evaluator", async () => {
+      raw.resolves({ data: info, error: false, errorMsg: "" });
+      const opened = await conn.kxdaOpen("tab", "til 3", ".foo");
+      assert.deepStrictEqual(opened, {
+        ...info,
+        columns: [{ name: "a", type: 7, attribute: "s", isKey: false }],
+      });
+      sinon.assert.calledOnceWithExactly(raw, kxdaOpenLambda(evaluateQ), [
+        "tab",
+        "til 3",
+        ".foo",
+      ]);
+      // The query may have defined globals
+      sinon.assert.calledOnce(globals);
+    });
+
+    it("sends it as text through runQQuery, raw, on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({
+        data: { data: info, error: false, errorMsg: "" },
+        error: false,
+        errorMsg: "",
+      });
+      const opened = await conn.kxdaOpen("tab", "til 3", ".");
+      assert.strictEqual((<any>opened).total, 3);
+      sinon.assert.calledOnceWithExactly(raw, ".vscode.runQQuery", [
+        {
+          ctx: ".",
+          code: kxdaOpenCall("tab", "til 3", "."),
+          returnFormat: "raw",
+          sampleFn: null,
+          sampleSize: null,
+        },
+      ]);
+    });
+
+    it("gives the query's own error with its stack trace", async () => {
+      raw.resolves({
+        data: null,
+        error: true,
+        errorMsg: "type",
+        stacktrace: "  [1]  1+`a",
+      });
+      assert.strictEqual(
+        await conn.kxdaOpen("tab", "1+`a", "."),
+        "Error: type\n  [1]  1+`a",
+      );
+    });
+
+    it("gives the query's error on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({
+        data: { data: null, error: true, errorMsg: "type" },
+        error: false,
+        errorMsg: "",
+      });
+      assert.strictEqual(
+        await conn.kxdaOpen("tab", "1+`a", "."),
+        "Error: type",
+      );
+    });
+
+    it("gives the error of a failed call, such as a missing .kxda", async () => {
+      raw.rejects(new Error(".kxda.open"));
+      assert.strictEqual(
+        await conn.kxdaOpen("tab", "t", "."),
+        "Error: .kxda.open",
+      );
+    });
+
+    it("gives runQQuery's own error on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({ data: null, error: true, errorMsg: ".kxda.open" });
+      assert.strictEqual(
+        await conn.kxdaOpen("tab", "t", "."),
+        "Error: .kxda.open",
+      );
+    });
+
+    it("says it can't read a reply that isn't .kxda.open's", async () => {
+      raw.resolves({ data: "not info", error: false, errorMsg: "" });
+      assert.match(
+        <string>await conn.kxdaOpen("tab", "t", "."),
+        /^Error: The process returned a response the extension could not read/,
+      );
+    });
+
+    it("calls .kxda with text, for its reply as q data", async () => {
+      raw.resolves([3, 1]);
+      assert.deepStrictEqual(await conn.kxdaCall(".kxda.rowIds[x]"), [3, 1]);
+      sinon.assert.calledOnceWithExactly(raw, ".kxda.rowIds[x]", []);
+    });
+
+    it("calls it through runQQuery, raw, on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({ data: [3, 1], error: false, errorMsg: "" });
+      assert.deepStrictEqual(await conn.kxdaCall(".kxda.rowIds[x]"), [3, 1]);
+      sinon.assert.calledOnceWithExactly(raw, ".vscode.runQQuery", [
+        {
+          ctx: ".",
+          code: ".kxda.rowIds[x]",
+          returnFormat: "raw",
+          sampleFn: null,
+          sampleSize: null,
+        },
+      ]);
+    });
+
+    it("rejects with runQQuery's error", async () => {
+      conn.useAPI = true;
+      raw.resolves({ data: null, error: true, errorMsg: "kxda.miss: gone" });
+      await assert.rejects(conn.kxdaCall(".kxda.steps[x]"), /kxda\.miss: gone/);
+    });
+
+    it("forgets kxda was loaded when asked, so the next use loads it", async () => {
+      sinon.stub(notifications, "notify");
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+        extension: { packageJSON: { version: "1.2.3" } },
+      };
+      raw.resolves("found 1.0");
+      assert.strictEqual(conn.hasKxda(), false);
+      await conn.ensureKxda();
+      await conn.ensureKxda();
+      sinon.assert.calledOnce(raw);
+      assert.strictEqual(conn.hasKxda(), true);
+      conn.forgetKxda();
+      assert.strictEqual(conn.hasKxda(), false);
+      await conn.ensureKxda();
+      sinon.assert.calledTwice(raw);
+    });
   });
 });

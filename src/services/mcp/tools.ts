@@ -26,6 +26,7 @@ import { LocalConnection } from "../../classes/localConnection";
 import { showAgentQuery } from "../../commands/dataExplorerCommand";
 import { ext } from "../../extensionVariables";
 import {
+  EXPLORER_PAGE_SIZE,
   ExplorerResult,
   ExplorerState,
   ExplorerViewState,
@@ -320,6 +321,8 @@ function describeResult(result: ExplorerResult) {
       return { kind: "text", value: result.text };
     case "error":
       return { kind: "error", message: result.message };
+    case "expired":
+      return { kind: "expired", message: result.message };
     default:
       return { kind: result.kind };
   }
@@ -361,6 +364,10 @@ function describeExplorer(state: ExplorerState, view?: ExplorerViewState) {
   const table = state.result.kind === "table" ? state.result.table : undefined;
   const nameOf = (field: string) =>
     table?.columns.find((column) => column.field === field)?.name ?? field;
+  // A selected cell's row is its position in the result; a table kept on q
+  // holds one page of it, which says where each of its rows is
+  const valueAt = (row: number, field: string) =>
+    table?.rows[table.page ? table.page.rowIds.indexOf(row) : row]?.[field];
   return {
     query: state.query,
     connection: state.connLabel,
@@ -373,12 +380,16 @@ function describeExplorer(state: ExplorerState, view?: ExplorerViewState) {
       column: nameOf(view.sort.field),
       direction: view.sort.direction,
     },
-    page: view && { page: view.page + 1, of: view.pages, rowsPerPage: 250 },
+    page: view && {
+      page: view.page + 1,
+      of: view.pages,
+      rowsPerPage: EXPLORER_PAGE_SIZE,
+    },
     selectedCells: view?.selectedCount ?? 0,
     selected: view?.selected.map((cell) => ({
       row: cell.row,
       column: nameOf(cell.field),
-      value: table?.rows[cell.row]?.[cell.field],
+      value: valueAt(cell.row, cell.field),
     })),
     fittedColumns:
       view?.fitted === "all"
@@ -423,12 +434,28 @@ async function sortDataExplorer(
       true,
     );
   }
-  const view = await DataExplorerPanel.sort(
-    column.field,
-    direction === "none" ? undefined : direction,
-    explorer.state,
-  );
-  if (!view) {
+  // A table kept on q is sorted there, as long as q takes: no longer than a
+  // query of the agent's may run
+  const seconds = queryTimeoutSeconds();
+  let sorted: Awaited<ReturnType<typeof DataExplorerPanel.sort>>;
+  try {
+    sorted = await withTimeout(
+      DataExplorerPanel.sort(
+        column.field,
+        direction === "none" ? undefined : direction,
+        explorer.state,
+      ),
+      seconds,
+    );
+  } catch (error) {
+    if (!(error instanceof QueryTimeout)) throw error;
+    log("sort_data_explorer timed out");
+    return text(
+      `The Data Explorer's table is sorted in q, which hasn't answered within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds), plus a ${TIMEOUT_GRACE_MS / 1000}-second grace. The sort may still finish: call get_data_explorer_state to see what the tab shows.`,
+      true,
+    );
+  }
+  if (!sorted) {
     log("sort_data_explorer got no answer");
     return text(
       "The Data Explorer didn't sort: it didn't respond, or it now shows another query. Call get_data_explorer_state and try again.",
@@ -437,7 +464,9 @@ async function sortDataExplorer(
   }
   log("sort_data_explorer succeeded");
   return text(
-    capOutput(JSON.stringify(describeExplorer(explorer.state, view), null, 2)),
+    capOutput(
+      JSON.stringify(describeExplorer(sorted.state, sorted.view), null, 2),
+    ),
   );
 }
 

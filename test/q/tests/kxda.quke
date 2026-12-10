@@ -1,0 +1,246 @@
+// kxda, the Data Explorer's result cache (resources/q/mod/kxda/init.q).
+// The test image runs kdb+ 4.1, which has no use, so the module is loaded the
+// way older q loads it: as a plain script under \d .kxda. Each test reloads it
+// first, which empties the cache and resets the limits.
+feature kxda
+    before
+        .test.load: {
+            system "d .kxda";
+            system "l resources/q/mod/kxda/init.q";
+            system "d .";
+            };
+        // the entries, wherever the module keeps them: .kxda as a script, .m.kxda under use
+        .test.E: {$[`E in key `.kxda; .kxda.E; .m.kxda.E]};
+        .test.err: {[f;x] @[f;x;{x}]};
+        .test.id: "5ae7962d-49f2-404d-5aec-f7c8abbae288";
+        .test.id2: "8c6b8b64-6815-6084-0a3e-178401251b68";
+        .test.t: ([] sym:`a`b`c`d`e; price:1.5 0.5 1.0000001 1.0000002 2.5; v:10 20 30 20 10);
+        .test.kt: ([s:`x`y`z] p:3 1 2);
+        .test.d: `a`b`c!3 1 2;
+        .test.n: ([] k:1 2; nested:(([] a:1 2 3); ([] a:4 5)));
+        .test.ts: ([] t:2026.01.01D00:00 2026.01.02D00:00 2026.01.03D00:00; x:1 2 3);
+        .test.miss: "kxda.miss: no cached result for this tab";
+
+    after
+        delete kxda from `.;
+        delete kxdactx from `.;
+        delete test from `.;
+
+    should load
+        expect a version and the exported functions
+            .test.load[];
+            .qu.compare["1.0"; .kxda.version] and all `open`steps`info`page`rowIds`cache`drop`touch`limits`setLimits in key .kxda
+
+        expect the default limits: 30 minutes idle, 1 GB, 20 entries
+            .test.load[];
+            .qu.compare[.kxda.limits[]; `ttl`cap`count!(0D00:30;1073741824;20)]
+
+    should keep a query's result for a tab
+        expect open to return the result's info and runtime
+            .test.load[];
+            r: .kxda.open[.test.id; ".test.t"; "."; ::];
+            all (not r`error; 5=r[`data;`count]; `table~r[`data;`kind]; `sym`price`v~r[`data;`columns;`name]; -7h=type r[`data;`runtime])
+
+        expect page to return only the rows asked for
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.kxda.page[.test.id; 0; 1; 2]; .test.t 1 2]
+
+        expect page past the end to return what is left
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.kxda.page[.test.id; 0; 4; 10]; enlist last .test.t]
+
+        expect rowIds to give each row's position
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.kxda.rowIds[.test.id; 0; 1; 2]; 1 2]
+
+        expect the tab id as a GUID, string or symbol
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            all (1#.test.t)~/:(.kxda.page[;0;0;1] each ("G"$.test.id; .test.id; `$.test.id))
+
+        expect cache with one argument to return the entry
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            e: .kxda.cache[.test.id];
+            all (`expression`ctx`data`breadcrumbs`created`lastUsed~key e; ".test.t"~e`expression; .test.t~e`data)
+
+        expect a new query to replace the tab's entry
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.open[.test.id; ".test.kt"; "."; ::];
+            .qu.compare[.kxda.cache[.test.id]`expression; ".test.kt"]
+
+        expect the query to run in its context, and the context to be restored
+            .test.load[];
+            `.kxdactx set ``x!(::;99);
+            .kxda.open[.test.id; "x"; ".kxdactx"; ::];
+            (99~.kxda.page[.test.id; 0; 0; 1]) and `.~system "d"
+
+        expect evaluateQ.q to work as the evaluator, with multi-line code
+            .test.load[];
+            ev: value "\n" sv read0 `:resources/q/evaluateQ.q;
+            r: .kxda.open[.test.id; "a:til 5\n/ a comment\na*2"; "."; ev];
+            (not r`error) and 0 2 4 6 8~.kxda.cache[.test.id; 0]
+
+    should report errors
+        expect a q error to come back as an error result, leaving no entry
+            .test.load[];
+            r: .kxda.open[.test.id; "1+`a"; "."; ::];
+            all (r`error; "type"~r`errorMsg; .test.miss~.test.err[.kxda.info[.test.id;]; 0])
+
+        expect a bad tab id to signal
+            .test.load[];
+            .qu.compare[.test.err[.kxda.info[;0]; "nope"]; "kxda: not a tab id"]
+
+        expect a missing step to signal
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.test.err[.kxda.info[.test.id;]; 1]; "kxda: no breadcrumb step 1"]
+
+        expect an unknown breadcrumb to signal
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.test.err[.kxda.steps[.test.id;]; enlist ([nope:1])]; "kxda: unknown breadcrumb step nope"]
+
+    should follow a breadcrumb trail
+        expect a descending sort to match xdesc, keeping ties in order
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:`v; direction:`desc])])];
+            (2 1 3 0 4~.kxda.rowIds[.test.id; 1; 0; 5]) and (`v xdesc .test.t)~.kxda.cache[.test.id; 1]
+
+        expect floats to sort exactly, past the display precision
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:"price"; direction:"desc"])])];
+            .qu.compare[.kxda.cache[.test.id; 1]; `price xdesc .test.t]
+
+        expect bounds after a sort, with row ids into the result
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; (([sort:([column:`price; direction:`asc])]); ([bounds:([column:`price; minimum:0.6; maximum:2.0])]))];
+            ((select from (`price xasc .test.t) where price within 0.6 2.0)~.kxda.cache[.test.id; 2]) and 2 3 0~.kxda.rowIds[.test.id; 2; 0; 10]
+
+        expect bounds from strings, and several bounds in one step
+            .test.load[];
+            .kxda.open[.test.id; ".test.ts"; "."; ::];
+            .kxda.steps[.test.id; enlist ([bounds:(([column:"t"; minimum:"2026.01.01D12:00"; maximum:"2026.01.03D00:00"]); ([column:"x"; minimum:0; maximum:2]))])];
+            .qu.compare[.kxda.cache[.test.id; 1]; 1#1_.test.ts]
+
+        expect plotType to leave the rows as they were
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; (([sort:([column:`v; direction:`asc])]); ([plotType:`scatter]))];
+            .qu.compare[.kxda.cache[.test.id; 2]; .kxda.cache[.test.id; 1]]
+
+        expect the trail to be kept as it was sent
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            tr: (([plotType:"table"]); ([sort:([column:`v; direction:`asc])]); ([plotType:`scatterplot]); ([bounds:(([column:`v; minimum:10; maximum:20]); ([column:`price; minimum:0; maximum:2]))]));
+            .kxda.steps[.test.id; tr];
+            .qu.compare[.kxda.cache[.test.id]`breadcrumbs; tr]
+
+        expect steps the new trail shares with the old to keep their indexes
+            .test.load[];
+            .kxda.open[.test.id; ".test.ts"; "."; ::];
+            .kxda.steps[.test.id; (([sort:([column:`x; direction:`desc])]); ([plotType:`line]))];
+            v1: .test.E[]["G"$.test.id; `views] 1;
+            .kxda.steps[.test.id; (([sort:([column:`x; direction:`desc])]); ([bounds:([column:`x; minimum:2; maximum:3])]))];
+            (v1~.test.E[]["G"$.test.id; `views] 1) and (2#`x xdesc .test.ts)~.kxda.cache[.test.id; 2]
+
+        expect an empty trail to go back to the result
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:`v; direction:`asc])])];
+            .kxda.steps[.test.id; ()];
+            (5=.kxda.info[.test.id; 0]`count) and "kxda: no breadcrumb step 1"~.test.err[.kxda.info[.test.id;]; 1]
+
+        expect a sorted view to show no attributes
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:`v; direction:`asc])])];
+            .qu.compare[.kxda.info[.test.id; 1][`columns; `attribute]; ```]
+
+    should drill into nested values
+        expect a drill to return the cell's value
+            .test.load[];
+            .kxda.open[.test.id; ".test.n"; "."; ::];
+            .kxda.steps[.test.id; enlist ([drill:([row:1f; column:"nested"])])];
+            .qu.compare[.kxda.cache[.test.id; 1]; ([] a:4 5)]
+
+        expect a sort inside the drilled value
+            .test.load[];
+            .kxda.open[.test.id; ".test.n"; "."; ::];
+            .kxda.steps[.test.id; (([drill:([row:1; column:`nested])]); ([sort:([column:`a; direction:`desc])]))];
+            .qu.compare[.kxda.cache[.test.id; 2]; ([] a:5 4)]
+
+    should handle results that are not plain tables
+        expect a keyed table to stay keyed when sorted and paged
+            .test.load[];
+            .kxda.open[.test.id; ".test.kt"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:`p; direction:`asc])])];
+            all (10b~.kxda.info[.test.id; 0][`columns; `isKey]; (`p xasc .test.kt)~.kxda.cache[.test.id; 1]; (1#`p xasc .test.kt)~.kxda.page[.test.id; 1; 0; 1])
+
+        expect a dictionary to sort by its values
+            .test.load[];
+            .kxda.open[.test.id; ".test.d"; "."; ::];
+            .kxda.steps[.test.id; enlist ([sort:([column:`values; direction:`asc])])];
+            (`dictionary~.kxda.info[.test.id; 0]`kind) and (asc .test.d)~.kxda.cache[.test.id; 1]
+
+        expect a list to page
+            .test.load[];
+            .kxda.open[.test.id; "til 10"; "."; ::];
+            .qu.compare[.kxda.page[.test.id; 0; 3; 3]; 3 4 5]
+
+        expect an atom to be one row
+            .test.load[];
+            .kxda.open[.test.id; "42"; "."; ::];
+            (`atom~.kxda.info[.test.id; 0]`kind) and 42~.kxda.page[.test.id; 0; 0; 10]
+
+        expect entries of different shapes to live side by side
+            .test.load[];
+            .kxda.open[.test.id; "`n"; "."; ::];
+            .kxda.open[.test.id2; ".test.kt"; "."; ::];
+            (`n~.kxda.cache[.test.id; 0]) and .test.kt~.kxda.cache[.test.id2; 0]
+
+    should clean up
+        expect drop to forget a tab
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.drop .test.id;
+            .qu.compare[.test.err[.kxda.cache; .test.id]; .test.miss]
+
+        expect touch to return the tabs that missed
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.open[.test.id2; ".test.t"; "."; ::];
+            .kxda.drop .test.id2;
+            (("G"$enlist .test.id2)~.kxda.touch (.test.id; .test.id2)) and (0#0Ng)~.kxda.touch .test.id
+
+        expect an entry idle past the time to live to miss
+            .test.load[];
+            .kxda.setLimits[enlist[`ttl]!enlist 0D00:00:00.000001];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            t0: .z.p; while[.z.p < t0 + 0D00:00:00.01];
+            .qu.compare[.test.err[.kxda.page[.test.id; 0; 0;]; 1]; .test.miss]
+
+        expect the entry cap to evict the least recently used
+            .test.load[];
+            .kxda.setLimits[enlist[`count]!enlist 2];
+            ids: ("11111111-0000-0000-0000-000000000000"; "22222222-0000-0000-0000-000000000000"; "33333333-0000-0000-0000-000000000000");
+            {.kxda.open[x; ".test.t"; "."; ::]} each ids;
+            .qu.compare[.kxda.touch ids; "G"$1#ids]
+
+        expect a result over the memory cap to be cut, keeping its true total
+            .test.load[];
+            .test.big: ([] a:til 1000000; b:1000000?1f);
+            .kxda.setLimits[enlist[`cap]!enlist 4000000];
+            r: .kxda.open[.test.id; ".test.big"; "."; ::];
+            all (r[`data; `cut]; 1000000=r[`data; `total]; r[`data; `count] < 1000000; (3#.test.big)~.kxda.page[.test.id; 0; 0; 3])
+
+        expect setLimits to return all the limits
+            .test.load[];
+            .qu.compare[.kxda.setLimits[enlist[`count]!enlist 5]; `ttl`cap`count!(0D00:30;1073741824;5)]

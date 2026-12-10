@@ -80,6 +80,7 @@ describe("Commands", () => {
         "kdb.mcp.removeAllAccess",
         "kdb.mcp.generateConfig",
         "kdb.mcp.regenerateToken",
+        "kdb.dataExplorer.resetBackendPermissions",
       ];
       const shown = palette.filter(
         (cmd: any) => cmd.when !== "true" && cmd.when !== "false",

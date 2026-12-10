@@ -30,6 +30,7 @@ import {
   fitAllExplorerColumns,
   fitExplorerColumn,
   openDataExplorer,
+  resetBackendPermissions,
   resetExplorerColumnWidths,
 } from "./commands/dataExplorerCommand";
 import {
@@ -550,6 +551,10 @@ function registerResultsPanelCommands(): CommandRegistration[] {
     {
       command: "kdb.dataExplorer.open",
       callback: () => openDataExplorer(),
+    },
+    {
+      command: "kdb.dataExplorer.resetBackendPermissions",
+      callback: () => resetBackendPermissions(),
     },
     {
       command: "kdb.dataExplorer.drillInto",

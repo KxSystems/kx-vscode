@@ -25,9 +25,24 @@ import {
 } from "../models/queryResult";
 import { ServerObject } from "../models/serverObject";
 import { handleQueryResults } from "../utils/execution";
+import {
+  explainKxdaError,
+  explainKxdaNotAllowed,
+  KXDA_LOAD_ERROR,
+  KXDA_LOADER,
+  KxdaInfo,
+  KxdaLoaded,
+  kxdaLoaderCall,
+  kxdaOpenCall,
+  kxdaOpenLambda,
+  parseKxdaInfo,
+  parseKxdaLoaded,
+  parseKxdaMissing,
+} from "../utils/kxda";
 import { kdbOutputLog } from "../utils/loggers";
 import { MessageKind, notify } from "../utils/notifications";
 import { appendStacktrace, queryWrapper } from "../utils/queryUtils";
+import { errorMessage } from "../utils/shared";
 
 const logger = "localConnection";
 
@@ -42,6 +57,8 @@ export class LocalConnection {
   public useAPI: boolean;
   private options: nodeq.ConnectionParameters;
   private connection?: nodeq.Connection;
+  // kxda, the Data Explorer's cache, loaded at most once per connection
+  private kxda?: Promise<KxdaLoaded>;
 
   constructor(
     connectionString: string,
@@ -111,6 +128,7 @@ export class LocalConnection {
 
         this.connection = conn;
         this.connected = true;
+        this.kxda = undefined;
 
         // Set useAPI to true if connecting a process with .vscode defined, so the functions
         // in that namespace will be used instead of sending the functions with each request.
@@ -139,6 +157,145 @@ export class LocalConnection {
       this.connection = undefined;
       this.connected = false;
     }
+    this.kxda = undefined;
+  }
+
+  // Loads kxda into the process as .kxda, the first time the Data Explorer is
+  // used on this connection. A failure isn't kept, so the next use tries again
+  // once the cause is fixed. It rejects with an explanation of the q error.
+  // `mayWrite` says whether kxda may be written to a path on the q process's
+  // host, when it has to be; without it, nothing is written.
+  public ensureKxda(
+    mayWrite?: (path: string) => Promise<boolean>,
+  ): Promise<KxdaLoaded> {
+    this.kxda ??= this.loadKxda(mayWrite).catch((error: unknown) => {
+      this.kxda = undefined;
+      throw error;
+    });
+    return this.kxda;
+  }
+
+  private async loadKxda(
+    mayWrite?: (path: string) => Promise<boolean>,
+  ): Promise<KxdaLoaded> {
+    const version: string = ext.context.extension.packageJSON.version ?? "0";
+    // First only look: loaded already, or installed on the search path
+    let reply = await this.sendKxdaLoader(version, "", false);
+    const path = parseKxdaMissing(reply);
+    if (path !== undefined) {
+      if (!(await mayWrite?.(path))) {
+        throw new Error(explainKxdaNotAllowed(this.connLabel, path));
+      }
+      reply = await this.sendKxdaLoader(
+        version,
+        readResource("mod", "kxda", "init.q"),
+        true,
+      );
+    }
+
+    const loaded = parseKxdaLoaded(reply);
+    if (!loaded) {
+      throw new Error(
+        explainKxdaError(
+          `${KXDA_LOAD_ERROR}unexpected reply: ${JSON.stringify(reply)}`,
+        ),
+      );
+    }
+    notify(
+      `kxda ${loaded.version} ${loaded.how} on ${this.connLabel}`,
+      MessageKind.DEBUG,
+      { logger },
+    );
+    return loaded;
+  }
+
+  // Sends the loader, as text through runQQuery on a secured process, whose
+  // own evaluator takes code only that way. Rejects with q's error explained.
+  private async sendKxdaLoader(
+    version: string,
+    source: string,
+    write: boolean,
+  ): Promise<unknown> {
+    try {
+      return this.useAPI
+        ? await this.runQQueryText(
+            kxdaLoaderCall(version, source, write),
+            "text",
+          )
+        : await this.executeQueryRaw(KXDA_LOADER, [version, source, write]);
+    } catch (error) {
+      throw new Error(explainKxdaError(errorMessage(error)));
+    }
+  }
+
+  // Whether kxda has been loaded, or is loading, on this connection
+  public hasKxda(): boolean {
+    return this.kxda !== undefined;
+  }
+
+  // Forgets that kxda was loaded, so the next use loads it again: after a
+  // call finds .kxda missing, as after a process restart.
+  public forgetKxda() {
+    this.kxda = undefined;
+  }
+
+  // Runs `code` in `ctx` through .kxda.open, keeping its result for the Data
+  // Explorer tab `id`. Resolves with the result's info, or an error result as
+  // executeQuery gives one: the query's own error, or q's for the call.
+  public async kxdaOpen(
+    id: string,
+    code: string,
+    ctx: string,
+  ): Promise<KxdaInfo | string> {
+    let reply: any;
+    try {
+      // A secured process takes code only as text, through its own
+      // evaluator; any other, a lambda with evaluateQ.q's as the evaluator
+      reply = this.useAPI
+        ? await this.kxdaCall(kxdaOpenCall(id, code, ctx))
+        : await this.executeQueryRaw(
+            kxdaOpenLambda(readResource("evaluateQ.q")),
+            [id, code, ctx],
+          );
+    } catch (error) {
+      // The call's own failure, such as a .kxda that isn't loaded
+      return errorResult({
+        errorMsg: errorMessage(error),
+        stacktrace: (error as QError).stacktrace,
+      });
+    }
+    // The query's own error, in evaluateQ's shape
+    if (reply?.error === true) return errorResult(reply);
+    const info = reply?.error === false ? parseKxdaInfo(reply.data) : undefined;
+    // The query may have defined globals
+    this.updateGlobal();
+    return info ?? unreadableResponse();
+  }
+
+  // Calls .kxda with q text, for its reply as q data: through runQQuery,
+  // unformatted, on a secured process. Rejects with q's error.
+  public async kxdaCall(code: string): Promise<unknown> {
+    return this.useAPI
+      ? this.runQQueryText(code, "raw")
+      : this.executeQueryRaw(code, []);
+  }
+
+  // Sends code as text through .vscode.runQQuery, as a secured process takes
+  // it, resolving with its data: formatted as text, or raw, as q data.
+  // Rejects with q's error, carrying its stack trace when there is one.
+  private async runQQueryText(
+    code: string,
+    returnFormat: "text" | "raw",
+  ): Promise<unknown> {
+    const res = await this.executeQueryRaw(".vscode.runQQuery", [
+      { ctx: ".", code, returnFormat, sampleFn: null, sampleSize: null },
+    ]);
+    if (res?.error) {
+      const error: QError = new Error(`${res.errorMsg}`);
+      error.stacktrace = res.stacktrace;
+      throw error;
+    }
+    return res?.data;
   }
 
   public async setActive() {
@@ -159,6 +316,25 @@ export class LocalConnection {
     stringify?: boolean,
     isPython?: boolean,
     rowLimit?: RowLimit,
+  ): Promise<any> {
+    return this.runQuery(command, context, stringify, isPython, rowLimit, true);
+  }
+
+  // Reads from .kxda's cache with q text, for its reply as executeQuery gives
+  // it, structured. Unlike executeQuery it doesn't refresh the globals list:
+  // reading a cached result defines none, and the refresh scans every
+  // namespace, on each page, sort and drill.
+  public async kxdaRead(code: string): Promise<any> {
+    return this.runQuery(code, ".", false, false, undefined, false);
+  }
+
+  private runQuery(
+    command: string,
+    context: string | undefined,
+    stringify: boolean | undefined,
+    isPython: boolean | undefined,
+    rowLimit: RowLimit | undefined,
+    refreshGlobals: boolean,
   ): Promise<any> {
     return new Promise((resolve, reject) => {
       if (!this.connection) {
@@ -233,7 +409,7 @@ export class LocalConnection {
             }
           }
         }
-        this.updateGlobal();
+        if (refreshGlobals) this.updateGlobal();
       });
     });
   }
@@ -265,9 +441,7 @@ export class LocalConnection {
     if (this.useAPI) {
       code = ".vscode.listMem";
     } else {
-      const script = readFileSync(
-        ext.context.asAbsolutePath(join("resources", "q", "listMem.q")),
-      ).toString();
+      const script = readResource("listMem.q");
       // TODO why is this newline added?
       code = "\n" + script;
     }
@@ -291,9 +465,7 @@ export class LocalConnection {
   private updateGlobal() {
     const globalQuery = this.useAPI
       ? ".vscode.listMem"
-      : readFileSync(
-          ext.context.asAbsolutePath(join("resources", "q", "listMem.q")),
-        ).toString();
+      : readResource("listMem.q");
 
     this.connection?.k(globalQuery, null, (err, result) => {
       if (err) {
@@ -386,6 +558,27 @@ function isQueryResponse(res: unknown): res is QueryResult {
   return (
     error === false &&
     (data === null || typeof data === "string" || Array.isArray(data))
+  );
+}
+
+// One of the extension's q files, under resources/q
+function readResource(...path: string[]): string {
+  return readFileSync(
+    ext.context.asAbsolutePath(join("resources", "q", ...path)),
+  ).toString();
+}
+
+// q's error from runQQuery, with the stack trace its evaluator gave
+type QError = Error & { stacktrace?: string | string[] };
+
+// A failure in evaluateQ's shape as the error result executeQuery gives
+function errorResult(res: { errorMsg?: unknown; stacktrace?: unknown }) {
+  return handleQueryResults(
+    appendStacktrace(
+      withErrorPrefix(`${res.errorMsg}`),
+      res.stacktrace as string | string[] | undefined,
+    ),
+    QueryResultType.Error,
   );
 }
 

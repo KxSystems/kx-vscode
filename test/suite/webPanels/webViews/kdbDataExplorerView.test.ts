@@ -15,6 +15,7 @@
 
 import "../../../fixtures";
 import * as assert from "assert";
+import { nothing } from "lit";
 import * as sinon from "sinon";
 
 import {
@@ -163,6 +164,103 @@ describe("KdbDataExplorerView", () => {
       view.queryBar = { value: "typed" };
       show(state({ query: "", result: { kind: "empty" } }));
       assert.strictEqual(view.queryBar.value, "");
+    });
+  });
+
+  describe("a result gone from q", () => {
+    const expired = state({
+      result: { kind: "expired", message: "This result is no longer kept" },
+    });
+
+    it("says so, with a button that runs the query again", () => {
+      show(expired);
+      const notice: any = view.renderNotice();
+      assert.ok(notice.strings.join("").includes("Run again"));
+      assert.deepStrictEqual(notice.values[0], "This result is no longer kept");
+      notice.values[1]();
+      assert.deepStrictEqual(posted("rerun"), [{ command: "rerun" }]);
+    });
+
+    it("draws no table, which the notice explains", () => {
+      show(expired);
+      assert.strictEqual(view.renderBody(), nothing);
+    });
+  });
+
+  describe("body", () => {
+    it("draws no table under an error, which the notice explains", () => {
+      show(state({ result: { kind: "error", message: "lost" } }));
+      assert.strictEqual(view.renderBody(), nothing);
+    });
+
+    it("draws the table's outline for an empty result", () => {
+      show(state({ query: "", result: { kind: "empty" } }));
+      assert.notStrictEqual(view.renderBody(), nothing);
+    });
+  });
+
+  describe("status line", () => {
+    const at = new Date(2026, 11, 10, 14, 5).getTime();
+    const time = new Date(at).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    // The text a template would show, its parts and values in order
+    function text(template: any) {
+      return template.strings
+        .map((part: string, i: number) =>
+          i < template.values.length ? part + template.values[i] : part,
+        )
+        .join("")
+        .replace(/\s+/g, " ");
+    }
+
+    it("isn't there for a result that says nothing of its run", () => {
+      show();
+      assert.strictEqual(view.renderRan(), nothing);
+    });
+
+    it("isn't there while the query runs", () => {
+      show(
+        state({
+          result: { kind: "running" },
+          ran: { ms: 5, at, cached: true },
+        }),
+      );
+      assert.strictEqual(view.renderRan(), nothing);
+    });
+
+    it("says how long the query took, when, and that it is cached", () => {
+      show(state({ ran: { ms: 4210, at, cached: true } }));
+      assert.ok(
+        text(view.renderRan()).includes(`>Ran in 4.2 s at ${time} · cached<`),
+      );
+    });
+
+    it("gives ms under a second, and under 1 ms for 0", () => {
+      show(state({ ran: { ms: 12, at, cached: true } }));
+      assert.match(text(view.renderRan()), /Ran in 12 ms at/);
+      show(state({ ran: { ms: 0, at, cached: true } }));
+      assert.match(text(view.renderRan()), /Ran in under 1 ms at/);
+    });
+
+    it("gives the note of a result that isn't kept, such as Insights'", () => {
+      show(
+        state({
+          ran: { ms: 1300, at, cached: false, note: "not cached on Insights" },
+        }),
+      );
+      assert.ok(
+        text(view.renderRan()).includes(
+          `>Ran in 1.3 s at ${time} · not cached on Insights<`,
+        ),
+      );
+    });
+
+    it("says a result that isn't kept is not cached", () => {
+      show(state({ ran: { ms: 12, at, cached: false } }));
+      assert.match(text(view.renderRan()), /· not cached</);
     });
   });
 
@@ -372,6 +470,166 @@ describe("KdbDataExplorerView", () => {
       assert.strictEqual(view.page, 2);
       view.goTo(-1);
       assert.strictEqual(view.page, 0);
+    });
+
+    describe("a result kept on q", () => {
+      // Page `page` of a kept result of `count` rows, holding two of them
+      function kept(page: number, count = 1000): ExplorerState {
+        const offset = page * 250;
+        const table = tableOf(
+          [
+            column("index", { name: "#" }),
+            column("x"),
+            column("n", { drillable: true }),
+          ],
+          [
+            { index: `${offset}`, x: "a", n: "1 2" },
+            { index: `${offset + 1}`, x: "b", n: "3 4" },
+          ],
+        );
+        table.total = count;
+        table.page = { offset, count, rowIds: [offset, offset + 1] };
+        return state({ result: { kind: "table", table } });
+      }
+
+      it("pages through every row q holds, not the rows it was sent", () => {
+        show(kept(0));
+        assert.strictEqual(view.pages, 4);
+      });
+
+      it("asks the extension for another page, keeping this one meanwhile", () => {
+        show(kept(0));
+        view.goTo(2);
+        assert.deepStrictEqual(posted("page"), [{ command: "page", page: 2 }]);
+        assert.strictEqual(view.page, 2);
+        assert.strictEqual(view.loadingPage, 2);
+      });
+
+      it("doesn't ask for the page it holds", () => {
+        show(kept(1));
+        view.page = 1;
+        view.goTo(1);
+        assert.deepStrictEqual(posted("page"), []);
+        assert.strictEqual(view.loadingPage, undefined);
+      });
+
+      it("keeps the widths when the page comes, but not the selection", () => {
+        show(kept(0));
+        view.fitted = new Set(["x"]);
+        view.goTo(3);
+        view.selectOnly({ row: 0, field: "x" });
+        const next = kept(3);
+        (<any>next.result).table.page.sort = {
+          field: "x",
+          direction: "ascending",
+        };
+        show(next);
+        assert.strictEqual(view.page, 3);
+        assert.strictEqual(view.loadingPage, undefined);
+        assert.deepStrictEqual(view.sort, {
+          field: "x",
+          direction: "ascending",
+        });
+        assert.deepStrictEqual([...view.fitted], ["x"]);
+        assert.strictEqual(view.selection.size, 0);
+      });
+
+      it("starts again on the first page for a new query", () => {
+        show(kept(3));
+        view.page = 3;
+        show({ ...kept(0), query: "u" });
+        assert.strictEqual(view.page, 0);
+      });
+
+      it("drills into a cell by its row in the result", () => {
+        const shown = kept(2);
+        show(shown);
+        const table = (<any>shown.result).table;
+        view.cellClick(mouse(), table, 1, table.columns[2]);
+        assert.deepStrictEqual(posted("drill"), [
+          { command: "drill", path: [{ row: 501, field: "n" }] },
+        ]);
+      });
+
+      it("reports a selected cell by its row in the result", () => {
+        show(kept(2));
+        view.selectOnly({ row: 1, field: "x" });
+        view.reportView(true);
+        const [report] = posted("view").slice(-1);
+        assert.deepStrictEqual(report.view.selected, [
+          { row: 501, field: "x" },
+        ]);
+      });
+
+      it("asks q to sort on a header click, rather than sorting the page", () => {
+        const shown = kept(2);
+        show(shown);
+        view.page = 2;
+        const table = (<any>shown.result).table;
+        view.cycleSort(table.columns[1]);
+        assert.deepStrictEqual(posted("sort"), [
+          { command: "sort", field: "x", direction: "descending" },
+        ]);
+        assert.strictEqual(view.sort, undefined);
+        assert.strictEqual(view.loadingPage, 0);
+        // The rows come in q's order
+        view.sort = { field: "x", direction: "ascending" };
+        assert.strictEqual(view.sortedOrder(table), undefined);
+      });
+
+      it("moves a header on from the sort q applied", () => {
+        const next = kept(0);
+        const table = (<any>next.result).table;
+        table.page.sort = { field: "x", direction: "descending" };
+        show(next);
+        view.cycleSort(table.columns[1]);
+        assert.deepStrictEqual(posted("sort"), [
+          { command: "sort", field: "x", direction: "ascending" },
+        ]);
+      });
+
+      it("reports an extension's sort once q's sorted page comes", () => {
+        show(kept(0));
+        post.resetHistory();
+        receive({ command: "sort", field: "x", direction: "ascending" });
+        assert.deepStrictEqual(posted("view"), []);
+        assert.deepStrictEqual(posted("sort"), [
+          { command: "sort", field: "x", direction: "ascending" },
+        ]);
+        const next = kept(0);
+        (<any>next.result).table.page.sort = {
+          field: "x",
+          direction: "ascending",
+        };
+        show(next);
+        const [report] = posted("view");
+        assert.deepStrictEqual(report.view.sort, {
+          field: "x",
+          direction: "ascending",
+        });
+      });
+
+      it("reports an unknown column's sort at once, sorting nothing", () => {
+        show(kept(0));
+        post.resetHistory();
+        receive({ command: "sort", field: "nope", direction: "ascending" });
+        assert.deepStrictEqual(posted("sort"), []);
+        assert.strictEqual(posted("view").length, 1);
+      });
+
+      it("says nothing of a cut while every row can be paged to", () => {
+        show(kept(0));
+        assert.strictEqual(view.renderNotice(), nothing);
+      });
+
+      it("says how many rows were kept of a cut result", () => {
+        const cut = kept(0, 600);
+        const table = (<any>cut.result).table;
+        table.total = 900;
+        table.truncated = true;
+        show(cut);
+        assert.notStrictEqual(view.renderNotice(), nothing);
+      });
     });
   });
 

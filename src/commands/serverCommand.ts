@@ -54,6 +54,7 @@ import {
   KdbNode,
   MetaObjectPayloadNode,
 } from "../services/kdbTreeProvider";
+import { updateBackendAccessOnEdit } from "../services/kxdaAccess";
 import { updateMcpAccessOnEdit } from "../services/mcp/mcpAccess";
 import { MetaContentProvider } from "../services/metaContentProvider";
 import { inputVariable } from "../services/notebookProviders";
@@ -596,12 +597,20 @@ export async function editKdbConnection(
 
           await updateServers(servers);
         }
-        // MCP access follows a rename, but not a new host or port
+        // MCP access, and leave to load the Data Explorer's backend, follow
+        // a rename, but not a new host or port
+        const sameAddress =
+          oldServer.serverName === kdbData.serverName &&
+          String(oldServer.serverPort) === String(kdbData.serverPort);
         await updateMcpAccessOnEdit(
           getServerName(oldServer),
           getServerName(kdbData),
-          oldServer.serverName === kdbData.serverName &&
-            String(oldServer.serverPort) === String(kdbData.serverPort),
+          sameAddress,
+        );
+        await updateBackendAccessOnEdit(
+          getServerName(oldServer),
+          getServerName(kdbData),
+          sameAddress,
         );
         const newServers = getServers();
         if (newServers != undefined) {

@@ -83,6 +83,32 @@ export interface ExplorerTable {
   truncated: boolean;
   /** What q said about the result, such as that it was truncated */
   warnings: string[];
+  /**
+   * Set when the result is kept on q (kxda) and `rows` are one page of it,
+   * which the tab asks the extension for.
+   */
+  page?: ExplorerPage;
+}
+
+/**
+ * The rows in one page of a result kept on q: the host reads pages of this
+ * size and the webview counts its pages by it
+ */
+export const EXPLORER_PAGE_SIZE = 250;
+
+/** Which page of a result kept on q a table holds */
+export interface ExplorerPage {
+  /** The position of the page's first row among the rows shown */
+  offset: number;
+  /** How many rows there are to page through */
+  count: number;
+  /**
+   * Each row's position in the object shown (the result, or the value drilled
+   * into), for the `#` column and drills
+   */
+  rowIds: number[];
+  /** The sort q applied to the rows, if any */
+  sort?: { field: string; direction: SortDirection };
 }
 
 export type ColumnAttribute = "sorted" | "unique" | "partitioned" | "grouped";
@@ -94,7 +120,24 @@ export type ExplorerResult =
   | { kind: "running" }
   | { kind: "table"; table: ExplorerTable }
   | { kind: "text"; text: string }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }
+  /** The result kept on q is gone; the tab offers to run the query again */
+  | { kind: "expired"; message: string };
+
+/**
+ * When the query behind what a tab shows ran, for its status line. It stays
+ * while the user pages, sorts and drills, which read the kept result.
+ */
+export interface ExplorerRun {
+  /** How long the query took on q, in ms */
+  ms: number;
+  /** When it finished, in ms since the epoch */
+  at: number;
+  /** Whether its result is kept on q (kxda), or each step runs it again */
+  cached: boolean;
+  /** What the status line says of a result that isn't kept, in place of "not cached" */
+  note?: string;
+}
 
 export interface ExplorerState {
   query: string;
@@ -103,6 +146,7 @@ export interface ExplorerState {
   /** The cells drilled through from the query's result to what is shown */
   path: DrillStep[];
   result: ExplorerResult;
+  ran?: ExplorerRun;
 }
 
 export type SortDirection = "ascending" | "descending";
@@ -152,4 +196,13 @@ export type ExplorerViewMessage =
   | { command: "drill"; path: DrillStep[] }
   /** Run the query bar's text, as the user, in place of what is shown */
   | { command: "run"; query: string }
+  /** Show another page of a result kept on q, from 0 */
+  | { command: "page"; page: number }
+  /** Run the query again, its result having gone from q */
+  | { command: "rerun" }
+  /**
+   * Sort a result kept on q by a column, or take the sort off when
+   * `direction` is absent
+   */
+  | { command: "sort"; field: string; direction?: SortDirection }
   | { command: "view"; view: ExplorerViewState };

@@ -607,7 +607,9 @@ describe("MCP tools", () => {
       it("sorts by the column's name, and reports what the tab then shows", async () => {
         const state = explorer();
         sinon.stub(DataExplorerPanel, "snapshot").returns({ state });
-        const sort = sinon.stub(DataExplorerPanel, "sort").resolves(VIEW);
+        const sort = sinon
+          .stub(DataExplorerPanel, "sort")
+          .resolves({ state, view: VIEW });
 
         const result = await sortBy("price", "descending");
 
@@ -623,7 +625,9 @@ describe("MCP tools", () => {
         sinon
           .stub(DataExplorerPanel, "snapshot")
           .returns({ state: explorer() });
-        const sort = sinon.stub(DataExplorerPanel, "sort").resolves(VIEW);
+        const sort = sinon
+          .stub(DataExplorerPanel, "sort")
+          .resolves({ state: explorer(), view: VIEW });
 
         await sortBy("px_1", "ascending");
 
@@ -636,7 +640,7 @@ describe("MCP tools", () => {
           .returns({ state: explorer() });
         const sort = sinon
           .stub(DataExplorerPanel, "sort")
-          .resolves({ ...VIEW, sort: undefined });
+          .resolves({ state: explorer(), view: { ...VIEW, sort: undefined } });
 
         await sortBy("price", "none");
 
@@ -677,6 +681,29 @@ describe("MCP tools", () => {
 
         assert.strictEqual(result.isError, true);
         assert.match(result.content[0].text, /didn't sort/);
+      });
+
+      it("gives up on a sort in q after the query timeout", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        sinon
+          .stub(DataExplorerPanel, "sort")
+          .returns(new Promise(() => undefined));
+        const clock = sinon.useFakeTimers();
+        try {
+          const pending = sortBy("price", "ascending");
+          await clock.tickAsync(62_000);
+          const result = await pending;
+
+          assert.strictEqual(result.isError, true);
+          assert.match(
+            result.content[0].text,
+            /hasn't answered within the 60-second limit.*get_data_explorer_state/,
+          );
+        } finally {
+          clock.restore();
+        }
       });
 
       it("refuses a tab on a connection that isn't allowed", async () => {
