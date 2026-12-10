@@ -70,14 +70,15 @@ export async function setMcpAccess(
 
 // Editing a connection can change its label (alias [host:port]). A rename on
 // the same host and port keeps access, since it's the same process. A new
-// host or port clears it: that may be a different process the user never
-// allowed.
+// host or port clears it, even under the same label: that may be a
+// different process the user never allowed.
 export async function updateMcpAccessOnEdit(
   oldLabel: string,
   newLabel: string,
   sameAddress: boolean,
 ): Promise<void> {
   if (oldLabel === newLabel) {
+    if (!sameAddress) await setMcpAccess(oldLabel, false);
     return;
   }
   if (sameAddress && isMcpAllowed(oldLabel)) {

@@ -18,6 +18,7 @@ import * as sinon from "sinon";
 import * as vscode from "vscode";
 
 import { InsightsConnection } from "../../../src/classes/insightsConnection";
+import { LocalConnection } from "../../../src/classes/localConnection";
 import * as dataExplorerCommand from "../../../src/commands/dataExplorerCommand";
 import * as workspaceCommand from "../../../src/commands/workspaceCommand";
 import { ext } from "../../../src/extensionVariables";
@@ -29,6 +30,8 @@ import {
 } from "../../../src/models/dataExplorer";
 import { DataExplorerPanel } from "../../../src/panels/dataExplorer";
 import { ConnectionManagementService } from "../../../src/services/connectionManagerService";
+import * as kxdaAccess from "../../../src/services/kxdaAccess";
+import { KXDA_NOT_LOADED, KXDA_TTL_CALL } from "../../../src/utils/kxda";
 import * as notifications from "../../../src/utils/notifications";
 import * as queryUtils from "../../../src/utils/queryUtils";
 
@@ -94,6 +97,19 @@ describe("dataExplorerCommand", () => {
   });
 
   describe("sortOfShown", () => {
+    it("sorts a table kept on q there, by any of its columns", () => {
+      // q sorts every row it holds, so the page's own order isn't needed
+      const kept = table({ page: { offset: 0, count: 9, rowIds: [0, 1] } });
+      kept.columns[1].order = undefined;
+      assert.deepStrictEqual(
+        dataExplorerCommand.sortOfShown(
+          shown({ result: { kind: "table", table: kept } }),
+          "`a xasc t",
+        ),
+        { field: "a", direction: "ascending" },
+      );
+    });
+
     const { sortOfShown } = dataExplorerCommand;
 
     it("sorts the shown table by a column with xasc or xdesc", () => {
@@ -514,7 +530,8 @@ describe("dataExplorerCommand", () => {
       ext.context = <vscode.ExtensionContext>(<unknown>{
         extensionUri: vscode.Uri.file("/ext"),
       });
-      setResult = sinon.stub();
+      // The panel shows a result unless another query has taken the tab
+      setResult = sinon.stub().returns(true);
       show = sinon.stub(DataExplorerPanel, "show").returns(setResult);
       resolve = sinon.stub(workspaceCommand, "resolveRunTarget");
       retrieve = sinon.stub(
@@ -537,6 +554,8 @@ describe("dataExplorerCommand", () => {
 
     describe("openDataExplorer", () => {
       it("does nothing with no editor", async () => {
+        // An editor another test left open would otherwise stand in
+        sinon.stub(vscode.window, "activeTextEditor").value(undefined);
         await dataExplorerCommand.openDataExplorer(undefined);
         sinon.assert.notCalled(show);
       });
@@ -570,7 +589,10 @@ describe("dataExplorerCommand", () => {
         await dataExplorerCommand.openDataExplorer(editor("til 3"));
         const { state } = shownAt();
         assert.strictEqual(state.result.kind, "error");
-        assert.match((<any>state.result).message, /not the REPL/);
+        assert.match(
+          (<any>state.result).message,
+          /cannot run queries on the REPL/,
+        );
         sinon.assert.notCalled(execute);
       });
 
@@ -646,6 +668,722 @@ describe("dataExplorerCommand", () => {
         const result = setResult.lastCall.args[0];
         assert.strictEqual(result.kind, "error");
         assert.match(result.message, /no scratchpad/);
+      });
+
+      it("says on Insights when the query ran, and that it isn't cached", async () => {
+        const conn = Object.create(InsightsConnection.prototype);
+        conn.connLabel = "insights";
+        resolve.resolves({ kind: "connection", conn });
+        retrieve.returns(conn);
+        sinon.stub(queryUtils, "needsScratchpad").resolves(<any>42);
+        const before = Date.now();
+        await dataExplorerCommand.openDataExplorer(editor("til 3"));
+        const [result, ran] = setResult.lastCall.args;
+        assert.deepStrictEqual(result, { kind: "text", text: "42" });
+        assert.strictEqual(ran.cached, false);
+        assert.strictEqual(
+          ran.note,
+          "not cached on Insights: each drill runs the query again",
+        );
+        assert.ok(ran.at >= before && ran.ms >= 0 && ran.ms <= ran.at - before);
+      });
+
+      it("says nothing of the run of an Insights query that failed", async () => {
+        const conn = Object.create(InsightsConnection.prototype);
+        conn.connLabel = "insights";
+        resolve.resolves({ kind: "connection", conn });
+        retrieve.returns(conn);
+        sinon
+          .stub(queryUtils, "needsScratchpad")
+          .resolves({ error: true, errorMsg: "no scratchpad" } as any);
+        await dataExplorerCommand.openDataExplorer(editor("til 3"));
+        assert.strictEqual(setResult.lastCall.args[1], undefined);
+      });
+
+      describe("the cache, kxda", () => {
+        let ensure: sinon.SinonStub;
+        let open: sinon.SinonStub;
+        let fetch: sinon.SinonStub;
+        let forget: sinon.SinonStub;
+        let has: sinon.SinonStub;
+        let call: sinon.SinonStub;
+        // .kxda.open's info for a sorted column of 1,000 rows
+        const info = {
+          step: 0,
+          count: 1000,
+          kind: "table",
+          columns: [{ name: "a", type: 7, attribute: "s", isKey: false }],
+          total: 1000,
+          cut: false,
+          runtime: 1234,
+        };
+        // The first page of it, as formatQ.q gives one
+        const page = structured(
+          [{ name: "a", type: "longs", values: ["0", "1"], order: [0, 1] }],
+          2,
+        );
+
+        beforeEach(() => {
+          sinon.stub(DataExplorerPanel, "tabId").returns("tab-1");
+          ensure = sinon
+            .stub(LocalConnection.prototype, "ensureKxda")
+            .resolves({ how: "found", version: "1.0" });
+          open = sinon.stub(LocalConnection.prototype, "kxdaOpen");
+          fetch = sinon.stub(LocalConnection.prototype, "kxdaRead");
+          forget = sinon.stub(LocalConnection.prototype, "forgetKxda");
+          // Loaded by an earlier run, unless a test says otherwise
+          has = sinon.stub(LocalConnection.prototype, "hasKxda").returns(true);
+          call = sinon.stub(LocalConnection.prototype, "kxdaCall").resolves();
+        });
+
+        afterEach(() => dataExplorerCommand.forgetHeldResult());
+
+        function connectToKdb(label: string) {
+          const conn = Object.create(LocalConnection.prototype);
+          conn.connLabel = label;
+          resolve.resolves({ kind: "connection", conn });
+          retrieve.returns(conn);
+          return conn;
+        }
+
+        it("runs the query once through .kxda.open, and shows its first page", async () => {
+          const conn = connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          const before = Date.now();
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          assert.strictEqual(ensure.firstCall.thisValue, conn);
+          sinon.assert.callOrder(ensure, open, fetch);
+          sinon.assert.calledOnceWithExactly(open, "tab-1", "t", ".");
+          sinon.assert.calledOnceWithExactly(
+            fetch,
+            '.kxda.page["tab-1";0;0;250]',
+          );
+          sinon.assert.notCalled(execute);
+
+          const [result, ran] = setResult.lastCall.args;
+          assert.strictEqual(result.kind, "table");
+          // The whole result's size, the page it holds, and the attribute
+          // the page lost
+          assert.strictEqual(result.table.total, 1000);
+          assert.strictEqual(result.table.truncated, false);
+          assert.deepStrictEqual(result.table.page, {
+            offset: 0,
+            count: 1000,
+            rowIds: [0, 1],
+          });
+          const a = result.table.columns.find((c: any) => c.field === "a");
+          assert.strictEqual(a.type, "longs (s)");
+          assert.strictEqual(a.attribute, "sorted");
+          assert.strictEqual(ran.ms, 1234);
+          assert.strictEqual(ran.cached, true);
+          assert.ok(ran.at >= before && ran.at <= Date.now());
+        });
+
+        it("asks for leave, naming the connection, before writing kxda", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          const may = sinon.stub(kxdaAccess, "mayWriteBackend").resolves(false);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const mayWrite = ensure.firstCall.args[0];
+          assert.strictEqual(await mayWrite("/p/kxda/init.q"), false);
+          sinon.assert.calledOnceWithExactly(may, "conn", "/p/kxda/init.q");
+        });
+
+        it("isn't cut when the page holds every row", async () => {
+          connectToKdb("conn");
+          open.resolves({ ...info, count: 2, total: 2, columns: [] });
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const [result] = setResult.lastCall.args;
+          assert.strictEqual(result.table.truncated, false);
+          assert.strictEqual(result.table.columns[1].type, "longs");
+        });
+
+        it("is cut when q kept only part of the result", async () => {
+          connectToKdb("conn");
+          open.resolves({ ...info, count: 2, total: 9, cut: true });
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const [result] = setResult.lastCall.args;
+          assert.strictEqual(result.table.truncated, true);
+          assert.strictEqual(result.table.total, 9);
+        });
+
+        it("runs in the namespace above the line, the query as it is sent", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(
+            editor("\\d .foo\nbar;", { line: 1 }),
+          );
+          sinon.assert.calledWith(open, "tab-1", "bar", ".foo");
+        });
+
+        it("reads a string whole, as one value", async () => {
+          connectToKdb("conn");
+          open.resolves({
+            ...info,
+            kind: "list",
+            count: 11,
+            total: 11,
+            columns: [
+              { name: "values", type: 10, attribute: "", isKey: false },
+            ],
+          });
+          fetch.resolves('"hello world"');
+          await dataExplorerCommand.openDataExplorer(editor('"hello world"'));
+          sinon.assert.calledWith(fetch, '.kxda.cache["tab-1";0]');
+        });
+
+        it("shows a failure to load it, without running the query", async () => {
+          connectToKdb("conn");
+          ensure.rejects(new Error("kxda could not be loaded"));
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          sinon.assert.calledWith(setResult, {
+            kind: "error",
+            message: "kxda could not be loaded",
+          });
+          sinon.assert.notCalled(open);
+          sinon.assert.notCalled(execute);
+        });
+
+        it("shows the query's own error, and keeps kxda loaded", async () => {
+          connectToKdb("conn");
+          open.resolves("Error: type");
+          await dataExplorerCommand.openDataExplorer(editor("1+`a"));
+          sinon.assert.calledWith(setResult, {
+            kind: "error",
+            message: "Error: type",
+          });
+          sinon.assert.notCalled(fetch);
+          sinon.assert.notCalled(forget);
+        });
+
+        for (const error of [".kxda.open", "open"]) {
+          it(`says the backend isn't loaded for '${error}, and loads it next time`, async () => {
+            connectToKdb("conn");
+            open.resolves(`Error: ${error}`);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            const [result] = setResult.lastCall.args;
+            assert.strictEqual(result.kind, "error");
+            assert.ok(result.message.startsWith(KXDA_NOT_LOADED));
+            assert.ok(result.message.endsWith(`\nq error: '${error}`));
+            sinon.assert.calledOnce(forget);
+          });
+        }
+
+        it("says how to reload a different .kxda this run found", async () => {
+          connectToKdb("conn");
+          has.returns(false);
+          ensure.resolves({ how: "found", version: "0.9" });
+          open.resolves("Error: open");
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const [result] = setResult.lastCall.args;
+          assert.ok(!result.message.startsWith(KXDA_NOT_LOADED));
+          assert.match(result.message, /\(version 0\.9\)/);
+          assert.match(result.message, /Restart the q process/);
+        });
+
+        it("says to run again when this run loaded it and it then went", async () => {
+          connectToKdb("conn");
+          has.returns(false);
+          ensure.resolves({ how: "written", version: "1.0" });
+          open.resolves("Error: .kxda.open");
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const [result] = setResult.lastCall.args;
+          assert.ok(result.message.startsWith(KXDA_NOT_LOADED));
+        });
+
+        it("says the backend isn't loaded when a page call finds none", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves("Error: .kxda.page");
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const [result] = setResult.lastCall.args;
+          assert.ok(result.message.startsWith(KXDA_NOT_LOADED));
+          assert.ok(result.message.endsWith("\nq error: '.kxda.page"));
+          sinon.assert.calledOnce(forget);
+        });
+
+        it("shows another page error as q gave it", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves("Error: kxda: no breadcrumb step 3");
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          sinon.assert.calledWith(setResult, {
+            kind: "error",
+            message: "Error: kxda: no breadcrumb step 3",
+          });
+          sinon.assert.notCalled(forget);
+        });
+
+        it("shows the page the tab asks for, from the kept result", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          const ran = setResult.lastCall.args[1];
+          fetch.resetHistory();
+          fetch.resolves(page);
+          shownAt().handlers.page(2);
+          await settle();
+          sinon.assert.calledOnceWithExactly(
+            fetch,
+            '.kxda.page["tab-1";0;500;250]',
+          );
+          // Nothing runs the query again
+          sinon.assert.calledOnce(open);
+          const [result, sameRan] = setResult.lastCall.args;
+          assert.deepStrictEqual(result.table.page, {
+            offset: 500,
+            count: 1000,
+            rowIds: [500, 501],
+          });
+          // The # column counts from the page's first row in the result
+          assert.deepStrictEqual(
+            result.table.rows.map((row: any) => row.index),
+            ["500", "501"],
+          );
+          assert.strictEqual(sameRan, ran);
+        });
+
+        it("says the backend isn't loaded when a page finds none", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          fetch.resolves("Error: .kxda.page");
+          shownAt().handlers.page(1);
+          await settle();
+          const [result] = setResult.lastCall.args;
+          assert.ok(result.message.startsWith(KXDA_NOT_LOADED));
+          sinon.assert.calledOnce(forget);
+        });
+
+        it("asks for no page before the result is kept", async () => {
+          connectToKdb("conn");
+          ensure.rejects(new Error("not loaded"));
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          shownAt().handlers.page(1);
+          await settle();
+          sinon.assert.notCalled(fetch);
+        });
+
+        // Opens `t` on the cache, its first page shown
+        async function openKept() {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          fetch.resetHistory();
+        }
+
+        // Has q answer .kxda.steps with step `step`'s info, and .kxda.rowIds
+        // with `rowIds`
+        function stepsAnswer(step: number, rowIds = [7, 3]) {
+          call.callsFake(async (code: string) =>
+            code.startsWith(".kxda.steps")
+              ? { ...info, step, runtime: undefined }
+              : rowIds,
+          );
+        }
+
+        const SORT_A_DESC =
+          '(enlist`sort)!enlist `column`direction!(`$"a";`desc)';
+        const DRILL_17_N = '(enlist`drill)!enlist `row`column!(17;`$"n")';
+
+        it("sorts the kept result on q, without running the query again", async () => {
+          await openKept();
+          const ran = setResult.lastCall.args[1];
+          stepsAnswer(1);
+          shownAt().handlers.sort("a", "descending");
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";enlist ${SORT_A_DESC}]`,
+          );
+          sinon.assert.calledWith(fetch, '.kxda.page["tab-1";1;0;250]');
+          sinon.assert.calledWith(call, '.kxda.rowIds["tab-1";1;0;2]');
+          sinon.assert.calledOnce(open);
+          sinon.assert.notCalled(execute);
+          const [result, sameRan] = setResult.lastCall.args;
+          assert.deepStrictEqual(result.table.page, {
+            offset: 0,
+            count: 1000,
+            rowIds: [7, 3],
+            sort: { field: "a", direction: "descending" },
+          });
+          // The # column gives each row's place in the result
+          assert.deepStrictEqual(
+            result.table.rows.map((row: any) => row.index),
+            ["7", "3"],
+          );
+          assert.strictEqual(sameRan, ran);
+        });
+
+        it("replaces the sort, or takes it off", async () => {
+          await openKept();
+          stepsAnswer(1);
+          shownAt().handlers.sort("a", "descending");
+          await settle();
+          shownAt().handlers.sort("b", "ascending");
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            '.kxda.steps["tab-1";enlist (enlist`sort)!enlist `column`direction!(`$"b";`asc)]',
+          );
+          stepsAnswer(0);
+          shownAt().handlers.sort("b");
+          await settle();
+          sinon.assert.calledWith(call, '.kxda.steps["tab-1";()]');
+          assert.strictEqual(
+            setResult.lastCall.args[0].table.page.sort,
+            undefined,
+          );
+        });
+
+        it("pages a sorted result in its sorted order", async () => {
+          await openKept();
+          stepsAnswer(1);
+          shownAt().handlers.sort("a", "descending");
+          await settle();
+          fetch.resetHistory();
+          shownAt().handlers.page(1);
+          await settle();
+          sinon.assert.calledWith(fetch, '.kxda.page["tab-1";1;250;250]');
+          sinon.assert.calledWith(call, '.kxda.rowIds["tab-1";1;250;2]');
+          assert.deepStrictEqual(setResult.lastCall.args[0].table.page.sort, {
+            field: "a",
+            direction: "descending",
+          });
+        });
+
+        it("shows q's error for a sort q can't do, and keeps the trail", async () => {
+          await openKept();
+          call.rejects(new Error("type"));
+          shownAt().handlers.sort("a", "descending");
+          await settle();
+          sinon.assert.calledWith(setResult, {
+            kind: "error",
+            message: "type",
+          });
+          // The failed sort isn't kept: the next step builds on the trail q has
+          stepsAnswer(1);
+          shownAt().handlers.drill([{ row: 17, field: "n" }]);
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";enlist ${DRILL_17_N}]`,
+          );
+        });
+
+        it("drills into the kept result, without running the query again", async () => {
+          await openKept();
+          const ran = setResult.lastCall.args[1];
+          stepsAnswer(1);
+          shownAt().handlers.drill([{ row: 17, field: "n" }]);
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";enlist ${DRILL_17_N}]`,
+          );
+          sinon.assert.calledWith(fetch, '.kxda.page["tab-1";1;0;250]');
+          sinon.assert.calledOnce(open);
+          sinon.assert.notCalled(execute);
+          // The tab shows the drill's path while it comes, still saying when
+          // the query ran
+          const { state } = shownAt();
+          assert.deepStrictEqual(state.path, [{ row: 17, field: "n" }]);
+          assert.strictEqual(state.result.kind, "running");
+          assert.strictEqual(state.ran, ran);
+          assert.strictEqual(setResult.lastCall.args[0].kind, "table");
+        });
+
+        it("keeps each level's sort through drills, and going back up", async () => {
+          await openKept();
+          stepsAnswer(1);
+          shownAt().handlers.sort("a", "descending");
+          await settle();
+          stepsAnswer(2);
+          shownAt().handlers.drill([{ row: 17, field: "n" }]);
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";(${SORT_A_DESC};${DRILL_17_N})]`,
+          );
+          // Back up to the result: its sort stays
+          stepsAnswer(1);
+          shownAt().handlers.drill([]);
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";enlist ${SORT_A_DESC}]`,
+          );
+          assert.deepStrictEqual(shownAt().state.path, []);
+          assert.deepStrictEqual(setResult.lastCall.args[0].table.page.sort, {
+            field: "a",
+            direction: "descending",
+          });
+        });
+
+        it("drills into another cell from a level, leaving the old one", async () => {
+          await openKept();
+          stepsAnswer(1);
+          shownAt().handlers.drill([{ row: 17, field: "n" }]);
+          await settle();
+          shownAt().handlers.drill([]);
+          await settle();
+          shownAt().handlers.drill([{ row: 4, field: "n" }]);
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            '.kxda.steps["tab-1";enlist (enlist`drill)!enlist `row`column!(4;`$"n")]',
+          );
+        });
+
+        it("sorts from the bar's shortcut on q, for the result shown", async () => {
+          await openKept();
+          const [shownResult] = setResult.lastCall.args;
+          sinon.stub(DataExplorerPanel, "snapshot").returns({
+            state: shown({ result: shownResult }),
+          });
+          const sort = sinon.stub(DataExplorerPanel, "sort");
+          stepsAnswer(1);
+          shownAt().handlers.run("`a xdesc t");
+          await settle();
+          sinon.assert.calledWith(
+            call,
+            `.kxda.steps["tab-1";enlist ${SORT_A_DESC}]`,
+          );
+          sinon.assert.notCalled(sort);
+          sinon.assert.calledOnce(open);
+        });
+
+        describe("the tab's entry on q", () => {
+          const DROP = '.kxda.drop["tab-1"]';
+
+          it("is dropped when the tab closes", async () => {
+            await openKept();
+            const conn = retrieve.lastCall.returnValue;
+            call.resetHistory();
+            shownAt().handlers.closed();
+            sinon.assert.calledOnceWithExactly(call, DROP);
+            assert.strictEqual(call.firstCall.thisValue, conn);
+          });
+
+          it("is dropped once, however often the tab says it closed", async () => {
+            await openKept();
+            call.resetHistory();
+            shownAt().handlers.closed();
+            shownAt().handlers.closed();
+            sinon.assert.calledOnce(call);
+          });
+
+          it("isn't dropped while the tab sorts, pages and drills it", async () => {
+            await openKept();
+            stepsAnswer(1);
+            shownAt().handlers.sort("a", "descending");
+            shownAt().handlers.page(1);
+            shownAt().handlers.drill([{ row: 17, field: "n" }]);
+            await settle();
+            sinon.assert.neverCalledWith(call, DROP);
+          });
+
+          it("is dropped when the tab shows a query that isn't kept", async () => {
+            await openKept();
+            call.resetHistory();
+            await dataExplorerCommand.openDataExplorer(editor("   "));
+            sinon.assert.calledOnceWithExactly(call, DROP);
+          });
+
+          it("is dropped from the old process when the tab keeps one on another", async () => {
+            await openKept();
+            const first = retrieve.lastCall.returnValue;
+            call.resetHistory();
+            const second = connectToKdb("other");
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            sinon.assert.calledWith(call, DROP);
+            const drop = call.getCalls().find((c) => c.args[0] === DROP)!;
+            assert.strictEqual(drop.thisValue, first);
+            assert.notStrictEqual(first, second);
+          });
+
+          it("is dropped as soon as it comes when the tab closed meanwhile", async () => {
+            connectToKdb("conn");
+            open.resolves(info);
+            fetch.resolves(page);
+            setResult.returns(false);
+            (<sinon.SinonStub>DataExplorerPanel.tabId)
+              .onFirstCall()
+              .returns("tab-1")
+              .returns(undefined);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            sinon.assert.calledWith(call, DROP);
+          });
+
+          it("isn't dropped when a newer query in the tab kept its own there", async () => {
+            connectToKdb("conn");
+            let finish!: (reply: unknown) => void;
+            open.onFirstCall().returns(new Promise((done) => (finish = done)));
+            open.resolves(info);
+            fetch.resolves(page);
+            const older = dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            await dataExplorerCommand.openDataExplorer(editor("u"));
+            // The older query's tab has gone to the newer one
+            setResult.returns(false);
+            call.resetHistory();
+            finish(info);
+            await older;
+            sinon.assert.neverCalledWith(call, DROP);
+          });
+
+          it("is dropped as soon as it comes when a newer query in the tab isn't kept", async () => {
+            connectToKdb("conn");
+            open.resolves(info);
+            fetch.resolves(page);
+            setResult.returns(false);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            sinon.assert.calledWith(call, DROP);
+          });
+
+          describe("touched while the tab is open", () => {
+            let clock: sinon.SinonFakeTimers;
+
+            beforeEach(() => {
+              clock = sinon.useFakeTimers({
+                toFake: ["setInterval", "clearInterval"],
+              });
+            });
+
+            it("every third of q's time to live", async () => {
+              call.callsFake(async (code: string) =>
+                code === KXDA_TTL_CALL ? 300000 : [],
+              );
+              await openKept();
+              await settle();
+              clock.tick(99999);
+              sinon.assert.neverCalledWith(call, '.kxda.touch["tab-1"]');
+              clock.tick(1);
+              sinon.assert.calledWith(call, '.kxda.touch["tab-1"]');
+            });
+
+            it("every 10 minutes when q can't say its time to live", async () => {
+              call.callsFake(async (code: string) => {
+                if (code === KXDA_TTL_CALL) throw new Error("limits");
+                return [];
+              });
+              await openKept();
+              await settle();
+              clock.tick(10 * 60 * 1000 - 1);
+              sinon.assert.neverCalledWith(call, '.kxda.touch["tab-1"]');
+              clock.tick(1);
+              sinon.assert.calledWith(call, '.kxda.touch["tab-1"]');
+            });
+
+            it("at most once a minute, however short its time to live", async () => {
+              call.callsFake(async (code: string) =>
+                code === KXDA_TTL_CALL ? 90000 : [],
+              );
+              await openKept();
+              await settle();
+              clock.tick(59999);
+              sinon.assert.neverCalledWith(call, '.kxda.touch["tab-1"]');
+              clock.tick(1);
+              sinon.assert.calledWith(call, '.kxda.touch["tab-1"]');
+            });
+
+            it("no more once the tab closes", async () => {
+              call.callsFake(async (code: string) =>
+                code === KXDA_TTL_CALL ? 90000 : [],
+              );
+              await openKept();
+              await settle();
+              shownAt().handlers.closed();
+              call.resetHistory();
+              clock.tick(60000);
+              sinon.assert.notCalled(call);
+            });
+          });
+        });
+
+        describe("a result gone from q", () => {
+          const MISS = "kxda.miss: no cached result for this tab";
+
+          it("offers to run the query again, when a page finds none", async () => {
+            await openKept();
+            fetch.resolves(`Error: ${MISS}`);
+            shownAt().handlers.page(1);
+            await settle();
+            const [result] = setResult.lastCall.args;
+            assert.strictEqual(result.kind, "expired");
+            assert.match(result.message, /no longer available on conn\./);
+            assert.match(result.message, /exceeded its memory or result limit/);
+            sinon.assert.notCalled(forget);
+          });
+
+          it("offers it when a sort finds none", async () => {
+            await openKept();
+            call.rejects(new Error(MISS));
+            shownAt().handlers.sort("a", "descending");
+            await settle();
+            assert.strictEqual(setResult.lastCall.args[0].kind, "expired");
+          });
+
+          it("runs it again and takes the tab back down its trail", async () => {
+            await openKept();
+            stepsAnswer(1);
+            shownAt().handlers.sort("a", "descending");
+            await settle();
+            stepsAnswer(2);
+            shownAt().handlers.drill([{ row: 17, field: "n" }]);
+            await settle();
+            call.resetHistory();
+            stepsAnswer(2);
+            shownAt().handlers.rerun();
+            await settle();
+            sinon.assert.calledTwice(open);
+            // The tab shows where it was going back to while the query runs
+            assert.deepStrictEqual(shownAt().state.path, [
+              { row: 17, field: "n" },
+            ]);
+            sinon.assert.calledWith(
+              call,
+              `.kxda.steps["tab-1";(${SORT_A_DESC};${DRILL_17_N})]`,
+            );
+            assert.strictEqual(setResult.lastCall.args[0].kind, "table");
+          });
+
+          it("runs it again with nothing to apply at the top", async () => {
+            await openKept();
+            call.resetHistory();
+            shownAt().handlers.rerun();
+            await settle();
+            sinon.assert.calledTwice(open);
+            sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+          });
+        });
+
+        it("isn't used for an agent's tab", async () => {
+          const run = sinon.stub().resolves(1);
+          await dataExplorerCommand.showAgentQuery("conn", "t", run);
+          sinon.assert.calledWith(run, "t");
+          sinon.assert.notCalled(ensure);
+          sinon.assert.notCalled(open);
+        });
+
+        it("isn't used on Insights", async () => {
+          const conn = Object.create(InsightsConnection.prototype);
+          conn.connLabel = "insights";
+          resolve.resolves({ kind: "connection", conn });
+          retrieve.returns(conn);
+          sinon.stub(queryUtils, "needsScratchpad").resolves(<any>1);
+          await dataExplorerCommand.openDataExplorer(editor("til 3"));
+          sinon.assert.notCalled(ensure);
+          sinon.assert.notCalled(open);
+        });
       });
     });
 
@@ -782,6 +1520,17 @@ describe("dataExplorerCommand", () => {
         });
       });
 
+      it("resolves undefined when another query took the tab first", async () => {
+        const run = sinon.stub().resolves(1);
+        setResult.returns(false);
+        const result = await dataExplorerCommand.showAgentQuery(
+          "conn",
+          "t",
+          run,
+        );
+        assert.strictEqual(result, undefined);
+      });
+
       it("shows the empty table for blank q, without running it", async () => {
         const run = sinon.stub();
         const result = await dataExplorerCommand.showAgentQuery(
@@ -845,5 +1594,18 @@ describe("dataExplorerCommand", () => {
       dataExplorerCommand.resetExplorerColumnWidths();
       sinon.assert.calledWith(send, { command: "resetColumnWidths" });
     });
+  });
+});
+
+describe("resetBackendPermissions", () => {
+  afterEach(() => sinon.restore());
+
+  it("forgets every saved answer, and says the explorer will ask again", async () => {
+    const remove = sinon.stub(kxdaAccess, "removeAllBackendAccess").resolves();
+    const notify = sinon.stub(notifications, "notify");
+    await dataExplorerCommand.resetBackendPermissions();
+    sinon.assert.calledOnce(remove);
+    sinon.assert.calledOnce(notify);
+    assert.match(notify.firstCall.args[0], /ask again/);
   });
 });

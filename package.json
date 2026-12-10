@@ -182,6 +182,22 @@
           "description": "Default for whether a KX notebook cell output shows the first or the last rows of a table; each notebook can set its own",
           "scope": "machine-overridable"
         },
+        "kdb.dataExplorer.loadBackend": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "always",
+            "never"
+          ],
+          "enumDescriptions": [
+            "Ask once for each connection before writing the Data Explorer's backend to the q process's host; the answer is saved",
+            "Write and load it without asking",
+            "Never write it: the Data Explorer only uses a kxda already loaded on the process, or installed on its module search path"
+          ],
+          "default": "ask",
+          "markdownDescription": "Whether the Data Explorer may write its backend, the `kxda` q module, to a q process's host (the q user's `~/.kx/vscode`, or `%LOCALAPPDATA%\\kx-vscode` on Windows) to load it there, when it isn't already loaded or installed. **KX: Reset Data Explorer Backend Permissions** forgets the answers given.",
+          "scope": "application"
+        },
         "kdb.mcp.enabled": {
           "type": "boolean",
           "default": true,
@@ -665,6 +681,11 @@
         "category": "KX",
         "command": "kdb.mcp.removeAllAccess",
         "title": "Remove MCP access from all connections"
+      },
+      {
+        "category": "KX",
+        "command": "kdb.dataExplorer.resetBackendPermissions",
+        "title": "Reset Data Explorer Backend Permissions"
       },
       {
         "category": "KX",
@@ -1208,6 +1229,10 @@
         {
           "command": "kdb.mcp.regenerateToken",
           "when": "config.kdb.mcp.enabled"
+        },
+        {
+          "command": "kdb.dataExplorer.resetBackendPermissions",
+          "when": "config.kdb.dataExplorer.loadBackend == 'ask'"
         }
       ],
       "debug/variables/context": [

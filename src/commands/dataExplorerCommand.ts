@@ -16,25 +16,48 @@ import { Position, Range, TextEditor, Uri, window } from "vscode";
 import { contextAbove } from "./serverCommand";
 import { getServerForUri, resolveRunTarget } from "./workspaceCommand";
 import { InsightsConnection } from "../classes/insightsConnection";
+import { LocalConnection } from "../classes/localConnection";
 import { ext } from "../extensionVariables";
 import {
   ColumnAttribute,
   DrillStep,
+  EXPLORER_PAGE_SIZE as PAGE_SIZE,
   isDrillPath,
   isDrillStep,
   ExplorerColumn,
   ExplorerColumnContext,
   ExplorerLanguage,
   ExplorerResult,
+  ExplorerRun,
   ExplorerState,
   ExplorerTable,
   SortDirection,
 } from "../models/dataExplorer";
-import { isErrorResult } from "../models/queryResult";
-import { DataExplorerPanel } from "../panels/dataExplorer";
+import { isErrorResult, queryConstants } from "../models/queryResult";
+import { DataExplorerPanel, ExplorerHandlers } from "../panels/dataExplorer";
 import { ConnectionManagementService } from "../services/connectionManagerService";
+import {
+  mayWriteBackend,
+  removeAllBackendAccess,
+} from "../services/kxdaAccess";
 import { isTextResult } from "../services/notebookController";
 import { splitColumnHeader } from "../utils/columnHeader";
+import {
+  explainKxdaNotLoaded,
+  isKxdaNotLoaded,
+  KxdaCrumb,
+  KxdaInfo,
+  KxdaLoaded,
+  KXDA_TTL_CALL,
+  isKxdaMiss,
+  kxdaCacheCall,
+  kxdaDropCall,
+  kxdaPageCall,
+  kxdaTouchCall,
+  kxdaRowIdsCall,
+  kxdaStepsCall,
+  parseKxdaInfo,
+} from "../utils/kxda";
 import { MessageKind, notify } from "../utils/notifications";
 import {
   formatScratchpadError,
@@ -44,6 +67,7 @@ import {
   sanitizeQuery,
 } from "../utils/queryUtils";
 import { convertToGrid } from "../utils/resultsRenderer";
+import { errorMessage } from "../utils/shared";
 
 const logger = "dataExplorerCommand";
 
@@ -98,12 +122,15 @@ interface ExplorerOrigin {
 // Runs `query` on the origin editor's connection; a blank query shows the
 // empty table, and an editor with no kdb connection says so.
 async function runFromOrigin(origin: ExplorerOrigin, query: string) {
-  const showHere = (result: ExplorerResult) =>
+  const showHere = (result: ExplorerResult) => {
+    // Nothing of the tab's is kept on q any more
+    release();
     DataExplorerPanel.show(
       ext.context.extensionUri,
       { query, language: origin.language, path: [], result },
       { run: (next) => void runFromOrigin(origin, next) },
     );
+  };
 
   if (!query.trim()) {
     showHere({ kind: "empty" });
@@ -124,7 +151,7 @@ async function runFromOrigin(origin: ExplorerOrigin, query: string) {
     showHere({
       kind: "error",
       message:
-        "The Data Explorer runs queries on a kdb connection, not the REPL. Connect to one, or choose one for this file with KX: Choose Connection.",
+        "The Data Explorer cannot run queries on the REPL. Select a kdb connection for this file with KX: Choose Connection, then run the query again.",
     });
     return;
   }
@@ -181,21 +208,324 @@ async function showInExplorer(
   source: ExplorerSource,
   path: DrillStep[],
 ): Promise<ExplorerResult | undefined> {
-  const blank = !source.query.trim();
-  const state: ExplorerState = {
-    query: source.query,
-    language: source.language,
-    connLabel: source.connLabel,
-    path,
-    result: blank ? { kind: "empty" } : { kind: "running" },
+  const kept: Kept = { trail: [] };
+  if (!source.query.trim()) {
+    const empty: ExplorerResult = { kind: "empty" };
+    openTab(source, path, kept, empty);
+    release();
+    return empty;
+  }
+  const setResult = openTab(source, path, kept);
+  const shown = await runInto(kept, source, path);
+  return settle(shown, setResult) ? shown.result : undefined;
+}
+
+// Shows the source's query, drilled down `path`, in the tab, with `result`
+// until the tab is given another: the setter for it. `kept` is what the tab
+// knows of its result kept on q, and a run it has already.
+function openTab(
+  source: ExplorerSource,
+  path: DrillStep[],
+  kept: Kept,
+  result: ExplorerResult = { kind: "running" },
+): ResultSetter {
+  const setResult = DataExplorerPanel.show(
+    ext.context.extensionUri,
+    {
+      query: source.query,
+      language: source.language,
+      connLabel: source.connLabel,
+      path,
+      result,
+      ...(kept.ran && { ran: kept.ran }),
+    },
+    tabHandlers(source, kept, () => setResult),
+  );
+  return setResult;
+}
+
+// Runs the source's query, drilled down `path`, for the tab: `kept` takes
+// where its result is kept on q and when it ran
+async function runInto(kept: Kept, source: ExplorerSource, path: DrillStep[]) {
+  const shown = await runInExplorer(source, path);
+  kept.cached = shown.cached;
+  kept.ran = shown.ran;
+  return shown;
+}
+
+// Shows what a run gave, if its tab still shows its query, and keeps track
+// of the result it left on q: held while the tab shows it, dropped at once
+// when the tab closed meanwhile. Whether it was shown.
+function settle(shown: ExplorerShown, setResult: ResultSetter) {
+  const cached = shown.cached;
+  if (setResult(shown.result, shown.ran)) {
+    if (cached) hold(cached);
+    else release();
+    return true;
+  }
+  // The entry this run left on q is no one's, unless a newer .kxda.open on
+  // the same process and tab, sent after this run's, replaces it there
+  const newer = lastOpen !== shown.opened && lastOpen;
+  if (
+    cached &&
+    !(newer && newer.conn === cached.conn && newer.tabId === cached.tabId)
+  ) {
+    dropEntry(cached.conn, cached.tabId);
+  }
+  return false;
+}
+
+// The last .kxda.open sent, which replaces the entry its tab had on q
+let lastOpen: OpenSent | undefined;
+
+interface OpenSent {
+  conn: LocalConnection;
+  tabId: string;
+}
+
+// The result kept on q for the Data Explorer tab, there being one tab: it is
+// dropped when the tab closes or keeps another, and touched while it stays,
+// so it doesn't expire while VS Code shows it
+let held: Held | undefined;
+
+interface Held {
+  conn: LocalConnection;
+  tabId: string;
+  /** Touches it, once q has said how often */
+  timer?: NodeJS.Timeout;
+}
+
+// How often a held result is touched when q can't say its time to live, and
+// at least: a third of the time to live, so one missed touch is survived
+const TOUCH_MS = 10 * 60 * 1000;
+const MIN_TOUCH_MS = 60 * 1000;
+
+function hold(cached: CachedResult) {
+  if (held?.conn === cached.conn && held.tabId === cached.tabId) return;
+  release();
+  const mine: Held = { conn: cached.conn, tabId: cached.tabId };
+  held = mine;
+  void touchOn(mine);
+}
+
+// Stops touching the held result, if any, and drops it on q unless told not
+// to
+function release(dropOnQ = true) {
+  const was = held;
+  held = undefined;
+  if (was?.timer) clearInterval(was.timer);
+  if (was && dropOnQ) dropEntry(was.conn, was.tabId);
+}
+
+function dropEntry(conn: LocalConnection, tabId: string) {
+  conn
+    .kxdaCall(kxdaDropCall(tabId))
+    .catch((error: unknown) =>
+      notify(
+        `Could not drop the Data Explorer's cached result on ${conn.connLabel}; it expires unused.`,
+        MessageKind.DEBUG,
+        { logger, params: error },
+      ),
+    );
+}
+
+// Touches the held result every third of its time to live, as q reports it
+async function touchOn(mine: Held) {
+  const { conn, tabId } = mine;
+  let every = TOUCH_MS;
+  try {
+    const ttl = Number(await conn.kxdaCall(KXDA_TTL_CALL));
+    if (ttl > 0) every = Math.max(MIN_TOUCH_MS, Math.floor(ttl / 3));
+  } catch {
+    // The default serves
+  }
+  // Released, or replaced, while q answered
+  if (held !== mine) return;
+  mine.timer = setInterval(() => {
+    conn
+      .kxdaCall(kxdaTouchCall(tabId))
+      .catch((error: unknown) =>
+        notify(
+          `Could not renew the Data Explorer's cached result on ${conn.connLabel}.`,
+          MessageKind.DEBUG,
+          { logger, params: error },
+        ),
+      );
+  }, every);
+}
+
+/**
+ * Stops touching and forgets the held result, and the last open sent,
+ * without telling q: for tests
+ */
+export function forgetHeldResult() {
+  release(false);
+  lastOpen = undefined;
+}
+
+/** What a tab knows of its result kept on q, once it is */
+interface Kept {
+  cached?: CachedResult;
+  ran?: ExplorerRun;
+  /** The breadcrumbs from the result to what the tab shows */
+  trail: KxdaCrumb[];
+}
+
+type ResultSetter = ReturnType<typeof DataExplorerPanel.show>;
+
+// How a tab acts on what it shows: with its result kept on q, by reading it;
+// without, by running the query again
+function tabHandlers(
+  source: ExplorerSource,
+  kept: Kept,
+  setter: () => ResultSetter,
+): ExplorerHandlers {
+  return {
+    drill: (path) =>
+      void (kept.cached
+        ? drillKept(source, kept, path)
+        : showInExplorer(source, path)),
+    run: (query) => void runFromBar(source, query, kept, setter),
+    page: (page) => {
+      const { cached, ran } = kept;
+      if (!cached) return;
+      void readPage(cached, page * PAGE_SIZE).then((result) =>
+        setter()(result, ran),
+      );
+    },
+    sort: (field, direction) => {
+      if (kept.cached) void sortKept(kept, field, direction, setter());
+    },
+    rerun: () => void rerunKept(source, kept),
+    closed: () => release(),
   };
-  const setResult = DataExplorerPanel.show(ext.context.extensionUri, state, {
-    drill: (next) => void showInExplorer(source, next),
-    run: (query) => void runFromBar(source, query),
-  });
-  if (blank) return state.result;
-  const result = await runInExplorer(source, path);
-  return setResult(result) ? result : undefined;
+}
+
+// Runs the query again when its kept result has gone, then takes the tab
+// back down its trail: the same sorts and drills, on the new result
+async function rerunKept(source: ExplorerSource, kept: Kept) {
+  const trail = kept.trail;
+  const path = trail.flatMap((crumb) =>
+    "drill" in crumb
+      ? [{ row: crumb.drill.row, field: crumb.drill.column }]
+      : [],
+  );
+  const next: Kept = { trail: [] };
+  const setResult = openTab(source, path, next);
+  const shown = await runInto(next, source, []);
+  if (shown.cached && trail.length) {
+    shown.result = await applyTrail(next, trail);
+    shown.cached = next.cached;
+  }
+  settle(shown, setResult);
+}
+
+// Sorts what the tab shows of its kept result, or takes the sort off, and
+// shows its first page
+async function sortKept(
+  kept: Kept,
+  field: string,
+  direction: SortDirection | undefined,
+  setResult: ResultSetter,
+) {
+  const trail = withSort(kept.trail, field, direction);
+  const result = await applyTrail(kept, trail);
+  setResult(result, kept.ran);
+}
+
+// Shows the value at the end of `path` into the tab's kept result, a step
+// down or back up, without running the query again
+async function drillKept(
+  source: ExplorerSource,
+  kept: Kept,
+  path: DrillStep[],
+) {
+  if (!isDrillPath(path)) return;
+  const next: Kept = { ...kept };
+  const setResult = openTab(source, path, next);
+  setResult(await applyTrail(next, trailTo(kept.trail, path)), next.ran);
+}
+
+/**
+ * Sets the tab's trail on q to `trail` and reads the first page of its last
+ * step. `kept` takes the trail once q has it; a failed step leaves it, and
+ * q's entry, as they were, except that a result gone from q takes it, for
+ * Run again.
+ */
+async function applyTrail(
+  kept: Kept,
+  trail: KxdaCrumb[],
+): Promise<ExplorerResult> {
+  const cached = kept.cached;
+  if (!cached) return { kind: "empty" };
+  let info: KxdaInfo | undefined;
+  try {
+    info = parseKxdaInfo(
+      await cached.conn.kxdaCall(kxdaStepsCall(cached.tabId, trail)),
+    );
+  } catch (error) {
+    const result = cacheError(cached.conn, errorMessage(error), "steps");
+    // Gone from q: Run again takes the tab down the trail asked for
+    if (result.kind === "expired") kept.trail = trail;
+    return result;
+  }
+  if (!info) {
+    return {
+      kind: "error",
+      message: "The Data Explorer's backend gave a reply it could not read.",
+    };
+  }
+  kept.trail = trail;
+  kept.cached = { ...cached, info, sort: sortOf(trail) };
+  return readPage(kept.cached, 0);
+}
+
+// The trail with its last step's sort replaced: a sort applies to the value
+// shown, after the last drill
+function withSort(
+  trail: KxdaCrumb[],
+  field: string,
+  direction: SortDirection | undefined,
+): KxdaCrumb[] {
+  const last = trail[trail.length - 1];
+  const kept = last && "sort" in last ? trail.slice(0, -1) : trail;
+  return direction ? [...kept, { sort: { column: field, direction } }] : kept;
+}
+
+// The sort of the value the trail ends at, if any
+function sortOf(trail: KxdaCrumb[]) {
+  const last = trail[trail.length - 1];
+  return last && "sort" in last
+    ? { field: last.sort.column, direction: last.sort.direction }
+    : undefined;
+}
+
+// The trail to the value at the end of `path`: the crumbs the trail shares
+// with it, each level keeping the sort it had, then the drills it doesn't
+// have yet. Going back up keeps the sort of the level gone back to.
+function trailTo(trail: KxdaCrumb[], path: DrillStep[]): KxdaCrumb[] {
+  const next: KxdaCrumb[] = [];
+  let depth = 0;
+  for (const crumb of trail) {
+    if ("drill" in crumb) {
+      const step = path[depth];
+      if (
+        !step ||
+        step.row !== crumb.drill.row ||
+        step.field !== crumb.drill.column
+      ) {
+        break;
+      }
+      depth++;
+    }
+    next.push(crumb);
+  }
+  // A drill's row is a position in its level's object, which a sort of that
+  // level doesn't move, so every level's sort can stay
+  for (const step of path.slice(depth)) {
+    next.push({ drill: { row: step.row, column: step.field } });
+  }
+  return next;
 }
 
 /**
@@ -204,12 +534,22 @@ async function showInExplorer(
  * opened. A sort of the shown table by one of its columns sorts it where it
  * is, without running anything.
  */
-async function runFromBar(source: ExplorerSource, query: string) {
+async function runFromBar(
+  source: ExplorerSource,
+  query: string,
+  kept?: Kept,
+  setter?: () => ResultSetter,
+) {
   // The tab as it is now, its result in: the bar runs only on the tab it is in
   const shown = DataExplorerPanel.snapshot()?.state;
   const sort = shown && sortOfShown(shown, query);
   if (shown && sort) {
-    await DataExplorerPanel.sort(sort.field, sort.direction, shown);
+    if (kept?.cached && setter) {
+      // Kept on q: q sorts every row it holds
+      await sortKept(kept, sort.field, sort.direction, setter());
+    } else {
+      await DataExplorerPanel.sort(sort.field, sort.direction, shown);
+    }
     return;
   }
   await showInExplorer(
@@ -260,8 +600,8 @@ export function sortOfShown(
     (c) => c.field === name && !isRowNumberColumn(c),
   );
   // Only in the order q sorted it in: a column q could not sort runs in q,
-  // which shows its error
-  if (!column?.order) return undefined;
+  // which shows its error. A table kept on q is sorted there.
+  if (!column || (!column.order && !table.page)) return undefined;
   return {
     field: column.field,
     direction: verb === "xasc" ? "ascending" : "descending",
@@ -295,21 +635,77 @@ function isRowNumberColumn(column: ExplorerColumn) {
   return column.name === "#";
 }
 
+/** What a tab shows of a query, when the query ran, and where it is kept */
+interface ExplorerShown {
+  result: ExplorerResult;
+  ran?: ExplorerRun;
+  cached?: CachedResult;
+  /** The .kxda.open that kept it */
+  opened?: OpenSent;
+}
+
+/** A tab's result kept on q by kxda, and what q said of it */
+interface CachedResult {
+  conn: LocalConnection;
+  tabId: string;
+  /** What q said of the step the tab shows */
+  info: KxdaInfo;
+  /** The sort of that step, if any */
+  sort?: { field: string; direction: SortDirection };
+}
+
 async function runInExplorer(
   source: ExplorerSource,
   path: DrillStep[],
-): Promise<ExplorerResult> {
+): Promise<ExplorerShown> {
   const connMngService = new ConnectionManagementService();
   const conn = source.run
     ? undefined
     : connMngService.retrieveConnectedConnection(source.connLabel);
   if (!source.run && !conn) {
     return {
-      kind: "error",
-      message: `Connection ${source.connLabel} is not connected.`,
+      result: {
+        kind: "error",
+        message: `Connection ${source.connLabel} is not connected.`,
+      },
     };
   }
+  // A KDB-X tab's query runs once, through the cache, and its drills read
+  // the cached result. An agent's tab keeps its own run until Phase 4.
+  const tabId = DataExplorerPanel.tabId();
+  if (
+    conn instanceof LocalConnection &&
+    tabId &&
+    !path.length &&
+    source.language === "q"
+  ) {
+    return runOnCache(conn, source, tabId);
+  }
+  const started = Date.now();
+  const result = await runAgain(source, path, conn, connMngService);
+  // Timed here, since Insights doesn't say how long a query took
+  if (conn instanceof InsightsConnection && result.kind !== "error") {
+    const at = Date.now();
+    return {
+      result,
+      ran: { ms: at - started, at, cached: false, note: INSIGHTS_NOTE },
+    };
+  }
+  return { result };
+}
 
+// The status line of an Insights tab, whose result isn't kept: its rows are
+// all in the tab, so sorting and paging don't run the query, but drilling does
+const INSIGHTS_NOTE = "not cached on Insights: each drill runs the query again";
+
+// Runs the source's query, drilled down `path`, as an ordinary query: an
+// agent's tab, Insights, and drills
+async function runAgain(
+  source: ExplorerSource,
+  path: DrillStep[],
+  conn: ReturnType<ConnectionManagementService["retrieveConnectedConnection"]>,
+  connMngService: ConnectionManagementService,
+): Promise<ExplorerResult> {
   try {
     const code = path.length ? drillCode(source.query, path) : source.query;
     if (code === undefined) {
@@ -349,8 +745,170 @@ async function runInExplorer(
     );
     return {
       kind: "error",
-      message: error instanceof Error ? error.message : `${error}`,
+      message: errorMessage(error),
     };
+  }
+}
+
+/**
+ * Runs the source's query once with .kxda.open, keeping its result on q for
+ * tab `tabId`, and shows its first page. Loads kxda first if this connection
+ * hasn't yet; a failure to load it is what the tab shows.
+ */
+async function runOnCache(
+  conn: LocalConnection,
+  source: ExplorerSource,
+  tabId: string,
+): Promise<ExplorerShown> {
+  try {
+    // Set when this run loads kxda: a .kxda it finds, and that then fails a
+    // call, is a different one from this extension's
+    const loading = !conn.hasKxda();
+    // Writing kxda to the process's host needs leave: the setting, or the
+    // user's answer for this connection
+    const loaded = await conn.ensureKxda((path) =>
+      mayWriteBackend(conn.connLabel, path),
+    );
+    const found = loading ? loaded : undefined;
+    // Set as it is sent: q runs a process's calls in the order they come
+    const sent: OpenSent = { conn, tabId };
+    lastOpen = sent;
+    const opened = await conn.kxdaOpen(
+      tabId,
+      sanitizeQuery(source.query),
+      source.context,
+    );
+    if (typeof opened === "string") {
+      return { result: cacheError(conn, opened, "open", found) };
+    }
+    const at = Date.now();
+    const cached = { conn, tabId, info: opened };
+    return {
+      result: await readPage(cached, 0, found),
+      ran: { ms: opened.runtime ?? 0, at, cached: true },
+      cached,
+      opened: sent,
+    };
+  } catch (error) {
+    notify(
+      `Running the Data Explorer query on ${source.connLabel} failed.`,
+      MessageKind.DEBUG,
+      { logger, params: error },
+    );
+    return {
+      result: {
+        kind: "error",
+        message: errorMessage(error),
+      },
+    };
+  }
+}
+
+/**
+ * The page of a cached result that starts at row `offset`, as the tab shows
+ * it. A string is one value, so it is read whole instead. `found` is the
+ * .kxda this run's load found, for explaining a failed call.
+ */
+async function readPage(
+  cached: CachedResult,
+  offset: number,
+  found?: KxdaLoaded,
+): Promise<ExplorerResult> {
+  const { conn, tabId, info } = cached;
+  const whole = info.kind === "list" && Math.abs(info.columns[0]?.type) === 10;
+  // The .kxda function being called, for explaining its failure
+  let fn = whole ? "cache" : "page";
+  try {
+    const page = await conn.kxdaRead(
+      whole
+        ? kxdaCacheCall(tabId, info.step)
+        : kxdaPageCall(tabId, info.step, offset, PAGE_SIZE),
+    );
+    if (isErrorResult(page)) {
+      return cacheError(conn, page, fn, found);
+    }
+    const result = toExplorerResult(page, false, "0", false);
+    if (result.kind === "table") {
+      // A sorted or drilled step's rows aren't in order of the object: q
+      // says where each one is
+      fn = "rowIds";
+      const rowIds = info.step
+        ? toRowIds(
+            await conn.kxdaCall(
+              kxdaRowIdsCall(
+                tabId,
+                info.step,
+                offset,
+                result.table.rows.length,
+              ),
+            ),
+          )
+        : result.table.rows.map((_, at) => offset + at);
+      applyInfo(result.table, info, offset, rowIds);
+      if (cached.sort) result.table.page!.sort = cached.sort;
+    }
+    return result;
+  } catch (error) {
+    return cacheError(conn, errorMessage(error), fn, found);
+  }
+}
+
+// .kxda.rowIds's reply as row positions; a single row comes back as an atom
+function toRowIds(reply: unknown): number[] {
+  const ids = Array.isArray(reply) ? reply : [reply];
+  return ids.map(Number);
+}
+
+// An error from calling .kxda's `fn` as the tab shows it. A .kxda that is missing,
+// or lacks the function called, is explained, and loaded again next time.
+function cacheError(
+  conn: LocalConnection,
+  error: string,
+  fn: string,
+  found?: KxdaLoaded,
+): ExplorerResult {
+  const message = error.startsWith(queryConstants.error)
+    ? error.slice(queryConstants.error.length)
+    : error;
+  if (isKxdaNotLoaded(message, fn)) {
+    conn.forgetKxda();
+    return { kind: "error", message: explainKxdaNotLoaded(message, fn, found) };
+  }
+  if (isKxdaMiss(message)) {
+    return {
+      kind: "expired",
+      message: `The cached result for this query is no longer available on ${conn.connLabel}. It either expired after going unused, or was removed because the cache exceeded its memory or result limit. Run the query again to reload it.`,
+    };
+  }
+  return { kind: "error", message: error };
+}
+
+// Puts what q knows of the whole result on the page shown of it: where the
+// page starts in it and how many rows it has, the row count before any cut,
+// whether it was cut, and its columns' attributes, which a page of rows
+// loses. The `#` column gives each row's position in the result.
+function applyInfo(
+  table: ExplorerTable,
+  info: KxdaInfo,
+  offset: number,
+  rowIds: number[],
+) {
+  table.page = { offset, count: info.count, rowIds };
+  table.total = info.total;
+  table.truncated = info.cut;
+  const numbers = table.columns.find(isRowNumberColumn);
+  if (numbers) {
+    table.rows.forEach((row, at) => (row[numbers.field] = `${rowIds[at]}`));
+  }
+  for (const column of table.columns) {
+    const letter = info.columns.find((c) => c.name === column.field)?.attribute;
+    const attribute = ATTRIBUTES[letter ?? ""];
+    if (!letter || !attribute) continue;
+    column.attribute = attribute;
+    // The header shows it after the type, as the KDB Results view does
+    if (column.type && !column.type.endsWith(`(${letter})`)) {
+      column.type = `${column.type} (${letter})`;
+    }
   }
 }
 
@@ -393,6 +951,19 @@ export function drillCode(
 // A q string literal holding `text`
 function qString(text: string) {
   return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Forgets every connection's answer to whether the Data Explorer may write
+ * its backend to the q process's host, so each is asked again.
+ */
+export async function resetBackendPermissions() {
+  await removeAllBackendAccess();
+  notify(
+    "The Data Explorer will ask again before loading its backend on any connection.",
+    MessageKind.INFO,
+    { logger },
+  );
 }
 
 /** Context menu: drills into the right-clicked cell's nested value. */

@@ -21,7 +21,7 @@ import {
   ExplorerState,
   ExplorerViewState,
 } from "../../../src/models/dataExplorer";
-import { DataExplorerPanel, titleFor } from "../../../src/panels/dataExplorer";
+import { DataExplorerPanel } from "../../../src/panels/dataExplorer";
 
 const extensionUri = vscode.Uri.file("/ext");
 
@@ -115,36 +115,107 @@ describe("DataExplorerPanel", () => {
     return { fake, setResult };
   }
 
-  describe("titleFor", () => {
-    it("names the tab after the query's first line", () => {
-      assert.strictEqual(titleFor("  til 3\nnext"), "Data Explorer: til 3");
+  describe("page", () => {
+    it("asks the handler for the page the webview wants", () => {
+      const page = sinon.stub();
+      const { fake } = openReady(state(), { page });
+      fake.receive({ command: "page", page: 3 });
+      sinon.assert.calledOnceWithExactly(page, 3);
     });
 
-    it("cuts a long first line", () => {
-      const title = titleFor("x".repeat(40));
-      assert.strictEqual(title, `Data Explorer: ${"x".repeat(29)}…`);
+    it("ignores a page that isn't a row of pages", () => {
+      const page = sinon.stub();
+      const { fake } = openReady(state(), { page });
+      for (const bad of [-1, 1.5, "2", undefined]) {
+        fake.receive({ command: "page", page: bad });
+      }
+      sinon.assert.notCalled(page);
+    });
+  });
+
+  describe("sort", () => {
+    it("asks the handler to sort a kept result, or take the sort off", () => {
+      const sort = sinon.stub();
+      const { fake } = openReady(state(), { sort });
+      fake.receive({ command: "sort", field: "a", direction: "descending" });
+      fake.receive({ command: "sort", field: "a" });
+      sinon.assert.calledWith(sort.firstCall, "a", "descending");
+      sinon.assert.calledWith(sort.secondCall, "a", undefined);
     });
 
-    it("keeps a first line of 30 characters whole", () => {
-      assert.strictEqual(
-        titleFor("y".repeat(30)),
-        `Data Explorer: ${"y".repeat(30)}`,
-      );
+    it("ignores a sort that isn't a column and a direction", () => {
+      const sort = sinon.stub();
+      const { fake } = openReady(state(), { sort });
+      fake.receive({ command: "sort", field: 1, direction: "ascending" });
+      fake.receive({ command: "sort", field: "a", direction: "up" });
+      sinon.assert.notCalled(sort);
+    });
+  });
+
+  describe("rerun and closed", () => {
+    it("asks the handler to run the query again", () => {
+      const rerun = sinon.stub();
+      const { fake } = openReady(state(), { rerun });
+      fake.receive({ command: "rerun" });
+      sinon.assert.calledOnce(rerun);
     });
 
-    it("names a blank query's tab plainly", () => {
-      assert.strictEqual(titleFor(""), "Data Explorer");
-      assert.strictEqual(titleFor(" \n "), "Data Explorer");
+    it("tells the last handlers when the tab closes", () => {
+      const first = sinon.stub();
+      const last = sinon.stub();
+      const { fake } = openReady(state(), { closed: first });
+      DataExplorerPanel.show(extensionUri, state({ query: "u" }), {
+        closed: last,
+      });
+      fake.dispose();
+      sinon.assert.notCalled(first);
+      sinon.assert.calledOnce(last);
+    });
+  });
+
+  describe("tabId", () => {
+    const GUID =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    it("is undefined with no tab open", () => {
+      assert.strictEqual(DataExplorerPanel.tabId(), undefined);
+    });
+
+    it("is a GUID, kept by the tab for every query it shows", () => {
+      openReady();
+      const id = DataExplorerPanel.tabId();
+      assert.match(`${id}`, GUID);
+      DataExplorerPanel.show(extensionUri, state({ query: "u" }));
+      assert.strictEqual(DataExplorerPanel.tabId(), id);
+    });
+
+    it("is new for a new tab, and gone when the tab closes", () => {
+      const { fake } = openReady();
+      const first = DataExplorerPanel.tabId();
+      fake.dispose();
+      assert.strictEqual(DataExplorerPanel.tabId(), undefined);
+      openReady();
+      assert.notStrictEqual(DataExplorerPanel.tabId(), first);
     });
   });
 
   describe("show", () => {
+    it("sends when the query ran with its result", () => {
+      const { fake, setResult } = openReady();
+      const ran = { ms: 12, at: 1765367220000, cached: true };
+      assert.strictEqual(setResult({ kind: "text", text: "1" }, ran), true);
+      assert.deepStrictEqual(
+        fake.posted[fake.posted.length - 1].state.ran,
+        ran,
+      );
+    });
+
     it("opens one tab beside the editor, keeping the editor's focus", () => {
       DataExplorerPanel.show(extensionUri, state());
       sinon.assert.calledOnce(create);
       const [viewType, title, options, webviewOptions] = create.firstCall.args;
       assert.strictEqual(viewType, "kdb.dataExplorer");
-      assert.strictEqual(title, "Data Explorer: t");
+      assert.strictEqual(title, "Data Explorer");
       assert.deepStrictEqual(options, {
         viewColumn: vscode.ViewColumn.Beside,
         preserveFocus: true,
@@ -186,7 +257,9 @@ describe("DataExplorerPanel", () => {
       DataExplorerPanel.show(extensionUri, next);
       sinon.assert.calledOnce(create);
       sinon.assert.calledWith(fake.panel.reveal, undefined, true);
-      assert.strictEqual(fake.panel.title, "Data Explorer: select from trade");
+      // Opened as Data Explorer, and not renamed after the query
+      sinon.assert.calledWith(create, sinon.match.any, "Data Explorer");
+      assert.strictEqual(fake.panel.title, "");
       assert.deepStrictEqual(fake.posted.at(-1), {
         command: "state",
         state: next,
@@ -358,7 +431,7 @@ describe("DataExplorerPanel", () => {
       });
       sinon.assert.calledWith(fake.panel.reveal, undefined, true);
       fake.receive({ command: "view", view: VIEW });
-      assert.deepStrictEqual(await sorted, VIEW);
+      assert.deepStrictEqual(await sorted, { state: shown, view: VIEW });
     });
 
     it("is undefined when the tab shows another query", async () => {
