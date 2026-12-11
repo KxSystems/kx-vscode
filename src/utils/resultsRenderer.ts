@@ -12,8 +12,10 @@
  */
 
 import { ext } from "../extensionVariables";
+import { formatColumnHeader } from "./columnHeader";
 import { isBaseVersionGreaterOrEqual } from "./core";
 import { decodeQUTF } from "./decode";
+import { quoteField } from "./delimited";
 import { StructuredTextResults } from "../models/queryResult";
 
 export function convertToGrid(
@@ -146,7 +148,10 @@ export function updatedExtractColumnDefs(results: StructuredTextResults) {
     const type = column.attributes
       ? `${column.type} (${column.attributes})`
       : column.type;
-    const headerName = column.type ? `${sanitizedKey} [${type}]` : sanitizedKey;
+    const headerName = formatColumnHeader(
+      sanitizedKey,
+      column.type ? type : undefined,
+    );
 
     return {
       field: column.name,
@@ -203,7 +208,7 @@ export function generateCoumnDefs(results: any, isInsights: boolean): any {
       return Object.keys(results.meta).map((key: string) => {
         const sanitizedKey = sanitizeString(key);
         const type = results.meta[key];
-        const headerName = type ? `${sanitizedKey} [${type}]` : sanitizedKey;
+        const headerName = formatColumnHeader(sanitizedKey, type);
         const cellDataType = kdbToAgGridCellType(type);
         return {
           field: sanitizedKey,
@@ -215,7 +220,7 @@ export function generateCoumnDefs(results: any, isInsights: boolean): any {
       return Object.keys(results.rows[0]).map((key: string) => {
         const sanitizedKey = sanitizeString(key);
         const type = results.meta[key];
-        const headerName = type ? `${sanitizedKey} [${type}]` : sanitizedKey;
+        const headerName = formatColumnHeader(sanitizedKey, type);
         const cellDataType =
           type != undefined ? kdbToAgGridCellType(type) : undefined;
         return {
@@ -299,6 +304,5 @@ function unquote(text: string) {
 }
 
 function normalize(obj: any) {
-  const o = unquote(`${obj}`);
-  return /[",\r\n]/s.test(o) ? `"${o.replace(/"/gs, '""')}"` : o;
+  return quoteField(unquote(`${obj}`), ",");
 }

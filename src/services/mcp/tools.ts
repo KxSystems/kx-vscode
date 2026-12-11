@@ -16,6 +16,7 @@ import { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { workspace } from "vscode";
 import { z } from "zod";
 
+import { compact, CompactValue } from "./compact";
 import { isMcpAllowed, isMcpEnabled } from "./mcpAccess";
 import {
   explainProcessStop,
@@ -23,8 +24,23 @@ import {
   TIMEOUT_GRACE_MS,
 } from "./qTimeout";
 import { LocalConnection } from "../../classes/localConnection";
+import {
+  AgentRun,
+  AgentShown,
+  AgentTab,
+  agentTab,
+  showAgentQuery,
+  updateAgentTab,
+} from "../../commands/dataExplorerCommand";
 import { ext } from "../../extensionVariables";
+import {
+  EXPLORER_PAGE_SIZE,
+  ExplorerResult,
+  ExplorerState,
+  ExplorerViewState,
+} from "../../models/dataExplorer";
 import { isErrorResult, queryConstants } from "../../models/queryResult";
+import { DataExplorerPanel } from "../../panels/dataExplorer";
 import { MessageKind, notify } from "../../utils/notifications";
 import { sanitizeQuery } from "../../utils/queryUtils";
 import { InsightsNode } from "../kdbTreeProvider";
@@ -218,6 +234,455 @@ async function runQ(
   return outcome(text(capOutput(output)), "succeeded");
 }
 
+// Opens the q's result in the Data Explorer. The agent is told what the table
+// holds (rows, columns and their types), not its values: the user sees them,
+// and run_q reads them. Each run, the first and any drill the user makes into
+// it, is checked and timed as run_q is.
+// An agent's way to its connection for the Data Explorer: checked again
+// through MCP each time, and bounded by the query timeout
+function agentFor(connectionName: string): AgentRun {
+  return {
+    connection: () => {
+      const again = resolveForMcp(connectionName);
+      if (again.kind === "refused") throw new Error(again.message);
+      return again.connection;
+    },
+    bound: async (run) => {
+      const seconds = queryTimeoutSeconds();
+      try {
+        return await withTimeout(run, seconds);
+      } catch (error) {
+        if (error instanceof QueryTimeout) {
+          warnTimedOut(connectionName, seconds);
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+async function showInDataExplorer(
+  connectionName: string,
+  code: string,
+  workspaceLabel: string,
+): Promise<CallToolResult> {
+  const started = Date.now();
+  const outcome = (result: CallToolResult, summary: string) => {
+    log(
+      `show_in_data_explorer on '${connectionName}' ${summary} in ${Date.now() - started}ms (${code.length} characters)`,
+    );
+    return result;
+  };
+
+  const resolution = resolveForMcp(connectionName);
+  if (resolution.kind === "refused") {
+    return outcome(text(resolution.message, true), "refused");
+  }
+
+  const agent = agentFor(connectionName);
+  const shown = await showAgentQuery(connectionName, code, agent);
+  if (!shown) {
+    return outcome(
+      text(
+        "Another query replaced this one in the Data Explorer before it finished, so the tab doesn't show its result.",
+        true,
+      ),
+      "was replaced",
+    );
+  }
+  const { result, ran, id } = shown;
+  if (result.kind === "error" || result.kind === "expired") {
+    return outcome(text(capOutput(result.message), true), "returned an error");
+  }
+  return outcome(
+    text(
+      capOutput(
+        compact({
+          window: workspaceLabel,
+          id,
+          runtime_ms: ran?.ms,
+          ...openedFields(result),
+          note: "The user sees the values in the Data Explorer; this summary leaves them out. Use run_q to read values. To sort the table the user sees, call update_data_explorer with this id and a sort: don't run the query again sorted.",
+        }),
+      ),
+    ),
+    "succeeded",
+  );
+}
+
+// What an agent is told of a result it opened: its size, page and columns,
+// never its values
+function openedFields(result: ExplorerResult): Record<string, CompactValue> {
+  if (result.kind !== "table") {
+    return result.kind === "text"
+      ? { kind: "text", value: result.text }
+      : { kind: result.kind };
+  }
+  const { table } = result;
+  return {
+    kind: "table",
+    count: table.total,
+    paging: {
+      size: EXPLORER_PAGE_SIZE,
+      current: Math.floor((table.page?.offset ?? 0) / EXPLORER_PAGE_SIZE),
+    },
+    truncated: table.truncated || undefined,
+    columns: table.columns.map((column) => ({
+      name: column.name,
+      type: column.type,
+      attribute: column.attribute,
+      key: column.isKey || undefined,
+      nested: column.drillable || undefined,
+    })),
+    warnings: table.warnings.length ? table.warnings : undefined,
+  };
+}
+
+// The Data Explorer tab, if it is open and shows a query on a connection that
+// is allowed for MCP. A query the user ran on another connection is not the
+// agent's to read or change.
+function explorerRefused(message: string) {
+  return { kind: "refused" as const, message };
+}
+
+function explorerForMcp():
+  | { kind: "ok"; state: ExplorerState; view?: ExplorerViewState }
+  | { kind: "refused"; message: string } {
+  if (!isMcpEnabled()) {
+    return explorerRefused(
+      "MCP access is turned off in the kdb extension settings.",
+    );
+  }
+  const snapshot = DataExplorerPanel.snapshot();
+  if (!snapshot) {
+    return explorerRefused(
+      "No Data Explorer tab is open. Use show_in_data_explorer to open one.",
+    );
+  }
+  const label = snapshot.state.connLabel;
+  if (!label || !isMcpAllowed(label) || sharesLabelWithInsights(label)) {
+    return explorerRefused(
+      "The Data Explorer is showing a query on a connection that isn't allowed for MCP.",
+    );
+  }
+  return { kind: "ok", ...snapshot };
+}
+
+// A tab's id as a q GUID, as .kxda takes it
+function qId(id: string) {
+  return `"G"$"${id}"`;
+}
+
+// What the user is looking at, by column name: the settings, and in place of
+// the data, q expressions for it on the kept entry. The selected cells come
+// with their values: what the user points at is theirs to ask about.
+function describeExplorer(
+  state: ExplorerState,
+  view: ExplorerViewState | undefined,
+  tab: AgentTab | undefined,
+): Record<string, CompactValue> {
+  const table = state.result.kind === "table" ? state.result.table : undefined;
+  const nameOf = (field: string) =>
+    table?.columns.find((column) => column.field === field)?.name ?? field;
+  // A selected cell's row is its position in the result; a table kept on q
+  // holds one page of it, which says where each of its rows is
+  const valueAt = (row: number, field: string) =>
+    table?.rows[table.page ? table.page.rowIds.indexOf(row) : row]?.[field];
+  const offset = table?.page?.offset ?? 0;
+  const current = view?.page ?? Math.floor(offset / EXPLORER_PAGE_SIZE);
+  const rowCount = table?.page?.count ?? table?.rows.length ?? 0;
+  const sort = tab?.sort ?? view?.sort;
+  const opened = openedFields(state.result);
+  delete opened.paging;
+  return {
+    id: tab?.id,
+    connection: state.connLabel,
+    query: state.query,
+    runtime_ms: state.ran?.ms,
+    created: state.ran ? new Date(state.ran.at).toISOString() : undefined,
+    cached: state.ran?.cached,
+    path: state.path.length
+      ? state.path.map((step) => ({
+          row: step.row,
+          column: nameOf(step.field),
+        }))
+      : undefined,
+    sort: sort
+      ? { column: nameOf(sort.field), direction: sort.direction }
+      : "none",
+    paging: table && {
+      size: EXPLORER_PAGE_SIZE,
+      current,
+      pages:
+        view?.pages ?? Math.max(1, Math.ceil(rowCount / EXPLORER_PAGE_SIZE)),
+    },
+    ...opened,
+    data: tab && `.kxda.cache[${qId(tab.id)};${tab.step}]`,
+    rows:
+      tab &&
+      `.kxda.page[${qId(tab.id)};${tab.step};${current * EXPLORER_PAGE_SIZE};${EXPLORER_PAGE_SIZE}]`,
+    focusedRow: view?.selected[0]?.row,
+    selectedCells: view?.selectedCount || undefined,
+    selected: view?.selected.length
+      ? view.selected.map((cell) => ({
+          row: cell.row,
+          column: nameOf(cell.field),
+          value: valueAt(cell.row, cell.field),
+        }))
+      : undefined,
+    fittedColumns:
+      view?.fitted === "all"
+        ? "all"
+        : view?.fitted.length
+          ? view.fitted.map((field) => nameOf(field))
+          : undefined,
+  };
+}
+
+function dataExplorerState(id: string | undefined): CallToolResult {
+  const explorer = explorerForMcp();
+  if (explorer.kind === "refused") {
+    log("get_data_explorer_state refused");
+    return text(explorer.message, true);
+  }
+  if (!tabFor(id)) {
+    log("get_data_explorer_state refused: no such tab");
+    return text(noSuchTab(id), true);
+  }
+  log("get_data_explorer_state succeeded");
+  return text(
+    capOutput(
+      compact(describeExplorer(explorer.state, explorer.view, agentTab())),
+    ),
+  );
+}
+
+function noSuchTab(id: string | undefined) {
+  return `No Data Explorer tab has id '${id}': it was closed or replaced. Use "focused" for the open tab, or show_in_data_explorer to open one.`;
+}
+
+// The tab an update names: "focused", or its id, which is the open tab's
+// while there is one tab
+function tabFor(id: string | undefined): string | undefined {
+  const open = DataExplorerPanel.tabId();
+  return !id || id === "focused" || id === open ? open : undefined;
+}
+
+/** An agent's update, by column name */
+interface UpdateRequest {
+  id?: string;
+  query?: string;
+  sort?: { column: string; direction: "ascending" | "descending" | "none" };
+  drill?: { row: number; column: string };
+  back?: number;
+  page?: number;
+}
+
+async function updateDataExplorer(
+  request: UpdateRequest,
+): Promise<CallToolResult> {
+  const started = Date.now();
+  const explorer = explorerForMcp();
+  if (explorer.kind === "refused") {
+    log("update_data_explorer refused");
+    return text(explorer.message, true);
+  }
+  const tabId = tabFor(request.id);
+  if (!tabId) {
+    log("update_data_explorer refused: no such tab");
+    return text(noSuchTab(request.id), true);
+  }
+  const { state } = explorer;
+  const { query, sort, drill, back, page } = request;
+  const table = state.result.kind === "table" ? state.result.table : undefined;
+  // A column named, by its name or field, in the table shown now
+  const columnFor = (name: string) =>
+    table?.columns.find((c) => c.name === name) ??
+    table?.columns.find((c) => c.field === name);
+  const noColumn = (name: string) =>
+    text(
+      table
+        ? `The table has no column '${name}'. Its columns are: ${table.columns.map((c) => c.name).join(", ")}.`
+        : "The Data Explorer isn't showing a table.",
+      true,
+    );
+  // A drill names a column of the table shown now, unless a new query or
+  // going back comes first; a sort, of what the drill then shows. Those
+  // are left for q to check.
+  const drillHere = drill && query === undefined && !back;
+  const drillColumn = drill && columnFor(drill.column);
+  if (drillHere && !drillColumn) return noColumn(drill.column);
+  const sortHere = sort && query === undefined && !back && !drill;
+  const sortColumn = sort && columnFor(sort.column);
+  if (sortHere && !sortColumn) return noColumn(sort.column);
+
+  const seconds = queryTimeoutSeconds();
+  // A tab whose result isn't kept on q holds it whole, and can only be
+  // sorted, in the webview, as a header click does
+  if (!agentTab()) {
+    if (!sort || !sortColumn || query !== undefined || drill || back || page) {
+      return text(
+        "The Data Explorer tab doesn't keep its result in q, so it can only be sorted. Call show_in_data_explorer to open the query again.",
+        true,
+      );
+    }
+    return sortInWebview(
+      state,
+      sortColumn.field,
+      sort.direction,
+      tabId,
+      started,
+      seconds,
+    );
+  }
+
+  let shown: AgentShown | undefined;
+  try {
+    shown = await withTimeout(
+      updateAgentTab(
+        {
+          query,
+          back,
+          drill: drill && {
+            row: drill.row,
+            field: drillColumn?.field ?? drill.column,
+          },
+          sort: sort && {
+            field: sortColumn?.field ?? sort.column,
+            direction: sort.direction === "none" ? undefined : sort.direction,
+          },
+          page,
+        },
+        agentFor(state.connLabel ?? ""),
+      ),
+      seconds,
+    );
+  } catch (error) {
+    if (!(error instanceof QueryTimeout)) throw error;
+    log("update_data_explorer timed out");
+    return text(
+      `The Data Explorer's update runs in q, which hasn't answered within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds), plus a ${TIMEOUT_GRACE_MS / 1000}-second grace. It may still finish: call get_data_explorer_state to see what the tab shows.`,
+      true,
+    );
+  }
+  if (!shown) {
+    log("update_data_explorer got no answer");
+    return text(
+      "The Data Explorer didn't change: it now shows another query, or was closed. Call get_data_explorer_state and try again.",
+      true,
+    );
+  }
+  const { result } = shown;
+  if (result.kind === "error" || result.kind === "expired") {
+    log("update_data_explorer returned an error");
+    return text(capOutput(result.message), true);
+  }
+  log("update_data_explorer succeeded");
+  return text(capOutput(compact(updatedFields(shown, page ?? 0, started))));
+}
+
+// What an agent is told after an update: the tab as it now is, no values
+function updatedFields(
+  shown: AgentShown,
+  page: number,
+  started: number,
+): Record<string, CompactValue> {
+  const tab = agentTab();
+  const table = shown.result.kind === "table" ? shown.result.table : undefined;
+  const nameOf = (field: string) =>
+    table?.columns.find((c) => c.field === field)?.name ?? field;
+  const fields = openedFields(shown.result);
+  if (typeof fields.paging === "object") {
+    fields.paging = { size: EXPLORER_PAGE_SIZE, current: page };
+  }
+  return {
+    id: shown.id,
+    runtime_ms: Date.now() - started,
+    path: tab?.path.length
+      ? tab.path.map((step) => ({ row: step.row, column: step.field }))
+      : undefined,
+    sort: tab?.sort
+      ? { column: nameOf(tab.sort.field), direction: tab.sort.direction }
+      : "none",
+    ...fields,
+  };
+}
+
+// Sorts a table the tab holds whole, in the webview, as a header click does
+async function sortInWebview(
+  state: ExplorerState,
+  field: string,
+  direction: "ascending" | "descending" | "none",
+  tabId: string,
+  started: number,
+  seconds: number,
+): Promise<CallToolResult> {
+  let sorted: Awaited<ReturnType<typeof DataExplorerPanel.sort>>;
+  try {
+    sorted = await withTimeout(
+      DataExplorerPanel.sort(
+        field,
+        direction === "none" ? undefined : direction,
+        state,
+      ),
+      seconds,
+    );
+  } catch (error) {
+    if (!(error instanceof QueryTimeout)) throw error;
+    log("update_data_explorer timed out");
+    return text(
+      `The Data Explorer hasn't sorted within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds), plus a ${TIMEOUT_GRACE_MS / 1000}-second grace. Call get_data_explorer_state to see what the tab shows.`,
+      true,
+    );
+  }
+  if (!sorted) {
+    log("update_data_explorer got no answer");
+    return text(
+      "The Data Explorer didn't sort: it didn't respond, or it now shows another query. Call get_data_explorer_state and try again.",
+      true,
+    );
+  }
+  log("update_data_explorer succeeded");
+  const { view } = sorted;
+  const table =
+    sorted.state.result.kind === "table"
+      ? sorted.state.result.table
+      : undefined;
+  const nameOf = (f: string) =>
+    table?.columns.find((c) => c.field === f)?.name ?? f;
+  const fields = openedFields(sorted.state.result);
+  if (typeof fields.paging === "object") {
+    fields.paging = { size: EXPLORER_PAGE_SIZE, current: view.page };
+  }
+  return text(
+    capOutput(
+      compact({
+        id: tabId,
+        runtime_ms: Date.now() - started,
+        sort: view.sort
+          ? { column: nameOf(view.sort.field), direction: view.sort.direction }
+          : "none",
+        ...fields,
+      }),
+    ),
+  );
+}
+
+const SHOW_IN_DATA_EXPLORER_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and show the result to the user as a table in the kdb extension's Data Explorer tab.
+
+Use this when the user wants to see data, such as a table. It returns a summary of what is shown (row count, column names and types), not the values: use run_q to read values. The code runs in that process, so it can change its data and files. Call list_connections first to find the process names.`;
+
+const TAB_ID_DESCRIPTION =
+  'The tab: "focused" (the default) for the open tab, or the id show_in_data_explorer returned';
+
+const GET_DATA_EXPLORER_STATE_DESCRIPTION = `Report what the user sees in a tab of the kdb extension's Data Explorer: the query and connection, when it ran, the drill path, the sort, the page, the columns, and the cells the user has selected, with their values (up to 100; focusedRow is the first one's row). The data itself isn't sent: data is a q expression for the whole value shown, kept in q, and rows one for the page the user sees. Run either with run_q to read values. Use this to find out what the user is looking at or pointing to. To sort, drill into or page the table, call update_data_explorer.`;
+
+const UPDATE_DATA_EXPLORER_DESCRIPTION = `Change what a tab of the kdb extension's Data Explorer shows, leaving everything not named as it is: run a new query in it, go back up the drill path, drill into a cell, sort, or show another page.
+
+Call this whenever the user asks to sort, order or rank the table in the Data Explorer, or one you opened with show_in_data_explorer, by a column (descending, ascending, or none to take the sort off), as clicking the column header does. Don't run the query again with xasc, xdesc, iasc or idesc, or call show_in_data_explorer again, to sort it: the result is kept in q and sorted there, so the query doesn't run again, and the data in q isn't changed. Drilling, going back and paging read the kept result too.
+
+Changes apply in this order: query, back, drill, sort, page. Returns the tab's id, how long the update took, the drill path, the sort, the row count, the page and the columns, not the values.`;
+
 const RUN_Q_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and return the result as console text, or the q error.
 
 The code runs in that process, so it can change its data and files.
@@ -260,5 +725,93 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
       annotations: { openWorldHint: false },
     },
     async ({ connection, code }) => runQ(connection, code),
+  );
+
+  server.registerTool(
+    "show_in_data_explorer",
+    {
+      description: SHOW_IN_DATA_EXPLORER_DESCRIPTION,
+      inputSchema: {
+        connection: z
+          .string()
+          .describe("The exact connection name from list_connections"),
+        code: z.string().describe("The q code whose result to show"),
+      },
+      annotations: { openWorldHint: false },
+    },
+    async ({ connection, code }) =>
+      showInDataExplorer(connection, code, workspaceLabel),
+  );
+
+  server.registerTool(
+    "get_data_explorer_state",
+    {
+      description: GET_DATA_EXPLORER_STATE_DESCRIPTION,
+      inputSchema: {
+        id: z.string().optional().describe(TAB_ID_DESCRIPTION),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ id }) => dataExplorerState(id),
+  );
+
+  server.registerTool(
+    "update_data_explorer",
+    {
+      description: UPDATE_DATA_EXPLORER_DESCRIPTION,
+      inputSchema: {
+        id: z.string().optional().describe(TAB_ID_DESCRIPTION),
+        query: z
+          .string()
+          .optional()
+          .describe(
+            "New q to run in the tab, on its connection, in place of its query. The other fields then apply to its result.",
+          ),
+        back: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Levels to go back up the drill path, before any drill"),
+        drill: z
+          .object({
+            row: z
+              .number()
+              .int()
+              .min(0)
+              .describe(
+                "The row's position in the value shown, as the # column shows it",
+              ),
+            column: z.string().describe("The column's name"),
+          })
+          .optional()
+          .describe(
+            "Drills into a cell, adding a step to the drill path, as clicking a nested value does",
+          ),
+        sort: z
+          .object({
+            column: z
+              .string()
+              .describe(
+                "The column's name, as show_in_data_explorer or get_data_explorer_state lists it",
+              ),
+            direction: z
+              .enum(["ascending", "descending", "none"])
+              .describe("The order to sort in, or none to take the sort off"),
+          })
+          .optional()
+          .describe("Sorts the value shown by one column, replacing any sort"),
+        page: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe(
+            "The page to show, from 0; the first page after any other change",
+          ),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    async (request) => updateDataExplorer(request),
   );
 }

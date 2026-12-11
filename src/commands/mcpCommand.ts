@@ -95,7 +95,7 @@ async function confirmFirstAllow(label: string): Promise<boolean> {
     {
       modal: true,
       detail:
-        "AI agents such as Copilot, Codex and Claude Code, in VS Code or a terminal, will be able to run q on this connection through the kdb extension's MCP server, while it's connected in this window. The q they run can change data, write files and run system commands on that process.\n\nYour agent will also ask you to approve the server, and to approve each query unless you set it to always allow them. You can remove access at any time.\n\nDon't type passwords or other credentials into the agent's chat, and don't have it write them into q. What the agent runs and gets back stays in its chat history. The extension doesn't log the q text.",
+        "AI agents in VS Code or a terminal, such as Copilot, Codex and Claude Code, will be able to run q on this connection through the kdb extension's MCP server while it is connected in this window. This includes q that modifies data, writes files or runs system commands on the process. Agents can also read and use the Data Explorer on this connection, including tabs you opened.\n\nEach query requires your approval in the agent unless you choose to allow all queries. Do not enter passwords or other credentials in the agent's chat, as the agent retains a history of the queries it runs and their results.\n\nAccess can be removed at any time.",
     },
     allow,
   );

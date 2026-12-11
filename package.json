@@ -182,6 +182,22 @@
           "description": "Default for whether a KX notebook cell output shows the first or the last rows of a table; each notebook can set its own",
           "scope": "machine-overridable"
         },
+        "kdb.dataExplorer.loadBackend": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "always",
+            "never"
+          ],
+          "enumDescriptions": [
+            "Ask once for each connection before installing the Data Explorer's backend on the q process's host; the answer is saved",
+            "Install, update and load it without asking",
+            "Never write it: the Data Explorer only uses a kxda already loaded on the process, or installed on its module search path"
+          ],
+          "default": "ask",
+          "markdownDescription": "Whether the Data Explorer may install its backend, the `kxda` q module, on a q process's host so it can load it there, when it isn't already loaded or installed: in `~/.kx/mod` when that is on the process's module search path (`.Q.m.SP`), otherwise in the search path's first folder, so any q session there can load it with ``.kxda:use`kxda``. The same answer lets the extension update the copy it installed. **KX: Reset Data Explorer Backend Permissions** forgets the answers given.",
+          "scope": "application"
+        },
         "kdb.mcp.enabled": {
           "type": "boolean",
           "default": true,
@@ -622,6 +638,27 @@
         "icon": "$(debug-alt)"
       },
       {
+        "category": "KX",
+        "command": "kdb.dataExplorer.open",
+        "title": "Open in Data Explorer"
+      },
+      {
+        "command": "kdb.dataExplorer.drillInto",
+        "title": "Drill Into Value"
+      },
+      {
+        "command": "kdb.dataExplorer.fitColumn",
+        "title": "Fit Column to Data"
+      },
+      {
+        "command": "kdb.dataExplorer.fitAllColumns",
+        "title": "Fit All Columns to Data"
+      },
+      {
+        "command": "kdb.dataExplorer.resetColumnWidths",
+        "title": "Reset Column Widths"
+      },
+      {
         "command": "kdb.debug.showValue",
         "title": "Show Value in Debug Console"
       },
@@ -647,11 +684,22 @@
       },
       {
         "category": "KX",
+        "command": "kdb.dataExplorer.resetBackendPermissions",
+        "title": "Reset Data Explorer Backend Permissions"
+      },
+      {
+        "category": "KX",
         "command": "kdb.mcp.generateConfig",
         "title": "Generate MCP config"
       }
     ],
     "keybindings": [
+      {
+        "command": "kdb.dataExplorer.open",
+        "key": "ctrl+alt+d",
+        "mac": "cmd+alt+d",
+        "when": "editorTextFocus && editorLangId == q"
+      },
       {
         "command": "kdb.execute.selectedQuery",
         "key": "ctrl+d",
@@ -1139,6 +1187,26 @@
           "when": "resourceFilename =~ /\\.q$/i"
         },
         {
+          "command": "kdb.dataExplorer.open",
+          "when": "editorLangId == q"
+        },
+        {
+          "command": "kdb.dataExplorer.drillInto",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.fitColumn",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.fitAllColumns",
+          "when": "false"
+        },
+        {
+          "command": "kdb.dataExplorer.resetColumnWidths",
+          "when": "false"
+        },
+        {
           "command": "kdb.debug.showValue",
           "when": "false"
         },
@@ -1161,6 +1229,10 @@
         {
           "command": "kdb.mcp.regenerateToken",
           "when": "config.kdb.mcp.enabled"
+        },
+        {
+          "command": "kdb.dataExplorer.resetBackendPermissions",
+          "when": "config.kdb.dataExplorer.loadBackend == 'ask'"
         }
       ],
       "debug/variables/context": [
@@ -1178,6 +1250,26 @@
         }
       ],
       "webview/context": [
+        {
+          "command": "kdb.dataExplorer.drillInto",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn' && drillable",
+          "group": "dataExplorerDrill@1"
+        },
+        {
+          "command": "kdb.dataExplorer.fitColumn",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@1"
+        },
+        {
+          "command": "kdb.dataExplorer.fitAllColumns",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@2"
+        },
+        {
+          "command": "kdb.dataExplorer.resetColumnWidths",
+          "when": "webviewId == 'kdb.dataExplorer' && webviewSection == 'explorerColumn'",
+          "group": "dataExplorer@3"
+        },
         {
           "command": "kdb.resultsPanel.clear",
           "when": "view == kdb-results",
