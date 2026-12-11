@@ -14,6 +14,7 @@
 /* eslint @typescript-eslint/no-explicit-any: 0 */
 
 import * as assert from "assert";
+import proxyquire from "proxyquire";
 import * as sinon from "sinon";
 import * as vscode from "vscode";
 
@@ -82,16 +83,16 @@ describe("ConnectionConsole", () => {
   });
 
   // A console VS Code has not opened yet, for what it holds back to be watched.
-  function create() {
-    const console = new ConnectionConsole("connection");
+  function create(Console = ConnectionConsole) {
+    const console = new Console("connection");
     (<any>pty).onDidWrite((data: string) => written.push(data));
     return console;
   }
 
   // Opened, as VS Code opens a pty: with the size it reports before laying the
   // terminal out. Nothing is shown in the console yet.
-  function open() {
-    const console = create();
+  function open(Console = ConnectionConsole) {
+    const console = create(Console);
     console.reveal();
     pty.open(OPENED);
     return console;
@@ -116,8 +117,8 @@ describe("ConnectionConsole", () => {
   }
 
   // A console sized and started, as it is for the rest of its life.
-  async function started() {
-    const console = open();
+  async function started(Console = ConnectionConsole) {
+    const console = open(Console);
     await layout();
     written.length = 0;
     revealed.length = 0;
@@ -141,6 +142,13 @@ describe("ConnectionConsole", () => {
 
   function payload() {
     return written.join("");
+  }
+
+  function on(version: string): typeof ConnectionConsole {
+    return proxyquire.noPreserveCache()(
+      "../../../src/classes/connectionConsole",
+      { vscode: { ...vscode, version, "@noCallThru": true } },
+    ).ConnectionConsole;
   }
 
   it("should write the lines of a result as they are", async () => {
@@ -349,6 +357,29 @@ describe("ConnectionConsole", () => {
     assert.deepStrictEqual(executed, []);
     await answer();
     assert.deepStrictEqual(executed, [SCROLL_COMMAND, MARK_COMMAND]);
+  });
+
+  it("should not mark a block before VS Code 1.134", async () => {
+    const console = await started(on("1.133.0"));
+    console.mark();
+    assert.strictEqual(payload(), "");
+  });
+
+  it("should only scroll to the bottom before VS Code 1.134", async () => {
+    const console = await started(on("1.133.0"));
+    console.appendResult(["a"]);
+    console.follow();
+    await answer(3);
+    assert.deepStrictEqual(executed, [SCROLL_COMMAND]);
+  });
+
+  it("should not navigate marks on a 1.134 insiders build", async () => {
+    const console = await started(on("1.134.0-insider"));
+    console.mark();
+    console.follow();
+    await answer(2);
+    assert.strictEqual(payload(), WIDTH_QUERY);
+    assert.deepStrictEqual(executed, [SCROLL_COMMAND]);
   });
 
   it("should scroll once for a follow written before the console started", async () => {
