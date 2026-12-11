@@ -175,16 +175,26 @@ export function parseKxdaWrite(
     : undefined;
 }
 
-// Why kxda isn't loaded when writing it to `path` wasn't allowed
+// Why kxda isn't loaded when writing it to `path` wasn't allowed: the user
+// declined when asked, or `turnedOff`, kdb.dataExplorer.loadBackend is never.
+// A refusal isn't saved, so running the query again asks again.
 export function explainKxdaNotAllowed(
   label: string,
   path: string,
   update = false,
+  turnedOff = false,
 ): string {
-  const why = update
-    ? `${path} on that q process's host holds an older kxda from this extension, and updating it wasn't allowed`
-    : `loading it means installing it at ${path} on that q process's host, which wasn't allowed`;
-  return `The Data Explorer needs the kxda q module, which isn't loaded on ${label}: ${why}. Choose Load when asked, or set kdb.dataExplorer.loadBackend, or have the process's owner install kxda in a folder on its module search path (.Q.m.SP).`;
+  const what = update
+    ? `updating the older copy of kxda at ${path} on that q process's host`
+    : `installing kxda at ${path} on that q process's host`;
+  const why = turnedOff
+    ? `${capitalize(what)} is turned off by the kdb.dataExplorer.loadBackend setting. Set it to ask or always and run the query again`
+    : `You chose not to allow ${what}. Run the query again and choose ${update ? "Update" : "Install"} and load`;
+  return `The Data Explorer needs the kxda q module, which isn't loaded on ${label}. ${why}, or have the process's owner install kxda in a folder on its module search path (.Q.m.SP).`;
+}
+
+function capitalize(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 // The loader's "<how> <version>", or undefined for any other reply

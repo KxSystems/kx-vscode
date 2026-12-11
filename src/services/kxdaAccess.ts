@@ -82,13 +82,14 @@ export async function removeAllBackendAccess(): Promise<void> {
   await ext.context.globalState.update(ACCESS_KEY, {});
 }
 
-export const LOAD_BACKEND = "Load";
+export const LOAD_BACKEND = "Install and load";
+export const UPDATE_BACKEND = "Update and load";
 
 /**
  * Whether kxda may be written to `path` on the host of connection `label`'s
  * q process: as the setting says, or as the user answers, once per
  * connection. `update` when it replaces an older copy of the extension's. An
- * answer of Load is saved for the connection, and covers later updates.
+ * answer of Install and load, or Update and load, is saved for the connection, and covers later updates.
  */
 export async function mayWriteBackend(
   label: string,
@@ -101,17 +102,18 @@ export async function mayWriteBackend(
   const what = update
     ? `This replaces the older copy at ${path} on that q process's host and loads it.`
     : `This installs it at ${path} on that q process's host and loads it.`;
+  const button = update ? UPDATE_BACKEND : LOAD_BACKEND;
   const answer = await window.showInformationMessage(
     update
-      ? `Update the kxda module on ${label}?`
-      : `Load the kxda module on ${label}?`,
+      ? `Update and load the kxda module on ${label}?`
+      : `Install and load the kxda module on ${label}?`,
     {
       modal: true,
       detail: `The Data Explorer needs the kxda q module to work. ${what}`,
     },
-    LOAD_BACKEND,
+    button,
   );
-  if (answer !== LOAD_BACKEND) return false;
+  if (answer !== button) return false;
   await setBackendAllowed(label, true);
   return true;
 }

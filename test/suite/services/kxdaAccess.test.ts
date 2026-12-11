@@ -24,6 +24,7 @@ import {
   mayWriteBackend,
   removeAllBackendAccess,
   setBackendAllowed,
+  UPDATE_BACKEND,
   updateBackendAccessOnEdit,
 } from "../../../src/services/kxdaAccess";
 
@@ -81,7 +82,7 @@ describe("kxdaAccess", () => {
       await mayWriteBackend("dev", "/h/.kx/mod/kxda/init.q");
       sinon.assert.calledOnce(ask);
       const [message, options, button] = ask.firstCall.args;
-      assert.match(message, /^Load the kxda module on dev\?$/);
+      assert.match(message, /^Install and load the kxda module on dev\?$/);
       assert.strictEqual(options.modal, true);
       assert.match(
         options.detail,
@@ -97,11 +98,11 @@ describe("kxdaAccess", () => {
       ask.resolves(undefined);
       await mayWriteBackend("dev", "/h/.kx/mod/kxda/init.q", true);
       const [message, options, button] = ask.firstCall.args;
-      assert.match(message, /^Update the kxda module on dev\?$/);
+      assert.match(message, /^Update and load the kxda module on dev\?$/);
       assert.match(options.detail, /needs the kxda q module to work/);
       assert.match(options.detail, /replaces the older copy at/);
       assert.match(options.detail, /\/h\/\.kx\/mod\/kxda\/init\.q/);
-      assert.strictEqual(button, LOAD_BACKEND);
+      assert.strictEqual(button, UPDATE_BACKEND);
     });
 
     it("doesn't ask about an update once Load is saved", async () => {
