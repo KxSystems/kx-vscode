@@ -24,6 +24,7 @@
       "patterns": [
         {
           "begin": "(?i)(?<!.)[ \\t]*(x?feature)\\b(.*)",
+          "end": "(?!)",
           "captures": {
             "1": {
               "name": "support.function.q"
@@ -80,7 +81,8 @@
         },
         {
           "name": "comment.exit.q",
-          "begin": "(?<!.)\\\\[ \\t]*(?!.)"
+          "begin": "(?<!.)\\\\[ \\t]*(?!.)",
+          "end": "(?!)"
         },
         {
           "name": "comment.line.q",
