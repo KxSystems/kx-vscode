@@ -22,8 +22,11 @@ import {
   explainKxdaNotAllowed,
   KXDA_LOADER,
   kxdaLoaderCall,
+  KxdaMode,
+  kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
+  kxdaStamp,
 } from "../../../src/utils/kxda";
 import * as loggers from "../../../src/utils/loggers";
 import * as notifications from "../../../src/utils/notifications";
@@ -333,7 +336,12 @@ describe("LocalConnection", () => {
     const root = resolve(__dirname, "..", "..", "..", "..");
     const source = readFileSync(
       resolve(root, "resources", "q", "mod", "kxda", "init.q"),
-    ).toString();
+    )
+      .toString()
+      .replace(/\r\n/g, "\n");
+    // What the extension at version 1.2.3 stamps and writes
+    const stamp = kxdaStamp("1.2.3", source);
+    const text = kxdaModuleText(stamp, source);
     let conn: LocalConnection;
     let raw: sinon.SinonStub;
     let context: typeof ext.context;
@@ -361,35 +369,77 @@ describe("LocalConnection", () => {
       const loaded = await conn.ensureKxda(mayWrite);
       assert.deepStrictEqual(loaded, { how: "installed", version: "1.0" });
       sinon.assert.calledOnceWithExactly(raw, KXDA_LOADER, [
-        "1.2.3",
+        stamp,
         "",
-        false,
+        KxdaMode.Look,
       ]);
       sinon.assert.notCalled(mayWrite);
     });
 
-    it("asks before writing, then sends init.q to write and load", async () => {
-      const path = "/home/u/.kx/vscode/1.2.3/mod/kxda/init.q";
+    it("asks before writing, then sends the stamped init.q to write and load", async () => {
+      const path = "/home/u/.kx/mod/kxda/init.q";
       raw.onFirstCall().resolves(`missing ${path}`);
       raw.onSecondCall().resolves("written 1.0");
       const mayWrite = sinon.stub().resolves(true);
       const loaded = await conn.ensureKxda(mayWrite);
       assert.deepStrictEqual(loaded, { how: "written", version: "1.0" });
-      sinon.assert.calledOnceWithExactly(mayWrite, path);
+      sinon.assert.calledOnceWithExactly(mayWrite, path, false);
       sinon.assert.calledTwice(raw);
       sinon.assert.calledWithExactly(raw.secondCall, KXDA_LOADER, [
-        "1.2.3",
-        source,
-        true,
+        stamp,
+        text,
+        KxdaMode.Write,
       ]);
     });
 
+    it("asks before updating an older copy of its own, saying it's an update", async () => {
+      const path = "/home/u/.kx/mod/kxda/init.q";
+      raw.onFirstCall().resolves(`outdated ${path}`);
+      raw.onSecondCall().resolves("updated 1.0");
+      const mayWrite = sinon.stub().resolves(true);
+      const loaded = await conn.ensureKxda(mayWrite);
+      assert.deepStrictEqual(loaded, { how: "updated", version: "1.0" });
+      sinon.assert.calledOnceWithExactly(mayWrite, path, true);
+      sinon.assert.calledWithExactly(raw.secondCall, KXDA_LOADER, [
+        stamp,
+        text,
+        KxdaMode.Write,
+      ]);
+    });
+
+    it("doesn't update an older copy when that isn't allowed, and says so", async () => {
+      const path = "/q/mod/kxda/init.q";
+      raw.resolves(`outdated ${path}`);
+      const mayWrite = sinon.stub().resolves(false);
+      await assert.rejects(conn.ensureKxda(mayWrite), {
+        message: explainKxdaNotAllowed("kxdaLabel", path, true),
+      });
+      sinon.assert.calledOnce(raw);
+    });
+
+    for (const how of ["reused", "installed", "found", "stale"]) {
+      it(`neither asks nor writes for a copy it ${how}`, async () => {
+        raw.resolves(`${how} 1.0`);
+        const mayWrite = sinon.stub().resolves(true);
+        const loaded = await conn.ensureKxda(mayWrite);
+        assert.strictEqual(loaded.how, how);
+        sinon.assert.calledOnce(raw);
+        sinon.assert.notCalled(mayWrite);
+      });
+    }
+
+    it("stamps the module with the extension's version and its hash", () => {
+      assert.match(stamp, /^kx-vscode 1\.2\.3 sha1:[0-9a-f]{40}$/);
+      assert.ok(text.startsWith(`/ ${stamp}: `));
+      assert.ok(text.includes(`\nstamp:"${stamp}"\n`));
+    });
+
     it("writes nothing when it isn't allowed, and says why", async () => {
-      const path = "/home/u/.kx/vscode/1.2.3/mod/kxda/init.q";
+      const path = "/home/u/.kx/mod/kxda/init.q";
       raw.resolves(`missing ${path}`);
       const mayWrite = sinon.stub().resolves(false);
       await assert.rejects(conn.ensureKxda(mayWrite), {
-        message: explainKxdaNotAllowed("kxdaLabel", path),
+        message: explainKxdaNotAllowed("kxdaLabel", path, false),
       });
       sinon.assert.calledOnce(raw);
     });
@@ -421,7 +471,7 @@ describe("LocalConnection", () => {
       sinon.assert.calledOnceWithExactly(raw, ".vscode.runQQuery", [
         {
           ctx: ".",
-          code: kxdaLoaderCall("1.2.3", "", false),
+          code: kxdaLoaderCall(stamp, "", KxdaMode.Look),
           returnFormat: "text",
           sampleFn: null,
           sampleSize: null,
@@ -452,7 +502,7 @@ describe("LocalConnection", () => {
         .onFirstCall()
         .rejects(new Error("kxda.load: could not write /t/kxda/init.q: no"));
       raw.onSecondCall().resolves("written 1.0");
-      await assert.rejects(conn.ensureKxda(), /its user's folder/);
+      await assert.rejects(conn.ensureKxda(), /its module folder/);
       const loaded = await conn.ensureKxda();
       assert.strictEqual(loaded.how, "written");
       sinon.assert.calledTwice(raw);
@@ -474,6 +524,82 @@ describe("LocalConnection", () => {
     it("rejects a reply that isn't the loader's", async () => {
       raw.resolves("something else");
       await assert.rejects(conn.ensureKxda(), /unexpected reply/);
+    });
+  });
+
+  describe("reloadKxda", () => {
+    const root = resolve(__dirname, "..", "..", "..", "..");
+    const source = readFileSync(
+      resolve(root, "resources", "q", "mod", "kxda", "init.q"),
+    )
+      .toString()
+      .replace(/\r\n/g, "\n");
+    const stamp = kxdaStamp("1.2.3", source);
+    const text = kxdaModuleText(stamp, source);
+    let conn: LocalConnection;
+    let raw: sinon.SinonStub;
+    let context: typeof ext.context;
+
+    beforeEach(() => {
+      context = ext.context;
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+        extension: { packageJSON: { version: "1.2.3" } },
+      };
+      conn = new LocalConnection("127.0.0.1:5001", "kxdaLabel", []);
+      conn["connection"] = <any>{};
+      raw = sinon.stub(conn, "executeQueryRaw");
+      sinon.stub(notifications, "notify");
+    });
+
+    afterEach(() => {
+      ext.context = context;
+      sinon.restore();
+    });
+
+    it("sends the stamped module in reload mode, without asking", async () => {
+      raw.resolves("reloaded 1.1");
+      const loaded = await conn.reloadKxda();
+      assert.deepStrictEqual(loaded, { how: "reloaded", version: "1.1" });
+      sinon.assert.calledOnceWithExactly(raw, KXDA_LOADER, [
+        stamp,
+        text,
+        KxdaMode.Reload,
+      ]);
+    });
+
+    it("sends it as text through runQQuery on a secured process", async () => {
+      conn.useAPI = true;
+      raw.resolves({ data: '"reloaded 1.1"\n', error: false, errorMsg: "" });
+      await conn.reloadKxda();
+      assert.strictEqual(
+        raw.firstCall.args[1][0].code,
+        kxdaLoaderCall(stamp, text, KxdaMode.Reload),
+      );
+    });
+
+    it("is what later uses get, so they don't load it again", async () => {
+      raw.onFirstCall().resolves("stale 1.0");
+      raw.onSecondCall().resolves("reloaded 1.1");
+      await conn.ensureKxda();
+      await conn.reloadKxda();
+      const loaded = await conn.ensureKxda();
+      assert.deepStrictEqual(loaded, { how: "reloaded", version: "1.1" });
+      sinon.assert.calledTwice(raw);
+    });
+
+    it("explains a failure, and loads again on the next use", async () => {
+      raw
+        .onFirstCall()
+        .rejects(
+          new Error("kxda.load: this q has no .Q.m.reuse to reload kxda with"),
+        );
+      raw.onSecondCall().resolves("stale 1.0");
+      await assert.rejects(conn.reloadKxda(), /Restart the q process/);
+      assert.strictEqual(conn.hasKxda(), false);
+      const loaded = await conn.ensureKxda();
+      assert.strictEqual(loaded.how, "stale");
+      sinon.assert.calledTwice(raw);
     });
   });
 

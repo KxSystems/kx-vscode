@@ -14,60 +14,123 @@
 // Loading kxda, the Data Explorer's result cache (resources/q/mod/kxda/init.q),
 // into a connected q process as .kxda. No version is checked: whatever q the
 // process runs, the loader tries, and a failure is explained.
+//
+// The extension installs kxda where KDB-X looks for modules, so any q session
+// on that host can load it with .kxda:use`kxda: in ~/.kx/mod (%USERPROFILE%
+// on Windows) when that is on the module search path (.Q.m.SP), otherwise in
+// the search path's first folder. The copy it writes carries a stamp, on its
+// first line and in .kxda.stamp, naming the extension's version and the hash
+// of the module it ships, so the extension can tell its own copy, and which
+// build, from one the process's owner installed.
 
-// How .kxda came to be loaded: already there, a copy installed on the module
-// search path, or the extension's copy written to the q process user's own
-// folder: $HOME/.kx/vscode/<version>/mod, or %LOCALAPPDATA%\kx-vscode\<version>\mod
-// on Windows. Never a shared temp folder, where another user could put their
-// own code in its place.
-export type KxdaHow = "found" | "installed" | "written";
+import { createHash } from "crypto";
+
+// How .kxda came to be loaded:
+// - found: already loaded, by the user or an earlier run, and current or not
+//   the extension's
+// - stale: already loaded, and an older copy of the extension's
+// - installed: a copy that isn't the extension's, found on the search path
+// - reused: the extension's current copy, found on the search path
+// - written: the extension's copy, installed where there was none
+// - updated: the extension's copy, written over an older one of its own
+// - reloaded: loaded again into the running process, with .Q.m.reuse
+export type KxdaHow =
+  | "found"
+  | "stale"
+  | "installed"
+  | "reused"
+  | "written"
+  | "updated"
+  | "reloaded";
 
 export interface KxdaLoaded {
   how: KxdaHow;
   version: string;
 }
 
-// The files use looks for, in each .Q.m.SP folder
+// What the loader may do: only look, write kxda if it has to and load it, or
+// also load it again into a process that has it already
+export const enum KxdaMode {
+  Look = 0,
+  Write = 1,
+  Reload = 2,
+}
+
+// The files use looks for, in each .Q.m.SP folder, in the order it looks
+// (the .so forms aren't looked for)
 const MODULE_FILES = [
-  "kxda.q",
   "kxda.k",
-  "kxda.q_",
+  "kxda.q",
   "kxda.k_",
-  "kxda/init.q",
+  "kxda.q_",
   "kxda/init.k",
-  "kxda/init.q_",
+  "kxda/init.q",
   "kxda/init.k_",
+  "kxda/init.q_",
 ];
 
 // Errors the loader signals start with this, so they can be told apart from
 // whatever else q reports
 export const KXDA_LOAD_ERROR = "kxda.load: ";
 
-// [extension version; init.q's text; write] -> "<how> <version>", or with
-// write false, "missing <path>" when kxda would have to be written to <path>
-// first: nothing is written without leave. One line, as it is also sent as
-// text through .vscode.runQQuery, whose evaluator splits code into lines.
+const E = KXDA_LOAD_ERROR;
+
+// [stamp; the module's text; mode] -> "<how> <version>", or in Look mode,
+// "missing <path>" or "outdated <path>" when kxda would have to be written to
+// <path> first: nothing is written without leave. One line, as it is also
+// sent as text through .vscode.runQQuery, whose evaluator splits code into
+// lines.
 export const KXDA_LOADER = [
-  "{[ver;src;write]",
+  "{[stamp;src;mode]",
   "has:{$[99h=type v:@[value;`.kxda;()]; `version in key v; 0b]};",
-  'if[has[]; :"found ",.kxda.version];',
-  `sp:@[value;\`.Q.m.SP;{'"${KXDA_LOAD_ERROR}no module search path (.Q.m.SP): ",x}];`,
+  'state:{[stamp;how] s:$[`stamp in key .kxda; .kxda.stamp; ""]; $[10h<>type s; how; (s like "kx-vscode *") and not s~stamp; "stale"; how]," ",.kxda.version}[stamp];',
+  'if[has[] and mode<2; :state "found"];',
+  `sp:@[value;\`.Q.m.SP;{'"${E}no module search path (.Q.m.SP): ",x}];`,
+  "if[10h=type sp; sp:enlist sp];",
+  `if[0=count sp; '"${E}the module search path (.Q.m.SP) is empty"];`,
+  'sp:{$["/"=last x; -1_x; x]} each ssr[;"\\\\";"/"] each sp;',
   `fs:(${MODULE_FILES.map((file) => `"${file}"`).join(";")});`,
-  'found:any {[d;fs] any {not ()~key hsym `$x} each (d,"/"),/:fs}[;fs] each sp;',
-  'how:"installed";',
-  "if[not found;",
-  ' w:.z.o like "w*"; v:$[w; `LOCALAPPDATA; `HOME]; h:getenv v;',
-  ` if[0=count h; '"${KXDA_LOAD_ERROR}no private folder to write it to: ",string[v]," is not set"];`,
-  ' h:ssr[h;"\\\\";"/"]; if["/"=last h; h:-1_h];',
-  ' dir:h,$[w; "/kx-vscode/"; "/.kx/vscode/"],ver,"/mod";',
-  ' if[not write; :"missing ",dir,"/kxda/init.q"];',
-  ` .[{[d;s] (hsym \`$d,"/kxda/init.q") 0: {$[count[x] and ""~last x; -1_x; x]} "\\n" vs s}; (dir;src); {[d;e] '"${KXDA_LOAD_ERROR}could not write ",d,"/kxda/init.q: ",e}[dir]];`,
-  " .Q.m.SP:distinct .Q.m.SP,enlist dir;",
-  ' how:"written"];',
-  `.kxda:@[use; \`kxda; {'"${KXDA_LOAD_ERROR}use\`kxda failed: ",x}];`,
-  `if[not has[]; '"${KXDA_LOAD_ERROR}the kxda module loaded, but has no version"];`,
-  'how," ",.kxda.version}',
+  'c:raze {(x,"/"),/:y}[;fs] each sp;',
+  "c:c where {not ()~key hsym `$x} each c;",
+  'l:$[count c; @[{first read0 hsym `$x}; first c; ""]; ""]; if[10h<>type l; l:""];',
+  'p:"/ ",stamp;',
+  'mine:$[count c; (first[c] like "*/kxda/init.q") and l like "/ kx-vscode *"; 0b];',
+  "how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; `updated];",
+  "f:$[count c; first c; [",
+  ' w:.z.o like "w*"; n:{[w;x] $[w; lower x; x]}[w];',
+  ' h:ssr[getenv $[w; `USERPROFILE; `HOME];"\\\\";"/"];',
+  ' m:(n each sp)~\\:n h,"/.kx/mod";',
+  ' $[any m; sp first where m; first sp],"/kxda/init.q"]];',
+  'if[(how in `written`updated) and mode=0; :$[how=`written; "missing "; "outdated "],f];',
+  `if[how in \`written\`updated; .[{[f;s] (hsym \`$f) 0: {$[count[x] and ""~last x; -1_x; x]} "\\n" vs s}; (f;src); {[f;e] '"${E}could not write ",f,": ",e}[f]]];`,
+  `ld:$[mode=2; @[value; \`.Q.m.reuse; {'"${E}this q has no .Q.m.reuse to reload kxda with"}]; use];`,
+  `.kxda:@[ld; \`kxda; {'"${E}",$[x; ".Q.m.reuse\`kxda"; "use\`kxda"]," failed: ",y}[mode=2]];`,
+  `if[not has[]; '"${E}the kxda module loaded, but has no version"];`,
+  'state $[mode=2; "reloaded"; string how]}',
 ].join(" ");
+
+// The stamp of the module the extension ships: its version and the module's
+// hash, so a rebuild with the same version still counts as a new copy
+export function kxdaStamp(version: string, source: string): string {
+  const hash = createHash("sha1").update(source).digest("hex");
+  return `kx-vscode ${version} sha1:${hash}`;
+}
+
+// init.q's line that holds the stamp, empty as the repo has it
+const STAMP_LINE = /^stamp:"".*$/m;
+
+// The module as the extension writes it: the stamp on its first line, where
+// anyone reading the file sees who wrote it, and in its stamp variable, where
+// the extension sees which copy a process has loaded
+export function kxdaModuleText(stamp: string, source: string): string {
+  if (!STAMP_LINE.test(source)) {
+    throw new Error(`${KXDA_LOAD_ERROR}the bundled init.q has no stamp line`);
+  }
+  return (
+    `/ ${stamp}: written by the kdb VS Code extension, which replaces this file when it updates kxda, so edits here are overwritten\n` +
+    source.replace(STAMP_LINE, `stamp:${qString(stamp)}`)
+  );
+}
 
 // s as a q string literal
 const Q_ESCAPES: Record<string, string> = {
@@ -91,25 +154,37 @@ export function qString(s: string): string {
 
 // The loader applied to its arguments, as q text for .vscode.runQQuery
 export function kxdaLoaderCall(
-  version: string,
+  stamp: string,
   source: string,
-  write: boolean,
+  mode: KxdaMode,
 ): string {
-  return `${KXDA_LOADER}[${qString(version)};${qString(source)};${write ? "1b" : "0b"}]`;
+  return `${KXDA_LOADER}[${qString(stamp)};${qString(source)};${mode}]`;
 }
 
-// The path the loader would write kxda to, from its "missing <path>" reply;
+// Where the loader would write kxda, from its "missing <path>" or "outdated
+// <path>" reply, and whether that replaces an older copy of the extension's;
 // undefined for any other reply
-export function parseKxdaMissing(reply: unknown): string | undefined {
+export function parseKxdaWrite(
+  reply: unknown,
+): { path: string; update: boolean } | undefined {
   if (typeof reply !== "string") return undefined;
   const text = reply.trim().replace(/^"(.*)"$/, "$1");
-  const match = /^missing (.+)$/.exec(text);
-  return match?.[1];
+  const match = /^(missing|outdated) (.+)$/.exec(text);
+  return match
+    ? { path: match[2], update: match[1] === "outdated" }
+    : undefined;
 }
 
 // Why kxda isn't loaded when writing it to `path` wasn't allowed
-export function explainKxdaNotAllowed(label: string, path: string): string {
-  return `The Data Explorer's backend (kxda) isn't loaded on ${label}: loading it means writing it to ${path} on that q process's host, which wasn't allowed. Choose Load when asked, or set kdb.dataExplorer.loadBackend, or have the process's owner install kxda in $QHOME/mod or on QPATH.`;
+export function explainKxdaNotAllowed(
+  label: string,
+  path: string,
+  update = false,
+): string {
+  const why = update
+    ? `${path} on that q process's host holds an older kxda from this extension, and updating it wasn't allowed`
+    : `loading it means installing it at ${path} on that q process's host, which wasn't allowed`;
+  return `The Data Explorer needs the kxda q module, which isn't loaded on ${label}: ${why}. Choose Load when asked, or set kdb.dataExplorer.loadBackend, or have the process's owner install kxda in a folder on its module search path (.Q.m.SP).`;
 }
 
 // The loader's "<how> <version>", or undefined for any other reply
@@ -119,8 +194,17 @@ export function parseKxdaLoaded(reply: unknown): KxdaLoaded | undefined {
   }
   // .vscode.runQQuery's text format shows a string quoted
   const text = reply.trim().replace(/^"(.*)"$/, "$1");
-  const match = /^(found|installed|written) (\S+)$/.exec(text);
+  const match =
+    /^(found|stale|installed|reused|written|updated|reloaded) (\S+)$/.exec(
+      text,
+    );
   return match ? { how: match[1] as KxdaHow, version: match[2] } : undefined;
+}
+
+// What it means that the process runs an older copy of the extension's kxda,
+// and what the user can do about it
+export function explainKxdaStale(label: string): string {
+  return `The kxda module on ${label} is out of date: the q process is running an older copy than this extension ships. Restart the q process to load the new one, or reload it now. Reloading clears every result the Data Explorer keeps on that process, for every tab, window and agent using it.`;
 }
 
 // The first line of a q error, which a stack trace can follow, without the
@@ -141,15 +225,16 @@ function qErrorLine(error: string) {
 // What a failure to load kxda means, and what the user can do about it
 export function explainKxdaError(error: string): string {
   const message = error.replace(/^'/, "").trim();
-  const what = "The Data Explorer's cache (kxda) could not be loaded";
+  const what =
+    "The Data Explorer needs the kxda q module, which could not be loaded";
   if (message.startsWith(KXDA_LOAD_ERROR + "no module search path")) {
     return `${what}: this q process has no module search path, so it has no use and isn't KDB-X. Its owner can load kxda into .kxda as a script instead.${qErrorLine(message)}`;
   }
-  if (message.startsWith(KXDA_LOAD_ERROR + "no private folder")) {
-    return `${what}: the q process has no folder of its own to write it to, and the extension won't use a shared temp folder, where another user could replace it. Its owner can install kxda in $QHOME/mod or on QPATH instead.${qErrorLine(message)}`;
-  }
   if (message.startsWith(KXDA_LOAD_ERROR + "could not write")) {
-    return `${what}: the q process couldn't write it to its user's folder. Its owner can install kxda in $QHOME/mod or on QPATH instead.${qErrorLine(message)}`;
+    return `${what}: the q process couldn't write it to its module folder. Its owner can install kxda in a folder on its module search path (.Q.m.SP) instead.${qErrorLine(message)}`;
+  }
+  if (message.startsWith(KXDA_LOAD_ERROR + "this q has no .Q.m.reuse")) {
+    return `The kxda module could not be reloaded: this q can't load a module again while it runs. Restart the q process to load the new one.${qErrorLine(message)}`;
   }
   if (message.startsWith(KXDA_LOAD_ERROR)) {
     return `${what}.${qErrorLine(message)}`;
@@ -307,7 +392,7 @@ export function parseKxdaInfo(data: unknown): KxdaInfo | undefined {
 }
 
 export const KXDA_NOT_LOADED =
-  "The Data Explorer's backend isn't loaded on this process.";
+  "The Data Explorer needs the kxda q module, which isn't loaded on this process.";
 
 // Whether a q error is from calling .kxda's function `fn` (open, page, ...)
 // on a process whose .kxda isn't loaded, or lacks it. With no .kxda, q names
@@ -328,8 +413,8 @@ export function explainKxdaNotLoaded(
   found?: KxdaLoaded,
 ): string {
   const first = firstErrorLine(error);
-  if (found?.how === "found") {
-    return `The .kxda on this process (version ${found.version}) isn't the one this extension ships: it has no .kxda.${fn}. Restart the q process to load the extension's version. If this q has .Q.m.reuse, which KDB-X doesn't document, .kxda:.Q.m.reuse\`kxda reloads it without a restart. Either way, every cached Data Explorer result on the process is dropped.${qErrorLine(first)}`;
+  if (found?.how === "found" || found?.how === "stale") {
+    return `The .kxda on this process (version ${found.version}) isn't the one this extension ships: it has no .kxda.${fn}. Restart the q process to load the extension's version, or reload it without a restart with .kxda:.Q.m.reuse\`kxda where this q has .Q.m.reuse. Either way, every cached Data Explorer result on the process is dropped.${qErrorLine(first)}`;
   }
   return `${KXDA_NOT_LOADED} Run the query again to load it.${qErrorLine(first)}`;
 }

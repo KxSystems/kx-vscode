@@ -37,6 +37,7 @@ import { isErrorResult, queryConstants } from "../models/queryResult";
 import { DataExplorerPanel, ExplorerHandlers } from "../panels/dataExplorer";
 import { ConnectionManagementService } from "../services/connectionManagerService";
 import {
+  loadBackendSetting,
   mayWriteBackend,
   removeAllBackendAccess,
 } from "../services/kxdaAccess";
@@ -44,6 +45,7 @@ import { isTextResult } from "../services/notebookController";
 import { splitColumnHeader } from "../utils/columnHeader";
 import {
   explainKxdaNotLoaded,
+  explainKxdaStale,
   isKxdaNotLoaded,
   KxdaCrumb,
   KxdaInfo,
@@ -472,7 +474,7 @@ async function applyTrail(
   if (!info) {
     return {
       kind: "error",
-      message: "The Data Explorer's backend gave a reply it could not read.",
+      message: "The kxda module gave a reply the Data Explorer could not read.",
     };
   }
   kept.trail = trail;
@@ -766,9 +768,10 @@ async function runOnCache(
     const loading = !conn.hasKxda();
     // Writing kxda to the process's host needs leave: the setting, or the
     // user's answer for this connection
-    const loaded = await conn.ensureKxda((path) =>
-      mayWriteBackend(conn.connLabel, path),
+    const loaded = await conn.ensureKxda((path, update) =>
+      mayWriteBackend(conn.connLabel, path, update),
     );
+    if (loaded.how === "stale") void offerKxdaReload(conn);
     const found = loading ? loaded : undefined;
     // Set as it is sent: q runs a process's calls in the order they come
     const sent: OpenSent = { conn, tabId };
@@ -801,6 +804,50 @@ async function runOnCache(
         message: errorMessage(error),
       },
     };
+  }
+}
+
+const RELOAD_KXDA = "Reload kxda";
+const KEEP_KXDA = "Keep Using It";
+
+// The connections told this session that they run an older kxda, so the
+// notice isn't shown again on every query
+const staleNoticed = new Set<string>();
+
+/**
+ * Tells the user that the process runs an older copy of the extension's kxda,
+ * once per connection a session, and offers to reload it, which drops every
+ * result kept there. Never reloads by itself: other windows and agents may be
+ * using the same process. With kdb.dataExplorer.loadBackend never, a reload,
+ * which may write the new copy, isn't offered.
+ */
+async function offerKxdaReload(conn: LocalConnection) {
+  const label = conn.connLabel;
+  if (staleNoticed.has(label)) return;
+  staleNoticed.add(label);
+  const items = loadBackendSetting() === "never" ? [] : [RELOAD_KXDA];
+  const answer = await window.showWarningMessage(
+    explainKxdaStale(label),
+    ...items,
+    KEEP_KXDA,
+  );
+  if (answer !== RELOAD_KXDA) return;
+  try {
+    const reloaded = await conn.reloadKxda();
+    if (reloaded.how === "stale") {
+      window.showWarningMessage(
+        `The kxda module on ${label} was reloaded, but q loaded an older copy than this extension ships. Restart the q process to load the new one.`,
+      );
+      return;
+    }
+    window.showInformationMessage(
+      `kxda ${reloaded.version} is now loaded on ${label}. The results the Data Explorer kept there were cleared: run the Data Explorer's queries on ${label} again to see them.`,
+    );
+  } catch (error) {
+    notify(errorMessage(error), MessageKind.ERROR, {
+      logger,
+      params: error,
+    });
   }
 }
 

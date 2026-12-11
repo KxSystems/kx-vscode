@@ -12,17 +12,22 @@
  */
 
 import * as assert from "assert";
+import { readFileSync } from "fs";
+import { resolve } from "path";
 
 import {
   explainKxdaError,
   explainKxdaNotAllowed,
   explainKxdaNotLoaded,
+  explainKxdaStale,
   isKxdaNotLoaded,
   KXDA_LOAD_ERROR,
   KXDA_LOADER,
   KXDA_NOT_LOADED,
   kxdaCacheCall,
   kxdaLoaderCall,
+  KxdaMode,
+  kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
   isKxdaMiss,
@@ -30,57 +35,98 @@ import {
   kxdaPageCall,
   kxdaRowIdsCall,
   kxdaTouchCall,
+  kxdaStamp,
   kxdaStepsCall,
   parseKxdaInfo,
   parseKxdaLoaded,
-  parseKxdaMissing,
+  parseKxdaWrite,
   qString,
 } from "../../../src/utils/kxda";
 
 describe("kxda", () => {
   describe("KXDA_LOADER", () => {
-    it("writes to the q user's own folder, never a shared temp one", () => {
-      assert.match(KXDA_LOADER, /getenv v/);
-      assert.match(KXDA_LOADER, /`LOCALAPPDATA; `HOME/);
-      assert.match(KXDA_LOADER, /"\/\.kx\/vscode\/"/);
-      assert.match(KXDA_LOADER, /no private folder to write it to/);
+    it("installs in ~/.kx/mod when it is on the search path, else its first folder", () => {
+      assert.match(KXDA_LOADER, /getenv \$\[w; `USERPROFILE; `HOME\]/);
+      assert.ok(KXDA_LOADER.includes('m:(n each sp)~\\:n h,"/.kx/mod";'));
+      assert.ok(
+        KXDA_LOADER.includes(
+          '$[any m; sp first where m; first sp],"/kxda/init.q"',
+        ),
+      );
+    });
+
+    it("never writes to a temp folder or the old versioned one", () => {
       assert.doesNotMatch(KXDA_LOADER, /TMPDIR|TEMP|\/tmp/);
+      assert.doesNotMatch(KXDA_LOADER, /\.kx\/vscode|kx-vscode\//);
+      assert.doesNotMatch(KXDA_LOADER, /LOCALAPPDATA/);
+    });
+
+    it("doesn't add to the search path, as it writes to a folder on it", () => {
+      assert.doesNotMatch(KXDA_LOADER, /\.Q\.m\.SP:/);
     });
 
     it("is one line, as runQQuery's evaluator splits code into lines", () => {
       assert.ok(!KXDA_LOADER.includes("\n"));
-      assert.ok(KXDA_LOADER.startsWith("{[ver;src;write]"));
+      assert.ok(KXDA_LOADER.startsWith("{[stamp;src;mode]"));
       assert.ok(KXDA_LOADER.endsWith("}"));
     });
 
-    it("looks for every file use would load", () => {
-      for (const file of [
-        "kxda.q",
+    it("looks for every file use would load, in use's order", () => {
+      const files = [
         "kxda.k",
-        "kxda.q_",
+        "kxda.q",
         "kxda.k_",
-        "kxda/init.q",
+        "kxda.q_",
         "kxda/init.k",
-        "kxda/init.q_",
+        "kxda/init.q",
         "kxda/init.k_",
-      ]) {
-        assert.ok(KXDA_LOADER.includes(`"${file}"`), file);
-      }
-    });
-
-    it("writes under the extension's version, and loads into .kxda", () => {
+        "kxda/init.q_",
+      ];
       assert.ok(
-        KXDA_LOADER.includes('$[w; "/kx-vscode/"; "/.kx/vscode/"],ver,"/mod"'),
+        KXDA_LOADER.includes(`fs:(${files.map((f) => `"${f}"`).join(";")});`),
       );
-      assert.ok(KXDA_LOADER.includes(".kxda:@[use; `kxda;"));
     });
 
-    it("writes nothing without the write flag, and says where it would", () => {
+    it("uses a .kxda already loaded, unless asked to reload it", () => {
+      assert.ok(KXDA_LOADER.includes('if[has[] and mode<2; :state "found"];'));
+    });
+
+    it("calls a loaded copy stale only when it has another kx-vscode stamp", () => {
+      assert.ok(
+        KXDA_LOADER.includes(
+          '$[10h<>type s; how; (s like "kx-vscode *") and not s~stamp; "stale"; how]',
+        ),
+      );
+    });
+
+    it("tells its own copy by a kx-vscode stamp on kxda/init.q's first line", () => {
+      assert.ok(
+        KXDA_LOADER.includes(
+          'mine:$[count c; (first[c] like "*/kxda/init.q") and l like "/ kx-vscode *"; 0b];',
+        ),
+      );
+      assert.ok(
+        KXDA_LOADER.includes(
+          "how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; `updated];",
+        ),
+      );
+    });
+
+    it("writes nothing in look mode, and says where it would", () => {
       const ask = KXDA_LOADER.indexOf(
-        'if[not write; :"missing ",dir,"/kxda/init.q"];',
+        'if[(how in `written`updated) and mode=0; :$[how=`written; "missing "; "outdated "],f];',
       );
       assert.ok(ask > 0);
       assert.ok(ask < KXDA_LOADER.indexOf(" 0: "));
+    });
+
+    it("loads into .kxda with use, or .Q.m.reuse to reload", () => {
+      assert.ok(KXDA_LOADER.includes("@[value; `.Q.m.reuse;"));
+      assert.ok(KXDA_LOADER.includes("; use];"));
+      assert.ok(KXDA_LOADER.includes(".kxda:@[ld; `kxda;"));
+      assert.ok(
+        KXDA_LOADER.includes('state $[mode=2; "reloaded"; string how]}'),
+      );
     });
 
     it("labels every error it signals", () => {
@@ -89,6 +135,84 @@ describe("kxda", () => {
       for (const signal of signals) {
         assert.ok(signal.startsWith(`'"${KXDA_LOAD_ERROR}`), signal);
       }
+    });
+  });
+
+  describe("kxdaStamp", () => {
+    it("names the extension's version and the module's sha1", () => {
+      assert.match(
+        kxdaStamp("1.22.0-rc", "x:1\n"),
+        /^kx-vscode 1\.22\.0-rc sha1:[0-9a-f]{40}$/,
+      );
+    });
+
+    it("is the same for the same module and version", () => {
+      assert.strictEqual(kxdaStamp("1.0.0", "x:1"), kxdaStamp("1.0.0", "x:1"));
+    });
+
+    it("changes with the module, even at the same version", () => {
+      assert.notStrictEqual(
+        kxdaStamp("1.0.0", "x:1"),
+        kxdaStamp("1.0.0", "x:2"),
+      );
+    });
+
+    it("changes with the version", () => {
+      assert.notStrictEqual(
+        kxdaStamp("1.0.0", "x:1"),
+        kxdaStamp("1.0.1", "x:1"),
+      );
+    });
+  });
+
+  describe("kxdaModuleText", () => {
+    const source =
+      '/ kxda\nversion:"1.0"\nstamp:""\nexport:([version;stamp])\n';
+    const stamp = "kx-vscode 1.0.0 sha1:abc";
+
+    it("puts the stamp on the first line, as a comment", () => {
+      const [first] = kxdaModuleText(stamp, source).split("\n");
+      assert.ok(
+        first.startsWith(`/ ${stamp}: written by the kdb VS Code extension`),
+      );
+    });
+
+    it("sets the stamp variable, and leaves the rest as it is", () => {
+      const lines = kxdaModuleText(stamp, source).split("\n");
+      assert.deepStrictEqual(lines.slice(1), [
+        "/ kxda",
+        'version:"1.0"',
+        `stamp:"${stamp}"`,
+        "export:([version;stamp])",
+        "",
+      ]);
+    });
+
+    it("refuses a module with no stamp line", () => {
+      assert.throws(
+        () => kxdaModuleText(stamp, 'version:"1.0"\n'),
+        /no stamp line/,
+      );
+    });
+
+    it("finds the stamp line in the module the extension ships", () => {
+      const root = resolve(__dirname, "..", "..", "..", "..");
+      const shipped = readFileSync(
+        resolve(root, "resources", "q", "mod", "kxda", "init.q"),
+      ).toString();
+      const text = kxdaModuleText(stamp, shipped);
+      assert.ok(text.includes(`\nstamp:"${stamp}"\n`));
+      assert.match(shipped, /^export:\(\[version;stamp;/m);
+    });
+  });
+
+  describe("explainKxdaStale", () => {
+    it("names the connection, both ways out, and what a reload costs", () => {
+      const text = explainKxdaStale("dev");
+      assert.ok(text.startsWith("The kxda module on dev is out of date: "));
+      assert.match(text, /Restart the q process/);
+      assert.match(text, /reload it now/);
+      assert.match(text, /clears every result/);
     });
   });
 
@@ -114,46 +238,68 @@ describe("kxda", () => {
   });
 
   describe("kxdaLoaderCall", () => {
-    it("applies the loader to the version and source as q strings", () => {
+    it("applies the loader to the stamp, module and mode as q", () => {
       assert.strictEqual(
-        kxdaLoaderCall("1.2.3", 'x:"a"\n', true),
-        `${KXDA_LOADER}["1.2.3";"x:\\"a\\"\\n";1b]`,
+        kxdaLoaderCall("kx-vscode 1.2.3", 'x:"a"\n', KxdaMode.Write),
+        `${KXDA_LOADER}["kx-vscode 1.2.3";"x:\\"a\\"\\n";1]`,
       );
     });
 
-    it("passes 0b to only look", () => {
+    it("passes 0 to only look, and 2 to reload", () => {
       assert.strictEqual(
-        kxdaLoaderCall("1.2.3", "", false),
-        `${KXDA_LOADER}["1.2.3";"";0b]`,
+        kxdaLoaderCall("s", "", KxdaMode.Look),
+        `${KXDA_LOADER}["s";"";0]`,
+      );
+      assert.strictEqual(
+        kxdaLoaderCall("s", "", KxdaMode.Reload),
+        `${KXDA_LOADER}["s";"";2]`,
       );
     });
   });
 
-  describe("parseKxdaMissing", () => {
-    it("reads the path from the loader's reply, quoted or not", () => {
-      assert.strictEqual(
-        parseKxdaMissing("missing /h/.kx/vscode/1/mod/kxda/init.q"),
-        "/h/.kx/vscode/1/mod/kxda/init.q",
-      );
-      assert.strictEqual(
-        parseKxdaMissing('"missing C:/u/kx-vscode/1/mod/kxda/init.q"\n'),
-        "C:/u/kx-vscode/1/mod/kxda/init.q",
+  describe("parseKxdaWrite", () => {
+    it("reads a missing copy's path, quoted or not", () => {
+      assert.deepStrictEqual(parseKxdaWrite("missing /h/.kx/mod/kxda/init.q"), {
+        path: "/h/.kx/mod/kxda/init.q",
+        update: false,
+      });
+      assert.deepStrictEqual(
+        parseKxdaWrite('"missing C:/u/.kx/mod/kxda/init.q"\n'),
+        { path: "C:/u/.kx/mod/kxda/init.q", update: false },
       );
     });
 
+    it("reads an outdated copy's path as an update", () => {
+      assert.deepStrictEqual(parseKxdaWrite("outdated /q/mod/kxda/init.q"), {
+        path: "/q/mod/kxda/init.q",
+        update: true,
+      });
+    });
+
     it("is undefined for any other reply", () => {
-      assert.strictEqual(parseKxdaMissing("written 1.0"), undefined);
-      assert.strictEqual(parseKxdaMissing(1), undefined);
+      assert.strictEqual(parseKxdaWrite("written 1.0"), undefined);
+      assert.strictEqual(parseKxdaWrite("stale 1.0"), undefined);
+      assert.strictEqual(parseKxdaWrite(1), undefined);
     });
   });
 
   describe("explainKxdaNotAllowed", () => {
     it("names the connection, the path and the ways to load it", () => {
       const text = explainKxdaNotAllowed("dev", "/p/kxda/init.q");
-      assert.match(text, /isn't loaded on dev/);
-      assert.match(text, /\/p\/kxda\/init\.q/);
+      assert.ok(
+        text.startsWith(
+          "The Data Explorer needs the kxda q module, which isn't loaded on dev: ",
+        ),
+      );
+      assert.match(text, /installing it at \/p\/kxda\/init\.q/);
       assert.match(text, /kdb\.dataExplorer\.loadBackend/);
-      assert.match(text, /\$QHOME\/mod/);
+      assert.match(text, /module search path \(\.Q\.m\.SP\)/);
+    });
+
+    it("says an update of its own older copy wasn't allowed", () => {
+      const text = explainKxdaNotAllowed("dev", "/p/kxda/init.q", true);
+      assert.match(text, /holds an older kxda from this extension/);
+      assert.match(text, /updating it wasn't allowed/);
     });
   });
 
@@ -171,6 +317,12 @@ describe("kxda", () => {
         how: "written",
         version: "1.0",
       });
+      for (const how of ["stale", "reused", "updated", "reloaded"]) {
+        assert.deepStrictEqual(parseKxdaLoaded(`${how} 1.0`), {
+          how,
+          version: "1.0",
+        });
+      }
     });
 
     it("reads runQQuery's quoted text", () => {
@@ -182,6 +334,7 @@ describe("kxda", () => {
 
     it("rejects anything else", () => {
       assert.strictEqual(parseKxdaLoaded("loaded 1.0"), undefined);
+      assert.strictEqual(parseKxdaLoaded("missing /p"), undefined);
       assert.strictEqual(parseKxdaLoaded("found"), undefined);
       assert.strictEqual(parseKxdaLoaded(""), undefined);
       assert.strictEqual(parseKxdaLoaded(undefined), undefined);
@@ -190,6 +343,22 @@ describe("kxda", () => {
   });
 
   describe("explainKxdaError", () => {
+    it("says the Data Explorer needs kxda, which could not be loaded", () => {
+      for (const error of [
+        `${KXDA_LOAD_ERROR}no module search path (.Q.m.SP): .Q.m.SP`,
+        `${KXDA_LOAD_ERROR}could not write /p/kxda/init.q: denied`,
+        `${KXDA_LOAD_ERROR}the module search path (.Q.m.SP) is empty`,
+        "'Only select statements are allowed",
+      ]) {
+        assert.ok(
+          explainKxdaError(error).startsWith(
+            "The Data Explorer needs the kxda q module, which could not be loaded",
+          ),
+          error,
+        );
+      }
+    });
+
     it("says a q without a module search path isn't KDB-X", () => {
       const message = explainKxdaError(
         `${KXDA_LOAD_ERROR}no module search path (.Q.m.SP): .Q.m.SP`,
@@ -205,21 +374,28 @@ describe("kxda", () => {
 
     it("points to installing it when its folder can't be written", () => {
       const message = explainKxdaError(
-        `${KXDA_LOAD_ERROR}could not write /home/q/.kx/vscode/1.0/mod/kxda/init.q: denied`,
+        `${KXDA_LOAD_ERROR}could not write /home/q/.kx/mod/kxda/init.q: denied`,
       );
-      assert.match(message, /couldn't write it to its user's folder/);
-      assert.match(message, /\$QHOME\/mod or on QPATH/);
+      assert.match(message, /couldn't write it to its module folder/);
+      assert.match(message, /module search path \(\.Q\.m\.SP\)/);
       assert.match(message, /denied/);
     });
 
-    it("says why it won't write without a folder of the process's own", () => {
+    it("says to restart a q that can't reload a module", () => {
       const message = explainKxdaError(
-        `${KXDA_LOAD_ERROR}no private folder to write it to: HOME is not set`,
+        `${KXDA_LOAD_ERROR}this q has no .Q.m.reuse to reload kxda with`,
       );
-      assert.match(message, /no folder of its own/);
-      assert.match(message, /won't use a shared temp folder/);
-      assert.match(message, /\$QHOME\/mod or on QPATH/);
-      assert.ok(message.endsWith("is not set"));
+      assert.ok(message.startsWith("The kxda module could not be reloaded: "));
+      assert.match(message, /Restart the q process/);
+      assert.ok(message.endsWith("reload kxda with"));
+    });
+
+    it("explains an empty search path with q's error", () => {
+      const message = explainKxdaError(
+        `${KXDA_LOAD_ERROR}the module search path (.Q.m.SP) is empty`,
+      );
+      assert.match(message, /could not be loaded\.\nq error: '/);
+      assert.match(message, /is empty$/);
     });
 
     it("keeps the q error of any other labelled failure", () => {
@@ -362,6 +538,36 @@ describe("kxda", () => {
     });
   });
 
+  describe("KXDA_NOT_LOADED", () => {
+    it("says the Data Explorer needs kxda, which isn't loaded", () => {
+      assert.strictEqual(
+        KXDA_NOT_LOADED,
+        "The Data Explorer needs the kxda q module, which isn't loaded on this process.",
+      );
+    });
+  });
+
+  describe("the messages a user sees", () => {
+    it("call it the kxda module, not the Data Explorer's backend or cache", () => {
+      const messages = [
+        explainKxdaNotAllowed("dev", "/p"),
+        explainKxdaNotAllowed("dev", "/p", true),
+        explainKxdaStale("dev"),
+        explainKxdaError(`${KXDA_LOAD_ERROR}could not write /p: no`),
+        explainKxdaError(
+          `${KXDA_LOAD_ERROR}this q has no .Q.m.reuse to reload kxda with`,
+        ),
+        explainKxdaError("'refused"),
+        explainKxdaNotLoaded(".kxda.open", "open"),
+        explainKxdaNotLoaded("open", "open", { how: "found", version: "1" }),
+        KXDA_NOT_LOADED,
+      ];
+      for (const message of messages) {
+        assert.doesNotMatch(message, /backend|Data Explorer's cache/, message);
+      }
+    });
+  });
+
   describe("explainKxdaNotLoaded", () => {
     it("says to run the query again, with q's first line", () => {
       assert.strictEqual(
@@ -388,13 +594,23 @@ describe("kxda", () => {
       assert.match(message, /no \.kxda\.open/);
       assert.match(
         message,
-        /Restart the q process to load the extension's version\./,
+        /Restart the q process to load the extension's version,/,
       );
       assert.match(
         message,
-        /If this q has \.Q\.m\.reuse, which KDB-X doesn't document, \.kxda:\.Q\.m\.reuse`kxda reloads it/,
+        /reload it without a restart with \.kxda:\.Q\.m\.reuse`kxda where this q has \.Q\.m\.reuse/,
       );
+      assert.doesNotMatch(message, /doesn't document/);
       assert.ok(message.endsWith("\nq error: 'open"));
+    });
+
+    it("says the same of an older copy of its own the loader just found", () => {
+      const message = explainKxdaNotLoaded("open", "open", {
+        how: "stale",
+        version: "1.0",
+      });
+      assert.ok(!message.startsWith(KXDA_NOT_LOADED));
+      assert.match(message, /Restart the q process/);
     });
   });
 });

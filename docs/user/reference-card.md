@@ -62,16 +62,20 @@ On a kdb connection the result stays on the q process, kept by the extension's
 `kxda` module, so paging, sorting and drilling read it there without running the
 query again; the tab's bar says how long the query took and when it ran. The
 first time on a process the extension loads `kxda` into `.kxda`. When none is
-installed on its module search path, it asks before writing a copy to the q
-process user's own folder (`~/.kx/vscode`, or `%LOCALAPPDATA%\kx-vscode` on
-Windows), never a shared temp folder. Choosing **Load** is remembered for that
-connection; `kdb.dataExplorer.loadBackend` set to `always` or `never` skips the
-question, and **KX: Reset Data Explorer Backend Permissions** forgets every
-answer. The tab holds one page of 250 rows at a time, so selecting, copying and
-fitting columns cover the page shown. Closing the tab frees the result on q; a
-result unused for 30 minutes expires (open tabs keep theirs), and the tab then
-offers to run the query again. On Insights the tab holds every row, and each
-drill runs the query again.
+installed on its module search path (`.Q.m.SP`), it asks before installing a
+copy in `~/.kx/mod`, or in the search path's first folder when `~/.kx/mod` isn't
+on it, so any q session on that host can then load it with ``.kxda:use`kxda``.
+The copy it installs is stamped with the extension's version on its first line,
+and replaced when a new version of the extension ships a changed module; a
+process still running an older copy gets a notice offering to reload it (which
+clears the results kept there) or to restart q. Choosing **Load** is remembered
+for that connection, updates included; `kdb.dataExplorer.loadBackend` set to
+`always` or `never` skips the question, and **KX: Reset Data Explorer Backend
+Permissions** forgets every answer. The tab holds one page of 250 rows at a
+time, so selecting, copying and fitting columns cover the page shown. Closing
+the tab frees the result on q; a result unused for 30 minutes expires (open tabs
+keep theirs), and the tab then offers to run the query again. On Insights the
+tab holds every row, and each drill runs the query again.
 
 In the Data Explorer, Ctrl+D (⌘D on macOS) runs the q in the expression bar, and
 Enter adds a new line. It runs on the tab's connection, as you, even in a tab an

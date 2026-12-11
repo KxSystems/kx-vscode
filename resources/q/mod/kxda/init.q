@@ -16,6 +16,12 @@
 
 version:"1.0"
 
+/ stamp: "" here. The copy the extension installs on the module search path has
+/ "kx-vscode <extension version> sha1:<hash of this file>" here, and the same on
+/ its first line, so the extension can tell its own copy, and which build, from
+/ any other.
+stamp:""
+
 / ttl: idle time before an entry expires; cap: bytes held in all; count: entries
 L:`ttl`cap`count!(0D00:30;1073741824;20)
 
@@ -256,4 +262,4 @@ setLimits:{[d]
     evict 0Ng;
     L}
 
-export:([version;open;steps;info;page;rowIds;cache;drop;touch;limits;setLimits])
+export:([version;stamp;open;steps;info;page;rowIds;cache;drop;touch;limits;setLimits])
