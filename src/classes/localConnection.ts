@@ -33,11 +33,14 @@ import {
   KxdaInfo,
   KxdaLoaded,
   kxdaLoaderCall,
+  KxdaMode,
+  kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
+  kxdaStamp,
   parseKxdaInfo,
   parseKxdaLoaded,
-  parseKxdaMissing,
+  parseKxdaWrite,
 } from "../utils/kxda";
 import { kdbOutputLog } from "../utils/loggers";
 import { MessageKind, notify } from "../utils/notifications";
@@ -164,9 +167,10 @@ export class LocalConnection {
   // used on this connection. A failure isn't kept, so the next use tries again
   // once the cause is fixed. It rejects with an explanation of the q error.
   // `mayWrite` says whether kxda may be written to a path on the q process's
-  // host, when it has to be; without it, nothing is written.
+  // host, when it has to be (`update` when that replaces an older copy of the
+  // extension's); without it, nothing is written.
   public ensureKxda(
-    mayWrite?: (path: string) => Promise<boolean>,
+    mayWrite?: (path: string, update: boolean) => Promise<boolean>,
   ): Promise<KxdaLoaded> {
     this.kxda ??= this.loadKxda(mayWrite).catch((error: unknown) => {
       this.kxda = undefined;
@@ -176,23 +180,47 @@ export class LocalConnection {
   }
 
   private async loadKxda(
-    mayWrite?: (path: string) => Promise<boolean>,
+    mayWrite?: (path: string, update: boolean) => Promise<boolean>,
   ): Promise<KxdaLoaded> {
-    const version: string = ext.context.extension.packageJSON.version ?? "0";
-    // First only look: loaded already, or installed on the search path
-    let reply = await this.sendKxdaLoader(version, "", false);
-    const path = parseKxdaMissing(reply);
-    if (path !== undefined) {
-      if (!(await mayWrite?.(path))) {
-        throw new Error(explainKxdaNotAllowed(this.connLabel, path));
+    const { stamp, text } = this.kxdaModule();
+    // First only look: loaded already, or a copy on the search path
+    let reply = await this.sendKxdaLoader(stamp, "", KxdaMode.Look);
+    const write = parseKxdaWrite(reply);
+    if (write) {
+      if (!(await mayWrite?.(write.path, write.update))) {
+        throw new Error(
+          explainKxdaNotAllowed(this.connLabel, write.path, write.update),
+        );
       }
-      reply = await this.sendKxdaLoader(
-        version,
-        readResource("mod", "kxda", "init.q"),
-        true,
-      );
+      reply = await this.sendKxdaLoader(stamp, text, KxdaMode.Write);
     }
+    return this.kxdaLoaded(reply);
+  }
 
+  // Loads the extension's kxda again into a process running an older copy,
+  // with .Q.m.reuse, updating the copy on the search path first if it has to.
+  // The process drops every result kept there. Asked for by the user.
+  public reloadKxda(): Promise<KxdaLoaded> {
+    const { stamp, text } = this.kxdaModule();
+    this.kxda = this.sendKxdaLoader(stamp, text, KxdaMode.Reload)
+      .then((reply) => this.kxdaLoaded(reply))
+      .catch((error: unknown) => {
+        this.kxda = undefined;
+        throw error;
+      });
+    return this.kxda;
+  }
+
+  // The module the extension ships, with its stamp, as it is written. Line
+  // ends are made \n first, so the hash doesn't depend on the checkout.
+  private kxdaModule() {
+    const version: string = ext.context.extension.packageJSON.version ?? "0";
+    const source = readResource("mod", "kxda", "init.q").replace(/\r\n/g, "\n");
+    const stamp = kxdaStamp(version, source);
+    return { stamp, text: kxdaModuleText(stamp, source) };
+  }
+
+  private kxdaLoaded(reply: unknown): KxdaLoaded {
     const loaded = parseKxdaLoaded(reply);
     if (!loaded) {
       throw new Error(
@@ -212,17 +240,14 @@ export class LocalConnection {
   // Sends the loader, as text through runQQuery on a secured process, whose
   // own evaluator takes code only that way. Rejects with q's error explained.
   private async sendKxdaLoader(
-    version: string,
+    stamp: string,
     source: string,
-    write: boolean,
+    mode: KxdaMode,
   ): Promise<unknown> {
     try {
       return this.useAPI
-        ? await this.runQQueryText(
-            kxdaLoaderCall(version, source, write),
-            "text",
-          )
-        : await this.executeQueryRaw(KXDA_LOADER, [version, source, write]);
+        ? await this.runQQueryText(kxdaLoaderCall(stamp, source, mode), "text")
+        : await this.executeQueryRaw(KXDA_LOADER, [stamp, source, mode]);
     } catch (error) {
       throw new Error(explainKxdaError(errorMessage(error)));
     }

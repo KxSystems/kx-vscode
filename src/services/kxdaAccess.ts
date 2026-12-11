@@ -87,20 +87,27 @@ export const LOAD_BACKEND = "Load";
 /**
  * Whether kxda may be written to `path` on the host of connection `label`'s
  * q process: as the setting says, or as the user answers, once per
- * connection. An answer of Load is saved for the connection.
+ * connection. `update` when it replaces an older copy of the extension's. An
+ * answer of Load is saved for the connection, and covers later updates.
  */
 export async function mayWriteBackend(
   label: string,
   path: string,
+  update = false,
 ): Promise<boolean> {
   const setting = loadBackendSetting();
   if (setting !== "ask") return setting === "always";
   if (isBackendAllowed(label)) return true;
+  const what = update
+    ? `This replaces the older copy at ${path} on that q process's host and loads it.`
+    : `This installs it at ${path} on that q process's host and loads it.`;
   const answer = await window.showInformationMessage(
-    `Load the Data Explorer's backend on ${label}?`,
+    update
+      ? `Update the kxda module on ${label}?`
+      : `Load the kxda module on ${label}?`,
     {
       modal: true,
-      detail: `This writes the kxda module, the Data Explorer's q code with none of your data, to ${path} on that q process's host, and loads it there. If you load it, that is remembered for ${label} (KX: Reset Data Explorer Backend Permissions forgets it).`,
+      detail: `The Data Explorer needs the kxda q module to work. ${what}`,
     },
     LOAD_BACKEND,
   );

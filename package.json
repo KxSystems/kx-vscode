@@ -190,12 +190,12 @@
             "never"
           ],
           "enumDescriptions": [
-            "Ask once for each connection before writing the Data Explorer's backend to the q process's host; the answer is saved",
-            "Write and load it without asking",
+            "Ask once for each connection before installing the Data Explorer's backend on the q process's host; the answer is saved",
+            "Install, update and load it without asking",
             "Never write it: the Data Explorer only uses a kxda already loaded on the process, or installed on its module search path"
           ],
           "default": "ask",
-          "markdownDescription": "Whether the Data Explorer may write its backend, the `kxda` q module, to a q process's host (the q user's `~/.kx/vscode`, or `%LOCALAPPDATA%\\kx-vscode` on Windows) to load it there, when it isn't already loaded or installed. **KX: Reset Data Explorer Backend Permissions** forgets the answers given.",
+          "markdownDescription": "Whether the Data Explorer may install its backend, the `kxda` q module, on a q process's host so it can load it there, when it isn't already loaded or installed: in `~/.kx/mod` when that is on the process's module search path (`.Q.m.SP`), otherwise in the search path's first folder, so any q session there can load it with ``.kxda:use`kxda``. The same answer lets the extension update the copy it installed. **KX: Reset Data Explorer Backend Permissions** forgets the answers given.",
           "scope": "application"
         },
         "kdb.mcp.enabled": {

@@ -787,8 +787,161 @@ describe("dataExplorerCommand", () => {
           const may = sinon.stub(kxdaAccess, "mayWriteBackend").resolves(false);
           await dataExplorerCommand.openDataExplorer(editor("t"));
           const mayWrite = ensure.firstCall.args[0];
-          assert.strictEqual(await mayWrite("/p/kxda/init.q"), false);
-          sinon.assert.calledOnceWithExactly(may, "conn", "/p/kxda/init.q");
+          assert.strictEqual(await mayWrite("/p/kxda/init.q", false), false);
+          sinon.assert.calledOnceWithExactly(
+            may,
+            "conn",
+            "/p/kxda/init.q",
+            false,
+          );
+        });
+
+        it("passes on whether the write updates an older copy", async () => {
+          connectToKdb("conn");
+          open.resolves(info);
+          fetch.resolves(page);
+          const may = sinon.stub(kxdaAccess, "mayWriteBackend").resolves(true);
+          await dataExplorerCommand.openDataExplorer(editor("t"));
+          await ensure.firstCall.args[0]("/p/kxda/init.q", true);
+          sinon.assert.calledOnceWithExactly(
+            may,
+            "conn",
+            "/p/kxda/init.q",
+            true,
+          );
+        });
+
+        describe("an older kxda of its own on the process", () => {
+          let warn: sinon.SinonStub;
+          let inform: sinon.SinonStub;
+          let reload: sinon.SinonStub;
+          let setting: sinon.SinonStub;
+          // The notice is shown once per connection a session, so each test
+          // uses a connection of its own
+          let labels = 0;
+          const label = () => `stale-${++labels}`;
+          // The notice runs beside the query, which doesn't wait for it
+          const settle = async () => {
+            for (let i = 0; i < 10; i++) {
+              await new Promise((done) => setImmediate(done));
+            }
+          };
+
+          beforeEach(() => {
+            ensure.resolves({ how: "stale", version: "1.0" });
+            open.resolves(info);
+            fetch.resolves(page);
+            warn = sinon.stub(vscode.window, "showWarningMessage");
+            inform = sinon.stub(vscode.window, "showInformationMessage");
+            reload = sinon
+              .stub(LocalConnection.prototype, "reloadKxda")
+              .resolves({ how: "reloaded", version: "1.1" });
+            setting = sinon
+              .stub(kxdaAccess, "loadBackendSetting")
+              .returns("ask");
+          });
+
+          it("still shows the result, and says it's out of date", async () => {
+            const name = label();
+            connectToKdb(name);
+            warn.resolves(undefined);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            assert.strictEqual(setResult.lastCall.args[0].kind, "table");
+            sinon.assert.calledOnce(warn);
+            const [message, ...items] = warn.firstCall.args;
+            assert.ok(
+              message.startsWith(`The kxda module on ${name} is out of date: `),
+            );
+            assert.deepStrictEqual(items, ["Reload kxda", "Keep Using It"]);
+            sinon.assert.notCalled(reload);
+          });
+
+          it("says so once per connection", async () => {
+            connectToKdb(label());
+            warn.resolves(undefined);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.calledOnce(warn);
+            connectToKdb(label());
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.calledTwice(warn);
+          });
+
+          it("reloads it on Reload, and says the results were cleared", async () => {
+            const name = label();
+            const conn = connectToKdb(name);
+            warn.resolves("Reload kxda");
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.calledOnce(reload);
+            assert.strictEqual(reload.firstCall.thisValue, conn);
+            sinon.assert.calledOnce(inform);
+            assert.ok(
+              inform.firstCall.args[0].startsWith(
+                `kxda 1.1 is now loaded on ${name}. The results the Data Explorer kept there were cleared`,
+              ),
+            );
+          });
+
+          it("doesn't reload on Keep Using It", async () => {
+            connectToKdb(label());
+            warn.resolves("Keep Using It");
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.notCalled(reload);
+            sinon.assert.notCalled(inform);
+          });
+
+          it("doesn't offer a reload when loadBackend is never", async () => {
+            connectToKdb(label());
+            setting.returns("never");
+            warn.resolves(undefined);
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            const [, ...items] = warn.firstCall.args;
+            assert.deepStrictEqual(items, ["Keep Using It"]);
+          });
+
+          it("says to restart q when the reload still finds an older copy", async () => {
+            connectToKdb(label());
+            warn.onFirstCall().resolves("Reload kxda");
+            reload.resolves({ how: "stale", version: "1.0" });
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.calledTwice(warn);
+            assert.match(
+              warn.secondCall.args[0],
+              /^The kxda module on stale-\d+ was reloaded, but q loaded an older copy/,
+            );
+            assert.match(warn.secondCall.args[0], /Restart the q process/);
+            sinon.assert.notCalled(inform);
+          });
+
+          it("shows a failed reload as an error", async () => {
+            connectToKdb(label());
+            warn.resolves("Reload kxda");
+            reload.rejects(new Error("kxda could not be reloaded"));
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            const notify = notifications.notify as sinon.SinonStub;
+            const shown = notify
+              .getCalls()
+              .find((call) => call.args[1] === notifications.MessageKind.ERROR);
+            assert.ok(shown);
+            assert.match(shown.args[0], /kxda could not be reloaded/);
+            sinon.assert.notCalled(inform);
+          });
+
+          it("isn't shown for a .kxda that isn't stale", async () => {
+            connectToKdb(label());
+            ensure.resolves({ how: "found", version: "1.0" });
+            await dataExplorerCommand.openDataExplorer(editor("t"));
+            await settle();
+            sinon.assert.notCalled(warn);
+          });
         });
 
         it("isn't cut when the page holds every row", async () => {

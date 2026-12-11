@@ -78,14 +78,42 @@ describe("kxdaAccess", () => {
 
     it("asks in a modal naming the connection and the path", async () => {
       ask.resolves(undefined);
-      await mayWriteBackend("dev", "/h/.kx/vscode/1/mod/kxda/init.q");
+      await mayWriteBackend("dev", "/h/.kx/mod/kxda/init.q");
       sinon.assert.calledOnce(ask);
       const [message, options, button] = ask.firstCall.args;
-      assert.match(message, /on dev\?$/);
+      assert.match(message, /^Load the kxda module on dev\?$/);
       assert.strictEqual(options.modal, true);
-      assert.match(options.detail, /\/h\/\.kx\/vscode\/1\/mod\/kxda\/init\.q/);
-      assert.match(options.detail, /none of your data/);
+      assert.match(
+        options.detail,
+        /^The Data Explorer needs the kxda q module to work\./,
+      );
+      assert.match(options.detail, /installs it at/);
+      assert.match(options.detail, /\/h\/\.kx\/mod\/kxda\/init\.q/);
+      assert.doesNotMatch(options.detail, /none of your data|remembered/);
       assert.strictEqual(button, LOAD_BACKEND);
+    });
+
+    it("asks to update an older copy of its own, saying so", async () => {
+      ask.resolves(undefined);
+      await mayWriteBackend("dev", "/h/.kx/mod/kxda/init.q", true);
+      const [message, options, button] = ask.firstCall.args;
+      assert.match(message, /^Update the kxda module on dev\?$/);
+      assert.match(options.detail, /needs the kxda q module to work/);
+      assert.match(options.detail, /replaces the older copy at/);
+      assert.match(options.detail, /\/h\/\.kx\/mod\/kxda\/init\.q/);
+      assert.strictEqual(button, LOAD_BACKEND);
+    });
+
+    it("doesn't ask about an update once Load is saved", async () => {
+      await setBackendAllowed("dev", true);
+      assert.strictEqual(await mayWriteBackend("dev", "/p", true), true);
+      sinon.assert.notCalled(ask);
+    });
+
+    it("refuses an update without asking when set to never", async () => {
+      setting = "never";
+      assert.strictEqual(await mayWriteBackend("dev", "/p", true), false);
+      sinon.assert.notCalled(ask);
     });
 
     it("saves a Load for the connection, and doesn't ask again", async () => {
