@@ -138,7 +138,7 @@ describe("MCP commands", () => {
       assert.strictEqual(options.modal, true);
       assert.match(
         options.detail ?? "",
-        /Don't type passwords or other credentials/,
+        /Do not enter passwords or other credentials/,
       );
       assert.strictEqual(mcpAccess.isMcpAllowed(LOCAL_NODE_LABEL), true);
       assert.strictEqual(

@@ -354,58 +354,82 @@ describe("MCP tools", () => {
       addLocal("local-q", true);
       await setMcpAccess(nodeName("local-q"), true);
       sinon.stub(dataExplorerCommand, "showAgentQuery").resolves({
-        kind: "table",
-        table: {
-          columns: [
-            {
-              field: "s",
-              name: "s",
-              type: "symbols (g)",
-              attribute: "grouped",
-              isKey: true,
-              numeric: false,
-              drillable: false,
-            },
-            {
-              field: "n",
-              name: "n",
-              type: "general",
-              isKey: false,
-              numeric: false,
-              drillable: true,
-            },
-          ],
-          rows: [{ s: "secret_value", n: "1 2" }],
-          total: 7,
-          truncated: false,
-          warnings: ["cut short"],
+        id: "tab-1",
+        ran: { ms: 35, at: 0, cached: true },
+        result: {
+          kind: "table",
+          table: {
+            columns: [
+              {
+                field: "s",
+                name: "s",
+                type: "symbols (g)",
+                attribute: "grouped",
+                isKey: true,
+                numeric: false,
+                drillable: false,
+              },
+              {
+                field: "n",
+                name: "n",
+                type: "general",
+                isKey: false,
+                numeric: false,
+                drillable: true,
+              },
+            ],
+            rows: [{ s: "secret_value", n: "1 2" }],
+            total: 7,
+            truncated: false,
+            warnings: ["cut short"],
+          },
         },
       });
 
       const result = await show(nodeName("local-q"), "t");
-      const body = JSON.parse(result.content[0].text);
+      const reply = result.content[0].text;
 
       assert.strictEqual(result.isError, false);
-      assert.strictEqual(body.window, "test-workspace");
-      assert.deepStrictEqual(body.shown, {
-        kind: "table",
-        rows: 7,
-        rowsInTable: 1,
-        columns: [
-          { name: "s", type: "symbols (g)", attribute: "grouped", key: true },
-          { name: "n", type: "general", nested: true },
-        ],
-        warnings: ["cut short"],
-      });
-      assert.ok(!result.content[0].text.includes("secret_value"));
+      assert.ok(
+        reply.startsWith(
+          [
+            "window: test-workspace",
+            "id: tab-1",
+            "runtime_ms: 35",
+            "kind: table",
+            "count: 7",
+            "paging:",
+            "  size: 250",
+            "  current: 0",
+            "columns[2]{name,type,attribute,key,nested}:",
+            "  s,symbols (g),grouped,true,",
+            "  n,general,,,true",
+            "warnings[1]: cut short",
+          ].join("\n"),
+        ),
+        reply,
+      );
+      assert.ok(!reply.includes("secret_value"));
+    });
+
+    it("tells the agent to sort with update_data_explorer", async () => {
+      addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      sinon
+        .stub(dataExplorerCommand, "showAgentQuery")
+        .resolves({ id: "tab-1", result: { kind: "empty" } });
+
+      const result = await show(nodeName("local-q"), "t");
+
+      assert.match(result.content[0].text, /sort.*update_data_explorer/);
     });
 
     it("reports a q error as an error result", async () => {
       addLocal("local-q", true);
       await setMcpAccess(nodeName("local-q"), true);
-      sinon
-        .stub(dataExplorerCommand, "showAgentQuery")
-        .resolves({ kind: "error", message: `${queryConstants.error}type` });
+      sinon.stub(dataExplorerCommand, "showAgentQuery").resolves({
+        result: { kind: "error", message: `${queryConstants.error}type` },
+      });
 
       const result = await show(nodeName("local-q"), "1+`a");
 
@@ -413,37 +437,53 @@ describe("MCP tools", () => {
       assert.strictEqual(result.content[0].text, `${queryConstants.error}type`);
     });
 
-    it("runs the q, and each later drill, on the allowed connection", async () => {
+    it("runs the q on the allowed connection, within the query timeout", async () => {
       const conn = addLocal("local-q", true);
       await setMcpAccess(nodeName("local-q"), true);
-      const execute = sinon.stub(conn, "executeQuery").resolves("ok");
       const showAgentQuery = sinon
         .stub(dataExplorerCommand, "showAgentQuery")
-        .resolves({ kind: "empty" });
+        .resolves({ result: { kind: "empty" } });
 
       await show(nodeName("local-q"), "t");
-      const [label, code, run] = showAgentQuery.firstCall.args;
+      const [label, code, agent] = showAgentQuery.firstCall.args;
       assert.strictEqual(label, nodeName("local-q"));
       assert.strictEqual(code, "t");
 
-      assert.strictEqual(await run("til 3;"), "ok");
-      sinon.assert.calledWith(execute, "til 3", ".", false, false);
+      assert.strictEqual(agent.connection(), conn);
+      assert.strictEqual(await agent.bound(Promise.resolve("ok")), "ok");
     });
 
-    it("refuses a later drill once access is taken away", async () => {
-      const conn = addLocal("local-q", true);
+    it("gives up on the query after the query timeout", async () => {
+      addLocal("local-q", true);
       await setMcpAccess(nodeName("local-q"), true);
-      const execute = sinon.stub(conn, "executeQuery").resolves("ok");
       const showAgentQuery = sinon
         .stub(dataExplorerCommand, "showAgentQuery")
-        .resolves({ kind: "empty" });
+        .resolves({ result: { kind: "empty" } });
       await show(nodeName("local-q"), "t");
-      const run = showAgentQuery.firstCall.args[2];
+      const agent = showAgentQuery.firstCall.args[2];
+      const clock = sinon.useFakeTimers();
+      try {
+        const pending = agent.bound(new Promise(() => undefined));
+        const failed = assert.rejects(pending, /execution budget/);
+        await clock.tickAsync(62_000);
+        await failed;
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it("refuses the connection once access is taken away", async () => {
+      addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      const showAgentQuery = sinon
+        .stub(dataExplorerCommand, "showAgentQuery")
+        .resolves({ result: { kind: "empty" } });
+      await show(nodeName("local-q"), "t");
+      const agent = showAgentQuery.firstCall.args[2];
 
       await setMcpAccess(nodeName("local-q"), false);
 
-      await assert.rejects(run("t"), /not allowed for MCP/);
-      sinon.assert.notCalled(execute);
+      assert.throws(() => agent.connection(), /not allowed for MCP/);
     });
   });
 
@@ -498,12 +538,24 @@ describe("MCP tools", () => {
       return tools.get("get_data_explorer_state")!({});
     }
 
-    function sortBy(column: string, direction: string): Promise<ToolResult> {
-      return tools.get("sort_data_explorer")!({ column, direction });
+    function sortBy(
+      column: string,
+      direction: string,
+      id?: string,
+    ): Promise<ToolResult> {
+      return tools.get("update_data_explorer")!({
+        id,
+        sort: { column, direction },
+      });
     }
+
+    // The tab as the command keeps it on q, when it does
+    let agentTab: sinon.SinonStub;
 
     beforeEach(async () => {
       await setMcpAccess(nodeName("local-q"), true);
+      sinon.stub(DataExplorerPanel, "tabId").returns("tab-1");
+      agentTab = sinon.stub(dataExplorerCommand, "agentTab").returns(undefined);
     });
 
     describe("get_data_explorer_state", () => {
@@ -560,23 +612,85 @@ describe("MCP tools", () => {
         });
 
         const result = await getState();
-        const body = JSON.parse(result.content[0].text);
 
         assert.strictEqual(result.isError, false);
-        assert.strictEqual(body.query, "select from t");
-        assert.strictEqual(body.connection, nodeName("local-q"));
-        assert.deepStrictEqual(body.drillPath, [{ row: 0, column: "price" }]);
-        assert.deepStrictEqual(body.sort, {
-          column: "price",
-          direction: "descending",
+        assert.strictEqual(
+          result.content[0].text,
+          [
+            `connection: ${nodeName("local-q")}`,
+            "query: select from t",
+            "path[1]{row,column}:",
+            "  0,price",
+            "sort:",
+            "  column: price",
+            "  direction: descending",
+            "paging:",
+            "  size: 250",
+            "  current: 0",
+            "  pages: 1",
+            "kind: table",
+            "count: 2",
+            "columns[2]{name,type}:",
+            "  #,",
+            "  price,floats",
+            "focusedRow: 1",
+            "selectedCells: 1",
+            "selected[1]{row,column,value}:",
+            '  1,price,"1.5"',
+            "fittedColumns[1]: price",
+          ].join("\n"),
+        );
+      });
+
+      it("gives q expressions for the kept data, not the data", async () => {
+        sinon.stub(DataExplorerPanel, "snapshot").returns({
+          state: explorer({ ran: { ms: 35, at: 0, cached: true } }),
+          view: { ...VIEW, page: 2, pages: 3 },
         });
-        assert.deepStrictEqual(body.page, { page: 1, of: 1, rowsPerPage: 250 });
-        assert.strictEqual(body.selectedCells, 1);
-        assert.deepStrictEqual(body.selected, [
-          { row: 1, column: "price", value: "1.5" },
-        ]);
-        assert.deepStrictEqual(body.fittedColumns, ["price"]);
-        assert.strictEqual(body.shown.kind, "table");
+        agentTab.returns({
+          id: "8c6b8b64-6815-6084-0a3e-178401251b68",
+          query: "select from t",
+          connLabel: nodeName("local-q"),
+          path: [],
+          step: 1,
+          info: {},
+          sort: { field: "px_1", direction: "ascending" },
+        });
+
+        const reply = (await getState()).content[0].text;
+
+        assert.ok(
+          reply.startsWith("id: 8c6b8b64-6815-6084-0a3e-178401251b68\n"),
+        );
+        assert.match(reply, /^runtime_ms: 35$/m);
+        assert.match(reply, /^created: 1970-01-01T00:00:00.000Z$/m);
+        assert.match(reply, /^cached: true$/m);
+        assert.match(
+          reply,
+          /^sort:\n {2}column: price\n {2}direction: ascending$/m,
+        );
+        assert.match(
+          reply,
+          /^data: \.kxda\.cache\["G"\$"8c6b8b64-6815-6084-0a3e-178401251b68";1\]$/m,
+        );
+        assert.match(
+          reply,
+          /^rows: \.kxda\.page\["G"\$"8c6b8b64-6815-6084-0a3e-178401251b68";1;500;250\]$/m,
+        );
+        assert.ok(!reply.includes("2.5"));
+      });
+
+      it("refuses a tab that is closed or replaced", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+
+        const result = await tools.get("get_data_explorer_state")!({
+          id: "tab-0",
+        });
+
+        assert.strictEqual(result.isError, true);
+        assert.match(result.content[0].text, /No Data Explorer tab has id/);
       });
 
       it("says every column is fitted", async () => {
@@ -585,9 +699,9 @@ describe("MCP tools", () => {
           view: { ...VIEW, fitted: "all" },
         });
 
-        const body = JSON.parse((await getState()).content[0].text);
+        const reply = (await getState()).content[0].text;
 
-        assert.strictEqual(body.fittedColumns, "all");
+        assert.match(reply, /^fittedColumns: all$/m);
       });
 
       it("describes a tab whose page has not reported yet", async () => {
@@ -595,15 +709,15 @@ describe("MCP tools", () => {
           state: explorer({ result: { kind: "running" } }),
         });
 
-        const body = JSON.parse((await getState()).content[0].text);
+        const reply = (await getState()).content[0].text;
 
-        assert.deepStrictEqual(body.shown, { kind: "running" });
-        assert.strictEqual(body.selectedCells, 0);
-        assert.strictEqual(body.sort, undefined);
+        assert.match(reply, /^kind: running$/m);
+        assert.match(reply, /^sort: none$/m);
+        assert.doesNotMatch(reply, /selected/);
       });
     });
 
-    describe("sort_data_explorer", () => {
+    describe("update_data_explorer", () => {
       it("sorts by the column's name, and reports what the tab then shows", async () => {
         const state = explorer();
         sinon.stub(DataExplorerPanel, "snapshot").returns({ state });
@@ -614,11 +728,53 @@ describe("MCP tools", () => {
         const result = await sortBy("price", "descending");
 
         sinon.assert.calledWith(sort, "px_1", "descending", state);
-        const body = JSON.parse(result.content[0].text);
-        assert.deepStrictEqual(body.sort, {
-          column: "price",
-          direction: "descending",
-        });
+        const reply = result.content[0].text;
+        assert.strictEqual(
+          reply.replace(/^runtime_ms: \d+$/m, "runtime_ms: 0"),
+          [
+            "id: tab-1",
+            "runtime_ms: 0",
+            "sort:",
+            "  column: price",
+            "  direction: descending",
+            "kind: table",
+            "count: 2",
+            "paging:",
+            "  size: 250",
+            "  current: 0",
+            "columns[2]{name,type}:",
+            "  #,",
+            "  price,floats",
+          ].join("\n"),
+        );
+        assert.ok(!reply.includes("2.5"));
+      });
+
+      it("acts on the tab its id or focused names", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        const sort = sinon
+          .stub(DataExplorerPanel, "sort")
+          .resolves({ state: explorer(), view: VIEW });
+
+        await sortBy("price", "ascending", "tab-1");
+        await sortBy("price", "ascending", "focused");
+
+        sinon.assert.calledTwice(sort);
+      });
+
+      it("refuses a tab that is closed or replaced", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        const sort = sinon.stub(DataExplorerPanel, "sort");
+
+        const result = await sortBy("price", "ascending", "tab-0");
+
+        assert.strictEqual(result.isError, true);
+        assert.match(result.content[0].text, /No Data Explorer tab has id/);
+        sinon.assert.notCalled(sort);
       });
 
       it("finds a column by its field too", async () => {
@@ -699,11 +855,140 @@ describe("MCP tools", () => {
           assert.strictEqual(result.isError, true);
           assert.match(
             result.content[0].text,
-            /hasn't answered within the 60-second limit.*get_data_explorer_state/,
+            /hasn't sorted within the 60-second limit.*get_data_explorer_state/,
           );
         } finally {
           clock.restore();
         }
+      });
+
+      describe("a tab kept in q", () => {
+        let update: sinon.SinonStub;
+        const KEPT: dataExplorerCommand.AgentTab = {
+          id: "tab-1",
+          query: "select from t",
+          connLabel: nodeName("local-q"),
+          path: [],
+          step: 0,
+          info: <any>{},
+        };
+
+        beforeEach(() => {
+          sinon
+            .stub(DataExplorerPanel, "snapshot")
+            .returns({ state: explorer() });
+          agentTab.returns(KEPT);
+          update = sinon.stub(dataExplorerCommand, "updateAgentTab").resolves({
+            id: "tab-1",
+            result: { kind: "table", table: TABLE },
+          });
+        });
+
+        function updateWith(
+          request: Record<string, unknown>,
+        ): Promise<ToolResult> {
+          return tools.get("update_data_explorer")!(request);
+        }
+
+        it("sorts in q, by the column's field, without the webview", async () => {
+          const sort = sinon.stub(DataExplorerPanel, "sort");
+          agentTab.onSecondCall().returns({
+            ...KEPT,
+            sort: { field: "px_1", direction: "descending" },
+          });
+
+          const result = await sortBy("price", "descending");
+
+          sinon.assert.notCalled(sort);
+          assert.deepStrictEqual(update.firstCall.args[0].sort, {
+            field: "px_1",
+            direction: "descending",
+          });
+          assert.match(
+            result.content[0].text,
+            /^sort:\n {2}column: price\n {2}direction: descending$/m,
+          );
+        });
+
+        it("passes a query, back, drill and page on, with the column's field", async () => {
+          addLocal("local-q", true);
+          await updateWith({
+            query: "select from u",
+            back: 1,
+            drill: { row: 3, column: "price" },
+            page: 2,
+          });
+
+          assert.deepStrictEqual(update.firstCall.args[0], {
+            query: "select from u",
+            back: 1,
+            drill: { row: 3, field: "px_1" },
+            sort: undefined,
+            page: 2,
+          });
+          // The agent's runs are checked through MCP, on the tab's connection
+          const agent = update.firstCall.args[1];
+          assert.strictEqual(agent.connection().connLabel, nodeName("local-q"));
+        });
+
+        it("names the columns when a drill's column isn't in the table", async () => {
+          const result = await updateWith({
+            drill: { row: 0, column: "size" },
+          });
+
+          assert.strictEqual(result.isError, true);
+          assert.match(result.content[0].text, /no column 'size'/);
+          sinon.assert.notCalled(update);
+        });
+
+        it("leaves a column after a new query for q to check", async () => {
+          await updateWith({
+            query: "u",
+            sort: { column: "size", direction: "ascending" },
+          });
+
+          assert.deepStrictEqual(update.firstCall.args[0].sort, {
+            field: "size",
+            direction: "ascending",
+          });
+        });
+
+        it("says the page asked for and the drill path", async () => {
+          agentTab
+            .onSecondCall()
+            .returns({ ...KEPT, path: [{ row: 3, field: "n" }] });
+
+          const reply = (await updateWith({ page: 1 })).content[0].text;
+
+          assert.match(reply, /^path\[1\]\{row,column\}:\n {2}3,n$/m);
+          assert.match(reply, /^paging:\n {2}size: 250\n {2}current: 1$/m);
+          assert.match(reply, /^sort: none$/m);
+        });
+
+        it("reports q's error, and a tab taken meanwhile", async () => {
+          update.resolves({ result: { kind: "error", message: "type" } });
+          const failed = await updateWith({ page: 0 });
+          assert.strictEqual(failed.isError, true);
+          assert.strictEqual(failed.content[0].text, "type");
+
+          update.resolves(undefined);
+          const taken = await updateWith({ page: 0 });
+          assert.strictEqual(taken.isError, true);
+          assert.match(taken.content[0].text, /didn't change/);
+        });
+      });
+
+      it("only sorts a tab that doesn't keep its result in q", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        const update = sinon.stub(dataExplorerCommand, "updateAgentTab");
+
+        const result = await tools.get("update_data_explorer")!({ page: 1 });
+
+        assert.strictEqual(result.isError, true);
+        assert.match(result.content[0].text, /can only be sorted/);
+        sinon.assert.notCalled(update);
       });
 
       it("refuses a tab on a connection that isn't allowed", async () => {

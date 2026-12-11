@@ -284,22 +284,38 @@ describe("kxda", () => {
   });
 
   describe("explainKxdaNotAllowed", () => {
-    it("names the connection, the path and the ways to load it", () => {
+    it("says the install was declined and how to load it", () => {
       const text = explainKxdaNotAllowed("dev", "/p/kxda/init.q");
       assert.ok(
         text.startsWith(
-          "The Data Explorer needs the kxda q module, which isn't loaded on dev: ",
+          "The Data Explorer needs the kxda q module, which isn't loaded on dev. ",
         ),
       );
-      assert.match(text, /installing it at \/p\/kxda\/init\.q/);
-      assert.match(text, /kdb\.dataExplorer\.loadBackend/);
+      assert.match(
+        text,
+        /You chose not to allow installing kxda at \/p\/kxda\/init\.q/,
+      );
+      assert.match(text, /Run the query again and choose Install and load/);
       assert.match(text, /module search path \(\.Q\.m\.SP\)/);
     });
 
-    it("says an update of its own older copy wasn't allowed", () => {
+    it("says an update of its own older copy was declined", () => {
       const text = explainKxdaNotAllowed("dev", "/p/kxda/init.q", true);
-      assert.match(text, /holds an older kxda from this extension/);
-      assert.match(text, /updating it wasn't allowed/);
+      assert.match(
+        text,
+        /updating the older copy of kxda at \/p\/kxda\/init\.q/,
+      );
+      assert.match(text, /choose Update and load/);
+    });
+
+    it("names the setting when it turns installing off", () => {
+      const text = explainKxdaNotAllowed("dev", "/p/kxda/init.q", false, true);
+      assert.match(
+        text,
+        /Installing kxda at \/p\/kxda\/init\.q .* is turned off by the kdb\.dataExplorer\.loadBackend setting/,
+      );
+      assert.match(text, /Set it to ask or always/);
+      assert.doesNotMatch(text, /You chose/);
     });
   });
 

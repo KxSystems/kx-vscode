@@ -831,8 +831,14 @@ describe("dataExplorerCommand", () => {
             ensure.resolves({ how: "stale", version: "1.0" });
             open.resolves(info);
             fetch.resolves(page);
-            warn = sinon.stub(vscode.window, "showWarningMessage");
-            inform = sinon.stub(vscode.window, "showInformationMessage");
+            // Resolving by default: the extension's own notices, on timers
+            // of its own, may call these while a test waits
+            warn = sinon
+              .stub(vscode.window, "showWarningMessage")
+              .resolves(undefined);
+            inform = sinon
+              .stub(vscode.window, "showInformationMessage")
+              .resolves(undefined);
             reload = sinon
               .stub(LocalConnection.prototype, "reloadKxda")
               .resolves({ how: "reloaded", version: "1.1" });
@@ -1519,12 +1525,275 @@ describe("dataExplorerCommand", () => {
           });
         });
 
-        it("isn't used for an agent's tab", async () => {
-          const run = sinon.stub().resolves(1);
-          await dataExplorerCommand.showAgentQuery("conn", "t", run);
-          sinon.assert.calledWith(run, "t");
-          sinon.assert.notCalled(ensure);
-          sinon.assert.notCalled(open);
+        describe("an agent's tab", () => {
+          // The agent's connection, as MCP's check gives it, and its timeout
+          function agentOn(conn: LocalConnection) {
+            return {
+              connection: sinon.stub().returns(conn),
+              bound: sinon.stub().callsFake((run: Promise<unknown>) => run),
+            };
+          }
+
+          function agentConn() {
+            const conn = Object.create(LocalConnection.prototype);
+            conn.connLabel = "conn";
+            return conn;
+          }
+
+          it("runs the agent's q once through .kxda.open, on the connection MCP gives", async () => {
+            const conn = agentConn();
+            const agent = agentOn(conn);
+            open.resolves(info);
+            fetch.resolves(page);
+            const shown = await dataExplorerCommand.showAgentQuery(
+              "conn",
+              "t",
+              agent,
+            );
+            sinon.assert.calledOnce(agent.connection);
+            assert.strictEqual(ensure.firstCall.thisValue, conn);
+            assert.strictEqual(open.firstCall.thisValue, conn);
+            sinon.assert.calledOnceWithExactly(open, "tab-1", "t", ".");
+            sinon.assert.notCalled(retrieve);
+            sinon.assert.notCalled(execute);
+            assert.strictEqual(shown?.result.kind, "table");
+            assert.strictEqual(shown?.id, "tab-1");
+            assert.strictEqual(shown?.ran?.ms, 1234);
+            assert.strictEqual(shown?.ran?.cached, true);
+          });
+
+          it("bounds the open by MCP's timeout", async () => {
+            const agent = agentOn(agentConn());
+            open.resolves(info);
+            fetch.resolves(page);
+            await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+            sinon.assert.calledOnce(agent.bound);
+            assert.strictEqual(
+              agent.bound.firstCall.args[0],
+              open.firstCall.returnValue,
+            );
+          });
+
+          it("shows a timeout as an error, keeping nothing", async () => {
+            const agent = agentOn(agentConn());
+            agent.bound.rejects(new Error("timed out"));
+            open.resolves(info);
+            const shown = await dataExplorerCommand.showAgentQuery(
+              "conn",
+              "t",
+              agent,
+            );
+            assert.deepStrictEqual(shown?.result, {
+              kind: "error",
+              message: "timed out",
+            });
+            assert.strictEqual(shown?.id, undefined);
+          });
+
+          it("shows MCP's refusal, without loading kxda or running anything", async () => {
+            const agent = agentOn(agentConn());
+            agent.connection.throws(new Error("not allowed"));
+            const shown = await dataExplorerCommand.showAgentQuery(
+              "conn",
+              "t",
+              agent,
+            );
+            assert.deepStrictEqual(shown?.result, {
+              kind: "error",
+              message: "not allowed",
+            });
+            sinon.assert.notCalled(ensure);
+            sinon.assert.notCalled(open);
+          });
+
+          it("drills into the kept result, without running the query again", async () => {
+            const agent = agentOn(agentConn());
+            open.resolves(info);
+            fetch.resolves(page);
+            await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+            stepsAnswer(1);
+            shownAt().handlers.drill([{ row: 17, field: "n" }]);
+            await settle();
+            sinon.assert.calledWith(
+              call,
+              `.kxda.steps["tab-1";enlist ${DRILL_17_N}]`,
+            );
+            sinon.assert.calledOnce(open);
+            sinon.assert.notCalled(execute);
+          });
+
+          it("sorts the kept result on q", async () => {
+            const agent = agentOn(agentConn());
+            open.resolves(info);
+            fetch.resolves(page);
+            await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+            stepsAnswer(1);
+            shownAt().handlers.sort("a", "descending");
+            await settle();
+            sinon.assert.calledWith(
+              call,
+              `.kxda.steps["tab-1";enlist ${SORT_A_DESC}]`,
+            );
+            sinon.assert.calledOnce(open);
+          });
+
+          it("runs the bar's q as the user, on the tab's connection", async () => {
+            const agent = agentOn(agentConn());
+            open.resolves(info);
+            fetch.resolves(page);
+            await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+            const mine = connectToKdb("conn");
+            sinon.stub(DataExplorerPanel, "snapshot").returns(undefined);
+            agent.connection.resetHistory();
+            shownAt().handlers.run("til 2");
+            await settle();
+            sinon.assert.notCalled(agent.connection);
+            assert.strictEqual(open.lastCall.thisValue, mine);
+            sinon.assert.calledWith(open, "tab-1", "til 2", ".");
+          });
+
+          it("resolves undefined when another query took the tab first", async () => {
+            setResult.returns(false);
+            open.resolves(info);
+            fetch.resolves(page);
+            const shown = await dataExplorerCommand.showAgentQuery(
+              "conn",
+              "t",
+              agentOn(agentConn()),
+            );
+            assert.strictEqual(shown, undefined);
+          });
+
+          describe("updateAgentTab", () => {
+            let agent: ReturnType<typeof agentOn>;
+
+            beforeEach(async () => {
+              agent = agentOn(agentConn());
+              open.resolves(info);
+              fetch.resolves(page);
+              await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+              fetch.resetHistory();
+            });
+
+            it("says what the tab keeps on q", () => {
+              const tab = dataExplorerCommand.agentTab();
+              assert.strictEqual(tab?.id, "tab-1");
+              assert.strictEqual(tab?.query, "t");
+              assert.strictEqual(tab?.connLabel, "conn");
+              assert.strictEqual(tab?.step, 0);
+              assert.deepStrictEqual(tab?.path, []);
+              assert.strictEqual(tab?.ran?.ms, 1234);
+            });
+
+            it("sorts the kept result on q, and says so", async () => {
+              stepsAnswer(1);
+              const shown = await dataExplorerCommand.updateAgentTab(
+                { sort: { field: "a", direction: "descending" } },
+                agent,
+              );
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";enlist ${SORT_A_DESC}]`,
+              );
+              sinon.assert.calledOnce(open);
+              assert.strictEqual(shown?.id, "tab-1");
+              assert.deepStrictEqual(dataExplorerCommand.agentTab()?.sort, {
+                field: "a",
+                direction: "descending",
+              });
+            });
+
+            it("drills, showing the path in the tab, and goes back up", async () => {
+              stepsAnswer(1);
+              await dataExplorerCommand.updateAgentTab(
+                { drill: { row: 17, field: "n" } },
+                agent,
+              );
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";enlist ${DRILL_17_N}]`,
+              );
+              assert.deepStrictEqual(shownAt().state.path, [
+                { row: 17, field: "n" },
+              ]);
+              assert.deepStrictEqual(dataExplorerCommand.agentTab()?.path, [
+                { row: 17, field: "n" },
+              ]);
+
+              stepsAnswer(0);
+              await dataExplorerCommand.updateAgentTab({ back: 1 }, agent);
+              sinon.assert.calledWith(call, '.kxda.steps["tab-1";()]');
+              assert.deepStrictEqual(shownAt().state.path, []);
+              sinon.assert.calledOnce(open);
+            });
+
+            it("shows a page, reading only it", async () => {
+              const shown = await dataExplorerCommand.updateAgentTab(
+                { page: 2 },
+                agent,
+              );
+              sinon.assert.calledOnceWithExactly(
+                fetch,
+                '.kxda.page["tab-1";0;500;250]',
+              );
+              assert.strictEqual(shown?.result.kind, "table");
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+            });
+
+            it("refuses a page past the last", async () => {
+              const shown = await dataExplorerCommand.updateAgentTab(
+                { page: 4 },
+                agent,
+              );
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  "There is no page 4: the table has 4 pages, numbered from 0.",
+              });
+              sinon.assert.notCalled(fetch);
+            });
+
+            it("runs a new query in the tab with the agent's checks", async () => {
+              const shown = await dataExplorerCommand.updateAgentTab(
+                { query: "u" },
+                agent,
+              );
+              sinon.assert.calledTwice(open);
+              sinon.assert.calledWith(open.secondCall, "tab-1", "u", ".");
+              sinon.assert.calledTwice(agent.connection);
+              assert.strictEqual(shown?.result.kind, "table");
+              assert.strictEqual(dataExplorerCommand.agentTab()?.query, "u");
+            });
+
+            it("changes nothing when asked for nothing", async () => {
+              const shown = await dataExplorerCommand.updateAgentTab({}, agent);
+              assert.strictEqual(shown?.id, "tab-1");
+              sinon.assert.notCalled(fetch);
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+            });
+
+            it("does nothing for a tab that keeps nothing on q", async () => {
+              dataExplorerCommand.forgetHeldResult();
+              const shown = await dataExplorerCommand.updateAgentTab(
+                { page: 1 },
+                agent,
+              );
+              assert.strictEqual(shown, undefined);
+              assert.strictEqual(dataExplorerCommand.agentTab(), undefined);
+            });
+          });
+
+          it("shows the empty table for blank q, without running it", async () => {
+            const agent = agentOn(agentConn());
+            const shown = await dataExplorerCommand.showAgentQuery(
+              "conn",
+              " ",
+              agent,
+            );
+            assert.deepStrictEqual(shown, { result: { kind: "empty" } });
+            sinon.assert.notCalled(agent.connection);
+            sinon.assert.notCalled(open);
+          });
         });
 
         it("isn't used on Insights", async () => {
@@ -1616,83 +1885,6 @@ describe("dataExplorerCommand", () => {
         await settle();
         sinon.assert.notCalled(execute);
         assert.match(setResult.lastCall.args[0].message, /more than one line/);
-      });
-    });
-
-    describe("showAgentQuery", () => {
-      it("runs the agent's q with its own run, not the connection", async () => {
-        const run = sinon
-          .stub()
-          .resolves(
-            structured([{ name: "a", type: "longs", values: ["1", "2"] }], 2),
-          );
-        const result = await dataExplorerCommand.showAgentQuery(
-          "conn",
-          "t",
-          run,
-        );
-        sinon.assert.calledWith(run, "t");
-        sinon.assert.notCalled(execute);
-        sinon.assert.notCalled(retrieve);
-        assert.strictEqual(result.kind, "table");
-        assert.deepStrictEqual(shownAt().state.connLabel, "conn");
-      });
-
-      it("drills with the agent's run too", async () => {
-        const run = sinon.stub().resolves(1);
-        await dataExplorerCommand.showAgentQuery("conn", "t", run);
-        shownAt().handlers.drill([{ row: 0, field: "a" }]);
-        await settle();
-        assert.ok((run.lastCall.args[0] as string).startsWith(DRILL_STEP));
-        sinon.assert.notCalled(execute);
-      });
-
-      it("runs the bar's q as the user, on the tab's connection", async () => {
-        const run = sinon.stub().resolves(1);
-        retrieve.returns({ connLabel: "conn" });
-        execute.resolves(2);
-        await dataExplorerCommand.showAgentQuery("conn", "t", run);
-        sinon.stub(DataExplorerPanel, "snapshot").returns(undefined);
-        run.resetHistory();
-        shownAt().handlers.run("til 2");
-        await settle();
-        sinon.assert.notCalled(run);
-        sinon.assert.calledWith(execute, "til 2", "conn", ".");
-      });
-
-      it("shows the error the agent's run throws", async () => {
-        const run = sinon.stub().rejects(new Error("not allowed"));
-        const result = await dataExplorerCommand.showAgentQuery(
-          "conn",
-          "t",
-          run,
-        );
-        assert.deepStrictEqual(result, {
-          kind: "error",
-          message: "not allowed",
-        });
-      });
-
-      it("resolves undefined when another query took the tab first", async () => {
-        const run = sinon.stub().resolves(1);
-        setResult.returns(false);
-        const result = await dataExplorerCommand.showAgentQuery(
-          "conn",
-          "t",
-          run,
-        );
-        assert.strictEqual(result, undefined);
-      });
-
-      it("shows the empty table for blank q, without running it", async () => {
-        const run = sinon.stub();
-        const result = await dataExplorerCommand.showAgentQuery(
-          "conn",
-          " ",
-          run,
-        );
-        assert.deepStrictEqual(result, { kind: "empty" });
-        sinon.assert.notCalled(run);
       });
     });
   });

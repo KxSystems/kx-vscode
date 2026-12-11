@@ -68,8 +68,8 @@ on it, so any q session on that host can then load it with ``.kxda:use`kxda``.
 The copy it installs is stamped with the extension's version on its first line,
 and replaced when a new version of the extension ships a changed module; a
 process still running an older copy gets a notice offering to reload it (which
-clears the results kept there) or to restart q. Choosing **Load** is remembered
-for that connection, updates included; `kdb.dataExplorer.loadBackend` set to
+clears the results kept there) or to restart q. Choosing **Install and load** is
+remembered for that connection, updates included; `kdb.dataExplorer.loadBackend` set to
 `always` or `never` skips the question, and **KX: Reset Data Explorer Backend
 Permissions** forgets every answer. The tab holds one page of 250 rows at a
 time, so selecting, copying and fitting columns cover the page shown. Closing

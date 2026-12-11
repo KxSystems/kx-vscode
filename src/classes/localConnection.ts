@@ -24,12 +24,17 @@ import {
   withErrorPrefix,
 } from "../models/queryResult";
 import { ServerObject } from "../models/serverObject";
+import { loadBackendSetting } from "../services/kxdaAccess";
 import { handleQueryResults } from "../utils/execution";
 import {
   explainKxdaError,
   explainKxdaNotAllowed,
   KXDA_LOAD_ERROR,
   KXDA_LOADER,
+  KXDA_TTL_CALL,
+  kxdaCacheCall,
+  KxdaCrumb,
+  kxdaDropCall,
   KxdaInfo,
   KxdaLoaded,
   kxdaLoaderCall,
@@ -37,7 +42,11 @@ import {
   kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
+  kxdaPageCall,
+  kxdaRowIdsCall,
   kxdaStamp,
+  kxdaStepsCall,
+  kxdaTouchCall,
   parseKxdaInfo,
   parseKxdaLoaded,
   parseKxdaWrite,
@@ -189,7 +198,12 @@ export class LocalConnection {
     if (write) {
       if (!(await mayWrite?.(write.path, write.update))) {
         throw new Error(
-          explainKxdaNotAllowed(this.connLabel, write.path, write.update),
+          explainKxdaNotAllowed(
+            this.connLabel,
+            write.path,
+            write.update,
+            loadBackendSetting() === "never",
+          ),
         );
       }
       reply = await this.sendKxdaLoader(stamp, text, KxdaMode.Write);
@@ -303,6 +317,65 @@ export class LocalConnection {
     return this.useAPI
       ? this.runQQueryText(code, "raw")
       : this.executeQueryRaw(code, []);
+  }
+
+  // Sets tab `id`'s breadcrumb trail on q, resolving with its last step's
+  // info, or undefined for a reply that isn't one. Rejects with q's error.
+  public async kxdaSteps(
+    id: string,
+    trail: KxdaCrumb[],
+  ): Promise<KxdaInfo | undefined> {
+    return parseKxdaInfo(await this.kxdaCall(kxdaStepsCall(id, trail)));
+  }
+
+  // The rows of one page of tab `id`'s step, as kxdaRead gives them
+  public kxdaPage(
+    id: string,
+    step: number,
+    offset: number,
+    size: number,
+  ): Promise<any> {
+    return this.kxdaRead(kxdaPageCall(id, step, offset, size));
+  }
+
+  // The whole of tab `id`'s step, as kxdaRead gives it: for a string, which
+  // is one value
+  public kxdaWhole(id: string, step: number): Promise<any> {
+    return this.kxdaRead(kxdaCacheCall(id, step));
+  }
+
+  // Each row's position in the step's object, for one page of tab `id`'s
+  // step. Rejects with q's error.
+  public async kxdaRowIds(
+    id: string,
+    step: number,
+    offset: number,
+    size: number,
+  ): Promise<number[]> {
+    const reply = await this.kxdaCall(kxdaRowIdsCall(id, step, offset, size));
+    // A single row comes back as an atom
+    return (Array.isArray(reply) ? reply : [reply]).map(Number);
+  }
+
+  // Forgets tab `id`'s result on q. Rejects with q's error.
+  public async kxdaDrop(id: string): Promise<void> {
+    await this.kxdaCall(kxdaDropCall(id));
+  }
+
+  // Marks tab `id`'s result as used now, so it doesn't expire. Rejects with
+  // q's error.
+  public async kxdaTouch(id: string): Promise<void> {
+    await this.kxdaCall(kxdaTouchCall(id));
+  }
+
+  // How long q keeps a result unused, in ms, or undefined when it can't say
+  public async kxdaTtlMs(): Promise<number | undefined> {
+    try {
+      const ttl = Number(await this.kxdaCall(KXDA_TTL_CALL));
+      return ttl > 0 ? ttl : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // Sends code as text through .vscode.runQQuery, as a secured process takes
