@@ -34,7 +34,7 @@ export function agentToolTimeoutSeconds(): number {
   return queryTimeoutSeconds() + TIMEOUT_GRACE_MS / 1000 + AGENT_MARGIN_SECONDS;
 }
 
-// The q execution budget for an agent query: q's \T should match it, and the
+// The q timeout for an agent query: q's \T should match it, and the
 // extension waits it plus TIMEOUT_GRACE_MS for the result or error to arrive
 export function queryTimeoutSeconds(): number {
   return workspace
@@ -100,12 +100,12 @@ export async function explainProcessStop(
   if (atLimit) {
     return {
       timedOut: true,
-      message: `The q process stopped the query after its ${current}-second execution limit. It is no longer running. Narrow the query, or ask the user to increase both kdb.mcp.queryTimeoutSeconds and the process's \\T, keeping them aligned. Codex users must regenerate their MCP configuration afterward.`,
+      message: `The q process stopped the query after its ${current}-second timeout. It is no longer running. Narrow the query, or ask the user to increase both kdb.mcp.queryTimeoutSeconds and the process's \\T, keeping them aligned. Codex users must regenerate their MCP configuration afterward.`,
     };
   }
   const seconds = Math.round(elapsedMs / 100) / 10;
   const limit = current
-    ? `, which doesn't match its ${current}-second execution limit, so it was interrupted or stopped, not necessarily by a timeout`
+    ? `, which doesn't match its ${current}-second timeout, so it was interrupted or stopped, not necessarily by the timeout`
     : "";
   return {
     timedOut: false,

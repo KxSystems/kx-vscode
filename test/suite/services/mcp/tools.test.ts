@@ -279,7 +279,7 @@ describe("MCP tools", () => {
         assert.strictEqual(result.isError, true);
         assert.match(
           result.content[0].text,
-          /exceeded its configured 60-second execution budget, and q did not respond within the additional 2-second grace period/,
+          /exceeded its configured 60-second timeout\. q did not confirm/,
         );
         // The log also calls notify, so pick out the warning by its kind
         const warnings = offered
@@ -464,7 +464,7 @@ describe("MCP tools", () => {
       const clock = sinon.useFakeTimers();
       try {
         const pending = agent.bound(new Promise(() => undefined));
-        const failed = assert.rejects(pending, /execution budget/);
+        const failed = assert.rejects(pending, /timeout/);
         await clock.tickAsync(62_000);
         await failed;
       } finally {
@@ -554,7 +554,8 @@ describe("MCP tools", () => {
 
     beforeEach(async () => {
       await setMcpAccess(nodeName("local-q"), true);
-      sinon.stub(DataExplorerPanel, "tabId").returns("tab-1");
+      sinon.stub(DataExplorerPanel, "tabId").returns("panel-1");
+      sinon.stub(dataExplorerCommand, "shownTabId").returns("tab-1");
       agentTab = sinon.stub(dataExplorerCommand, "agentTab").returns(undefined);
     });
 
@@ -649,6 +650,7 @@ describe("MCP tools", () => {
         });
         agentTab.returns({
           id: "8c6b8b64-6815-6084-0a3e-178401251b68",
+          key: "8c6b8b64-6815-6084-0a3e-178401251b68",
           query: "select from t",
           connLabel: nodeName("local-q"),
           path: [],
@@ -866,6 +868,7 @@ describe("MCP tools", () => {
         let update: sinon.SinonStub;
         const KEPT: dataExplorerCommand.AgentTab = {
           id: "tab-1",
+          key: "panel-1",
           query: "select from t",
           connLabel: nodeName("local-q"),
           path: [],
@@ -957,6 +960,17 @@ describe("MCP tools", () => {
           agentTab
             .onSecondCall()
             .returns({ ...KEPT, path: [{ row: 3, field: "n" }] });
+          // The page q read: the reply's page is the one the result holds
+          update.resolves({
+            id: "tab-1",
+            result: {
+              kind: "table",
+              table: {
+                ...TABLE,
+                page: { offset: 250, count: 600, rowIds: [250, 251] },
+              },
+            },
+          });
 
           const reply = (await updateWith({ page: 1 })).content[0].text;
 
