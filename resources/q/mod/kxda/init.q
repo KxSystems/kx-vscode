@@ -51,25 +51,48 @@ ent:{[g]
     E[g;`lastUsed]:.z.p;
     E g}
 
+/ whether o is a single value, one row as the explorer shows it: an atom, or
+/ a string, which the explorer shows whole rather than a character a row
+one:{[o] (0>type o) or 10h=type o}
+
 / the rows i of o, keeping a keyed table or dictionary keyed
 rowsOf:{[o;i]
     $[i~(::); o;
-      0>type o; o;
+      one o; o;
       99h=type o; (key[o] i)!value[o] i;
       o i]}
 
+/ x, or a function's text as q shows it: a function can't be paged, and the
+/ extension can't read one
+noFn:{$[100h<=type x; .Q.s1 x; x]}
+
+/ the columns of o as the explorer shows them: a table's, a dictionary's key
+/ and values, a list's values
+colNames:{[o] $[.Q.qt o; cols o; 99h=type o; `key`values; enlist`values]}
+
+/ signals unless o has column c, as q would otherwise give nulls for it
+hasCol:{[o;c]
+    if[not c in colNames o;
+        '"kxda: no column ",string[c],"; the columns are ",", " sv string colNames o];
+    }
+
 / the values of column c of o: a table's column, a dictionary's key or values,
-/ or a list itself
+/ a list itself, or a single value as a list of one
 colOf:{[o;c]
+    hasCol[o;c];
     $[.Q.qt o; (0!o) c;
       99h=type o; $[c~`key; key o; value o];
+      one o; enlist o;
       o]}
 
 / the row positions a view covers
-allRows:{[o;i] $[not i~(::); i; 0>type o; enlist 0; til count o]}
+allRows:{[o;i] $[not i~(::); i; one o; enlist 0; til count o]}
 
 / the nested value at row i, column c, as the explorer drills today
 drillVal:{[o;i;c]
+    hasCol[o;c];
+    if[(i<0) or i>=count o;
+        '"kxda: no row ",string[i],"; there are ",string[count o]," rows, numbered from 0"];
     $[.Q.qt o; (0!o)[i;c];
       99h=type o; $[c~`key; key[o] i; value[o] i];
       o i]}
@@ -93,7 +116,7 @@ applyStep:{[v;s]
              }[o]/[allRows[o;i]; bs];
          (o; ii)];
       k~`drill;
-        (drillVal[o;"j"$a`row;toSym a`column]; ::);
+        (noFn drillVal[o;"j"$a`row;toSym a`column]; ::);
       k~`plotType;
         v;
       '"kxda: unknown breadcrumb step ",string k]}
@@ -106,7 +129,7 @@ sizeOf:{[e]
 / keep only as many rows as fit under the cap; the entry is marked cut
 cutTo:{[e]
     d:e`data;
-    if[0>type d; :e];
+    if[one d; :e];
     m:floor count[d] * L[`cap] % e`size;
     d:m sublist d;
     e[`data]:d;
@@ -191,9 +214,9 @@ open:{[id;expr;ctx;ev]
     r:ev `code`ctx!(expr;ctx);
     ms:"j"$1e-6*"j"$.z.p-t0;
     if[r`error; :r];
-    d:r`data;
+    d:noFn r`data;
     if[-1h=type .Q.qp d; :`data`error`errorMsg!(::; 1b; "Partitioned and splayed tables cannot be cached; select from them instead")];
-    e:`expression`ctx`data`trail`views`created`lastUsed`size`total`cut!(expr; ctx; d; (); enlist (d;::); .z.p; .z.p; 0; count d; 0b);
+    e:`expression`ctx`data`trail`views`created`lastUsed`size`total`cut!(expr; ctx; d; (); enlist (d;::); .z.p; .z.p; 0; count allRows[d;::]; 0b);
     e[`size]:sizeOf e;
     if[e[`size] > L`cap; e:cutTo e];
     E[g]:e;

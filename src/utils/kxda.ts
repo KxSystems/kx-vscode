@@ -26,11 +26,12 @@
 import { createHash } from "crypto";
 
 // How .kxda came to be loaded:
-// - found: already loaded, by the user or an earlier run, and current or not
-//   the extension's
+// - found: already loaded, by the user or an earlier run, and current, a
+//   newer copy of the extension's, or not the extension's
 // - stale: already loaded, and an older copy of the extension's
 // - installed: a copy that isn't the extension's, found on the search path
-// - reused: the extension's current copy, found on the search path
+// - reused: the extension's current copy, or a newer one written by a newer
+//   extension, found on the search path
 // - written: the extension's copy, installed where there was none
 // - updated: the extension's copy, written over an older one of its own
 // - reloaded: loaded again into the running process, with .Q.m.reuse
@@ -75,15 +76,17 @@ export const KXDA_LOAD_ERROR = "kxda.load: ";
 
 const E = KXDA_LOAD_ERROR;
 
-// [stamp; the module's text; mode] -> "<how> <version>", or in Look mode,
-// "missing <path>" or "outdated <path>" when kxda would have to be written to
-// <path> first: nothing is written without leave. One line, as it is also
+// [stamp; the module's text; mode] -> "<how> <version>", or in Look mode, or
+// in any mode sent no module text, "missing <path>" or "outdated <path>" when
+// kxda would have to be written to <path> first: nothing is written without
+// leave. One line, as it is also
 // sent as text through .vscode.runQQuery, whose evaluator splits code into
 // lines.
 export const KXDA_LOADER = [
   "{[stamp;src;mode]",
   "has:{$[99h=type v:@[value;`.kxda;()]; `version in key v; 0b]};",
-  'state:{[stamp;how] s:$[`stamp in key .kxda; .kxda.stamp; ""]; $[10h<>type s; how; (s like "kx-vscode *") and not s~stamp; "stale"; how]," ",.kxda.version}[stamp];',
+  'older:{[a;b] v:{3#("J"$"." vs first "-" vs x),0 0 0}; a:v a; b:v b; i:first where a<>b; $[null i; 0b; a[i]<b[i]]};',
+  'state:{[older;stamp;how] s:$[`stamp in key .kxda; .kxda.stamp; ""]; $[10h<>type s; how; not s like "kx-vscode *"; how; s~stamp; how; older[(" " vs stamp)1; (" " vs s)1]; how; "stale"]," ",.kxda.version}[older;stamp];',
   'if[has[] and mode<2; :state "found"];',
   `sp:@[value;\`.Q.m.SP;{'"${E}no module search path (.Q.m.SP): ",x}];`,
   "if[10h=type sp; sp:enlist sp];",
@@ -95,13 +98,13 @@ export const KXDA_LOADER = [
   'l:$[count c; @[{first read0 hsym `$x}; first c; ""]; ""]; if[10h<>type l; l:""];',
   'p:"/ ",stamp;',
   'mine:$[count c; (first[c] like "*/kxda/init.q") and l like "/ kx-vscode *"; 0b];',
-  "how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; `updated];",
+  'how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; older[(" " vs p)2; (" " vs l)2]; `reused; `updated];',
   "f:$[count c; first c; [",
   ' w:.z.o like "w*"; n:{[w;x] $[w; lower x; x]}[w];',
   ' h:ssr[getenv $[w; `USERPROFILE; `HOME];"\\\\";"/"];',
   ' m:(n each sp)~\\:n h,"/.kx/mod";',
   ' $[any m; sp first where m; first sp],"/kxda/init.q"]];',
-  'if[(how in `written`updated) and mode=0; :$[how=`written; "missing "; "outdated "],f];',
+  'if[(how in `written`updated) and (mode=0) or 0=count src; :$[how=`written; "missing "; "outdated "],f];',
   `if[how in \`written\`updated; .[{[f;s] (hsym \`$f) 0: {$[count[x] and ""~last x; -1_x; x]} "\\n" vs s}; (f;src); {[f;e] '"${E}could not write ",f,": ",e}[f]]];`,
   `ld:$[mode=2; @[value; \`.Q.m.reuse; {'"${E}this q has no .Q.m.reuse to reload kxda with"}]; use];`,
   `.kxda:@[ld; \`kxda; {'"${E}",$[x; ".Q.m.reuse\`kxda"; "use\`kxda"]," failed: ",y}[mode=2]];`,

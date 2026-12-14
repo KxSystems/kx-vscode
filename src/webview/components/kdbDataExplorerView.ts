@@ -360,6 +360,29 @@ const styles = css`
     padding: 0;
   }
 
+  /* The strip along a header's right edge that drags the column wider or
+     narrower; a double-click fits the column to its data. th is sticky, so
+     it places the strip. */
+  th .resizer {
+    position: absolute;
+    top: 0;
+    right: -3px;
+    bottom: 0;
+    width: 6px;
+    z-index: 2;
+    cursor: col-resize;
+  }
+
+  th .resizer:hover,
+  th .resizer.active {
+    background-color: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
+  }
+
+  :host(.resizing),
+  :host(.resizing) * {
+    cursor: col-resize !important;
+  }
+
   /* The whole header cell is the sort button, drawn as the header it sits in. */
   th .sort {
     display: flex;
@@ -379,6 +402,15 @@ const styles = css`
 
   th .sort:hover {
     background-color: var(--vscode-list-hoverBackground);
+  }
+
+  /* The row numbers' header, which does not sort */
+  th .sort.label {
+    cursor: default;
+  }
+
+  th .sort.label:hover {
+    background: none;
   }
 
   th .sort .direction {
@@ -466,6 +498,10 @@ export class KdbDataExplorerView extends LitElement {
   @state() private sort?: SortState;
   // The columns fitted to their data, by field, or every column
   @state() private fitted: Set<string> | "all" = new Set();
+  // The columns dragged to a width, in characters, by field: over fitting
+  @state() private resized = new Map<string, number>();
+  // The column being dragged, while it is
+  @state() private resizing?: string;
   // The selected cells, each named by its row's position in the result, so
   // sorting and paging keep a selection on the same values, and its column
   @state() private selection = new Set<string>();
@@ -524,6 +560,7 @@ export class KdbDataExplorerView extends LitElement {
       } else {
         this.sort = undefined;
         this.fitted = new Set();
+        this.resized = new Map();
         this.page = 0;
       }
       // A result kept on q is sorted there, and says how
@@ -536,13 +573,10 @@ export class KdbDataExplorerView extends LitElement {
       }
     } else if (event.data?.command === "fitColumns") {
       const field = event.data.field;
-      if (field === undefined) {
-        this.fitted = "all";
-      } else if (this.fitted !== "all") {
-        this.fitted = new Set([...this.fitted, field]);
-      }
+      this.fitColumns(field);
     } else if (event.data?.command === "resetColumnWidths") {
       this.fitted = new Set();
+      this.resized = new Map();
     } else if (event.data?.command === "sort") {
       this.applySort(event.data.field, event.data.direction);
     }
@@ -569,12 +603,15 @@ export class KdbDataExplorerView extends LitElement {
   // leaves the table as it is; the report says what it shows either way.
   private applySort(field: string, direction?: SortDirection) {
     const table = this.table;
-    if (table?.page && table.columns.some((column) => column.field === field)) {
+    const sortable = table?.columns.some(
+      (column) => column.field === field && !isRowNumbers(column),
+    );
+    if (table?.page && sortable) {
       // Kept on q: the view is reported once q's sorted page comes
       this.askSort(field, direction);
       return;
     }
-    if (table?.columns.some((column) => column.field === field)) {
+    if (sortable) {
       this.sort = direction ? { field, direction } : undefined;
       this.goTo(0);
     }
@@ -755,6 +792,63 @@ export class KdbDataExplorerView extends LitElement {
           .join("\t"),
       )
       .join("\n");
+  }
+
+  // Fits one column, or every column when `field` is absent, to its data,
+  // over any width it was dragged to
+  private fitColumns(field?: string) {
+    if (field === undefined) {
+      this.fitted = "all";
+      this.resized = new Map();
+      return;
+    }
+    if (this.fitted !== "all") this.fitted = new Set([...this.fitted, field]);
+    if (this.resized.has(field)) {
+      const resized = new Map(this.resized);
+      resized.delete(field);
+      this.resized = resized;
+    }
+  }
+
+  // Drags a column's right edge: the column follows the mouse, down to its
+  // header's width and up to FITTED_CHARS, until the button comes up.
+  private resizeStart(
+    event: MouseEvent,
+    column: ExplorerColumn,
+    chars: number,
+  ) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const th = (event.currentTarget as HTMLElement).closest("th");
+    if (!th) return;
+    // A character's width in the table's font, measured once per drag
+    const probe = document.createElement("span");
+    probe.style.cssText = "position:absolute;visibility:hidden;width:100ch";
+    th.appendChild(probe);
+    const charPx = probe.getBoundingClientRect().width / 100 || 8;
+    probe.remove();
+    const startX = event.clientX;
+    const least = headerChars(column);
+    const field = column.field;
+    this.resizing = field;
+    this.classList.add("resizing");
+    const move = (moved: MouseEvent) => {
+      if (!(moved.buttons & 1)) return end();
+      const next = Math.min(
+        Math.max(chars + (moved.clientX - startX) / charPx, least),
+        FITTED_CHARS,
+      );
+      this.resized = new Map(this.resized).set(field, next);
+    };
+    const end = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", end);
+      this.resizing = undefined;
+      this.classList.remove("resizing");
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
   }
 
   private isFitted(column: ExplorerColumn) {
@@ -1000,11 +1094,9 @@ export class KdbDataExplorerView extends LitElement {
       this.longestFor = table;
     }
     return table.columns.map((column, at) => {
-      const header = Math.max(
-        column.name.length + HEADER_EXTRA_CHARS,
-        // The type line is drawn smaller
-        Math.ceil(typeLine(column).length * 0.85),
-      );
+      const header = headerChars(column);
+      const dragged = this.resized.get(column.field);
+      if (dragged !== undefined) return Math.max(header, dragged);
       const limit = this.isFitted(column) ? FITTED_CHARS : COLUMN_CHARS;
       const data = Math.min(
         Math.max(this.longest[at], MIN_COLUMN_CHARS),
@@ -1199,24 +1291,42 @@ export class KdbDataExplorerView extends LitElement {
                     column.isKey && "key",
                     this.isFitted(column) && "fitted",
                   )}
-                  aria-sort=${this.sortAttribute(column)}
+                  aria-sort=${ifDefined(
+                    isRowNumbers(column)
+                      ? undefined
+                      : this.sortAttribute(column),
+                  )}
                   data-vscode-context=${columnContext(column)}>
-                  <button
-                    class="sort"
-                    title="Sort by ${column.name}"
-                    @click=${() => this.cycleSort(column)}>
-                    <span>
-                      <span class="name" .textContent=${column.name}></span>
-                      ${
-                        typeLine(column)
-                          ? html`<span class="type">${typeLine(column)}</span>`
-                          : nothing
-                      }
-                    </span>
-                    <span class="direction" aria-hidden="true"
-                      >${this.arrow(column)}</span
-                    >
-                  </button>
+                  ${
+                    isRowNumbers(column)
+                      ? html`<span class="sort label">
+                          ${headerName(column)}
+                        </span>`
+                      : html`<button
+                          class="sort"
+                          title="Sort by ${column.name}"
+                          @click=${() => this.cycleSort(column)}>
+                          ${headerName(column)}
+                          <span class="direction" aria-hidden="true"
+                            >${this.arrow(column)}</span
+                          >
+                        </button>`
+                  }
+                  <span
+                    class=${classes(
+                      "resizer",
+                      this.resizing === column.field && "active",
+                    )}
+                    title="Drag to resize, double-click to fit to data"
+                    aria-hidden="true"
+                    @mousedown=${(event: MouseEvent) =>
+                      this.resizeStart(
+                        event,
+                        column,
+                        widths[columnAt(table, column)],
+                      )}
+                    @click=${(event: MouseEvent) => event.stopPropagation()}
+                    @dblclick=${() => this.fitColumns(column.field)}></span>
                 </th>
               `,
             )}
@@ -1495,6 +1605,16 @@ function longestLine(text: string) {
   return longest;
 }
 
+// A column's header width in characters: its name, with room for the sort
+// arrow, and its type line, which no column is narrower than
+function headerChars(column: ExplorerColumn) {
+  return Math.max(
+    column.name.length + HEADER_EXTRA_CHARS,
+    // The type line is drawn smaller
+    Math.ceil(typeLine(column).length * 0.85),
+  );
+}
+
 function columnAt(table: ExplorerTable, column: ExplorerColumn) {
   return table.columns.indexOf(column);
 }
@@ -1512,6 +1632,20 @@ function columnContext(
     drillable,
   };
   return JSON.stringify(context);
+}
+
+// The `#` column of row numbers: positions in the result, not a q column,
+// so not sorted
+function isRowNumbers(column: ExplorerColumn) {
+  return column.name === "#";
+}
+
+// A column's name, and its type below it, as its header shows them
+function headerName(column: ExplorerColumn) {
+  return html`<span>
+    <span class="name" .textContent=${column.name}></span>
+    ${typeLine(column) ? html`<span class="type">${typeLine(column)}</span>` : nothing}
+  </span>`;
 }
 
 // The position in the result of row `index` of the table: on a page of a

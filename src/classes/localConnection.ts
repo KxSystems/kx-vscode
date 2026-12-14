@@ -181,19 +181,30 @@ export class LocalConnection {
   public ensureKxda(
     mayWrite?: (path: string, update: boolean) => Promise<boolean>,
   ): Promise<KxdaLoaded> {
-    this.kxda ??= this.loadKxda(mayWrite).catch((error: unknown) => {
-      this.kxda = undefined;
-      throw error;
-    });
+    this.kxda ??= this.loadKxda(KxdaMode.Write, mayWrite).catch(
+      (error: unknown) => {
+        this.kxda = undefined;
+        throw error;
+      },
+    );
     return this.kxda;
   }
 
+  // Loads kxda in `mode`, Write or Reload: first sent without the module's
+  // text, so the loader only looks for a copy on the search path, and with
+  // it only when kxda has to be written and `mayWrite` allows it
   private async loadKxda(
+    mode: KxdaMode,
     mayWrite?: (path: string, update: boolean) => Promise<boolean>,
   ): Promise<KxdaLoaded> {
     const { stamp, text } = this.kxdaModule();
-    // First only look: loaded already, or a copy on the search path
-    let reply = await this.sendKxdaLoader(stamp, "", KxdaMode.Look);
+    // First only look: loaded already, or a copy on the search path. A
+    // reload with no text to write goes ahead when there is a copy to load.
+    let reply = await this.sendKxdaLoader(
+      stamp,
+      "",
+      mode === KxdaMode.Reload ? KxdaMode.Reload : KxdaMode.Look,
+    );
     const write = parseKxdaWrite(reply);
     if (write) {
       if (!(await mayWrite?.(write.path, write.update))) {
@@ -206,22 +217,24 @@ export class LocalConnection {
           ),
         );
       }
-      reply = await this.sendKxdaLoader(stamp, text, KxdaMode.Write);
+      reply = await this.sendKxdaLoader(stamp, text, mode);
     }
     return this.kxdaLoaded(reply);
   }
 
   // Loads the extension's kxda again into a process running an older copy,
-  // with .Q.m.reuse, updating the copy on the search path first if it has to.
-  // The process drops every result kept there. Asked for by the user.
-  public reloadKxda(): Promise<KxdaLoaded> {
-    const { stamp, text } = this.kxdaModule();
-    this.kxda = this.sendKxdaLoader(stamp, text, KxdaMode.Reload)
-      .then((reply) => this.kxdaLoaded(reply))
-      .catch((error: unknown) => {
+  // with .Q.m.reuse, updating the copy on the search path first if it has to
+  // and `mayWrite` allows it, as ensureKxda does. The process drops every
+  // result kept there. Asked for by the user.
+  public reloadKxda(
+    mayWrite?: (path: string, update: boolean) => Promise<boolean>,
+  ): Promise<KxdaLoaded> {
+    this.kxda = this.loadKxda(KxdaMode.Reload, mayWrite).catch(
+      (error: unknown) => {
         this.kxda = undefined;
         throw error;
-      });
+      },
+    );
     return this.kxda;
   }
 

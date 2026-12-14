@@ -55,8 +55,10 @@ spreadsheet; Escape clears it. Click a cell holding a nested value (underlined
 in blue), or right-click it for **Drill Into Value**, to open that value as a
 table (Ctrl+click or Shift+click selects such a cell instead); the breadcrumb
 goes back up. q files only for now. Values are cut off at 40 characters (column
-names never are): right-click a column for **Fit Column to Data**, **Fit All
-Columns to Data** (up to 1000 characters) and **Reset Column Widths**.
+names never are): drag a header's right edge to widen or narrow its column
+(double-click the edge to fit it), or right-click a column for **Fit Column to
+Data**, **Fit All Columns to Data** (up to 1000 characters) and **Reset Column
+Widths**.
 
 On a kdb connection the result stays on the q process, kept by the extension's
 `kxda` module, so paging, sorting and drilling read it there without running the
