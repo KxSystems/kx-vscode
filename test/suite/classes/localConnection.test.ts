@@ -563,15 +563,43 @@ describe("LocalConnection", () => {
       sinon.restore();
     });
 
-    it("sends the stamped module in reload mode, without asking", async () => {
+    it("reloads without writing when there is a copy to load", async () => {
       raw.resolves("reloaded 1.1");
-      const loaded = await conn.reloadKxda();
+      const mayWrite = sinon.stub().resolves(true);
+      const loaded = await conn.reloadKxda(mayWrite);
       assert.deepStrictEqual(loaded, { how: "reloaded", version: "1.1" });
       sinon.assert.calledOnceWithExactly(raw, KXDA_LOADER, [
+        stamp,
+        "",
+        KxdaMode.Reload,
+      ]);
+      sinon.assert.notCalled(mayWrite);
+    });
+
+    it("asks before writing the module, then sends it", async () => {
+      raw.onFirstCall().resolves("outdated /h/.kx/mod/kxda/init.q");
+      raw.onSecondCall().resolves("reloaded 1.1");
+      const mayWrite = sinon.stub().resolves(true);
+      await conn.reloadKxda(mayWrite);
+      sinon.assert.calledOnceWithExactly(
+        mayWrite,
+        "/h/.kx/mod/kxda/init.q",
+        true,
+      );
+      sinon.assert.calledWithExactly(raw.secondCall, KXDA_LOADER, [
         stamp,
         text,
         KxdaMode.Reload,
       ]);
+    });
+
+    it("writes nothing when not allowed", async () => {
+      raw.resolves("missing /h/.kx/mod/kxda/init.q");
+      await assert.rejects(
+        conn.reloadKxda(sinon.stub().resolves(false)),
+        /kxda/,
+      );
+      sinon.assert.calledOnce(raw);
     });
 
     it("sends it as text through runQQuery on a secured process", async () => {
@@ -580,7 +608,7 @@ describe("LocalConnection", () => {
       await conn.reloadKxda();
       assert.strictEqual(
         raw.firstCall.args[1][0].code,
-        kxdaLoaderCall(stamp, text, KxdaMode.Reload),
+        kxdaLoaderCall(stamp, "", KxdaMode.Reload),
       );
     });
 

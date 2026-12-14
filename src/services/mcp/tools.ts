@@ -320,7 +320,7 @@ async function showInDataExplorer(
           id,
           runtime_ms: ran?.ms,
           ...openedFields(result),
-          note: "The user sees the values in the Data Explorer; this summary leaves them out. Use run_q to read values. To sort the table the user sees, call update_data_explorer with this id and a sort: don't run the query again sorted.",
+          note: "Shown in the Data Explorer's one tab, in place of what it showed before. The user sees the values there; this summary leaves them out. Use run_q to read values. To sort the table the user sees, call update_data_explorer with this id and a sort: don't run the query again sorted.",
         }),
       ),
     ),
@@ -529,10 +529,22 @@ async function updateDataExplorer(
     );
   // A drill names a column of the table shown now, unless a new query or
   // going back comes first; a sort, of what the drill then shows. Those
-  // are left for q to check.
+  // are left for q, whose kxda signals an unknown column or row.
   const drillHere = drill && query === undefined && !back;
   const drillColumn = drill && columnFor(drill.column);
   if (drillHere && !drillColumn) return noColumn(drill.column);
+  // Only a column of nested values can be drilled into, as in the tab
+  if (drillHere && drillColumn && !drillColumn.drillable) {
+    const nested = table?.columns.filter((c) => c.drillable) ?? [];
+    return text(
+      `Column '${drillColumn.name}' holds no nested values, so it can't be drilled into. ${
+        nested.length
+          ? `The columns that can be: ${nested.map((c) => c.name).join(", ")}.`
+          : "No column of this table can be."
+      }`,
+      true,
+    );
+  }
   const sortHere = sort && query === undefined && !back && !drill;
   const sortColumn = sort && columnFor(sort.column);
   if (sortHere && !sortColumn) return noColumn(sort.column);
@@ -689,6 +701,8 @@ async function sortInWebview(
 
 const SHOW_IN_DATA_EXPLORER_DESCRIPTION = `Run q code on a kdb+ or q process the user has allowed and connected in VS Code, and show the result to the user as a table in the kdb extension's Data Explorer tab.
 
+There is one Data Explorer tab, and it can't show two results at once. If the tab already shows a result, this replaces it, along with its drill path and sort, and the id an earlier call returned stops working. So before calling this, ask the user in chat whether to replace what the tab shows, and call it only once they say yes. If the user wants to keep it, tell them to open a second tab from the Data Explorer themselves. Tell the user the result is shown in the Data Explorer, not that a new tab was opened.
+
 Use this when the user wants to see data, such as a table. It returns a summary of what is shown (row count, column names and types), not the values: use run_q to read values. The code runs in that process, so it can change its data and files. Call list_connections first to find the process names.`;
 
 const TAB_ID_DESCRIPTION =
@@ -805,7 +819,7 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
           })
           .optional()
           .describe(
-            "Drills into a cell, adding a step to the drill path, as clicking a nested value does",
+            "Drills into a cell of a column of nested values (nested: true in the columns), adding a step to the drill path, as clicking a nested value does",
           ),
         sort: z
           .object({

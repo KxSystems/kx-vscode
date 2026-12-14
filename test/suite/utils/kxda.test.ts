@@ -107,14 +107,14 @@ describe("kxda", () => {
       );
       assert.ok(
         KXDA_LOADER.includes(
-          "how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; `updated];",
+          'how:$[0=count c; `written; not mine; `installed; p~(count p) sublist l; `reused; older[(" " vs p)2; (" " vs l)2]; `reused; `updated];',
         ),
       );
     });
 
-    it("writes nothing in look mode, and says where it would", () => {
+    it("writes nothing in look mode, or with no text, and says where it would", () => {
       const ask = KXDA_LOADER.indexOf(
-        'if[(how in `written`updated) and mode=0; :$[how=`written; "missing "; "outdated "],f];',
+        'if[(how in `written`updated) and (mode=0) or 0=count src; :$[how=`written; "missing "; "outdated "],f];',
       );
       assert.ok(ask > 0);
       assert.ok(ask < KXDA_LOADER.indexOf(" 0: "));

@@ -415,8 +415,18 @@ export async function updateAgentTab(
   }
   const pathMoved = JSON.stringify(path) !== JSON.stringify(pathOf(kept.trail));
   const next: Kept = pathMoved ? { ...kept } : kept;
-  const setResult = pathMoved ? openTab(source, path, next) : tab.setter();
   let result = moved ? await applyTrail(next, trail) : undefined;
+  // q signals a step it can't take, such as a drill into a row or column the
+  // value hasn't, and keeps the trail it had: the tab is left as it was
+  if (result?.kind === "error") {
+    const message = ran
+      ? `${result.message}\nThe query ran, and the tab shows its result.`
+      : `${result.message}\nThe tab is unchanged.`;
+    return { result: { kind: "error", message } };
+  }
+  // Something else took the tab while q ran the steps
+  if (shownTab !== tab) return undefined;
+  const setResult = pathMoved ? openTab(source, path, next) : tab.setter();
   if (!result || (page > 0 && result.kind === "table")) {
     const at = next.cached!;
     const pages = Math.max(1, Math.ceil(at.info.count / PAGE_SIZE));
@@ -624,6 +634,14 @@ async function sortKept(
 ) {
   const trail = withSort(kept.trail, field, direction);
   const result = await applyTrail(kept, trail);
+  // q refused the sort and kept the trail it had: the tab keeps its table,
+  // sent again so the view stops waiting, and the error is shown beside it
+  const shown = DataExplorerPanel.snapshot()?.state.result;
+  if (result.kind === "error" && kept.trail !== trail && shown) {
+    setResult(shown, kept.ran);
+    notify(`Could not sort: ${result.message}`, MessageKind.ERROR, { logger });
+    return;
+  }
   setResult(result, kept.ran);
 }
 
@@ -1032,7 +1050,9 @@ async function offerKxdaReload(conn: LocalConnection) {
   );
   if (answer !== RELOAD_KXDA) return;
   try {
-    const reloaded = await conn.reloadKxda();
+    const reloaded = await conn.reloadKxda((path, update) =>
+      mayWriteBackend(label, path, update),
+    );
     if (reloaded.how === "stale") {
       window.showWarningMessage(
         `The kxda module on ${label} was reloaded, but q loaded an older copy than this extension ships. Restart the q process to load the new one.`,

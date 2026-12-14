@@ -223,7 +223,10 @@ export class DataExplorerPanel {
     const kept =
       expected.result.kind === "table" &&
       !!expected.result.table.page &&
-      expected.result.table.columns.some((column) => column.field === field);
+      expected.result.table.columns.some(
+        // The `#` row numbers are not sorted
+        (column) => column.field === field && column.name !== "#",
+      );
     const next = () =>
       new Promise<ExplorerViewState | undefined>((resolve) =>
         current.viewWaiters.push(resolve),
