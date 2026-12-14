@@ -11,6 +11,7 @@
  * specific language governing permissions and limitations under the License.
  */
 
+import { randomUUID } from "crypto";
 import { Position, Range, TextEditor, Uri, window } from "vscode";
 
 import { contextAbove } from "./serverCommand";
@@ -117,8 +118,9 @@ interface ExplorerOrigin {
 // empty table, and an editor with no kdb connection says so.
 async function runFromOrigin(origin: ExplorerOrigin, query: string) {
   const showHere = (result: ExplorerResult) => {
-    // Nothing of the tab's is kept on q any more
+    // Nothing of the tab's is kept on q any more, and no agent's id names it
     release();
+    shownTab = undefined;
     DataExplorerPanel.show(
       ext.context.extensionUri,
       { query, language: origin.language, path: [], result },
@@ -188,7 +190,7 @@ export interface AgentRun {
 export interface AgentShown {
   result: ExplorerResult;
   ran?: ExplorerRun;
-  /** The tab's id, which keys its result on q, when it is kept there */
+  /** The agent's id for the query the tab shows, when it is kept on q */
   id?: string;
 }
 
@@ -217,7 +219,11 @@ export async function showAgentQuery(
   const setResult = openTab(source, [], kept);
   const shown = await runInto(kept, source, []);
   if (!settle(shown, setResult)) return undefined;
-  return { result: shown.result, ran: shown.ran, id: shown.cached?.tabId };
+  return {
+    result: shown.result,
+    ran: shown.ran,
+    id: shown.cached && queryIdOf(source),
+  };
 }
 
 // Runs the source's query, drilled down `path`, and shows the result, which
@@ -275,6 +281,27 @@ function openTab(
 // What the tab shows now, for an agent's update and get info
 let shownTab: ShownTab | undefined;
 
+// The id an agent knows a tab by: one per query shown, so an id stops
+// working once the tab shows another query, while drilling, sorting and
+// paging the same query keep it. q keys the kept result by the panel's id.
+const queryIds = new WeakMap<ExplorerSource, string>();
+
+function queryIdOf(source: ExplorerSource): string {
+  let id = queryIds.get(source);
+  if (!id) {
+    id = randomUUID();
+    queryIds.set(source, id);
+  }
+  return id;
+}
+
+/** The agent's id for the query the open tab shows; undefined with no tab */
+export function shownTabId(): string | undefined {
+  return shownTab && DataExplorerPanel.tabId()
+    ? queryIdOf(shownTab.source)
+    : undefined;
+}
+
 interface ShownTab {
   source: ExplorerSource;
   kept: Kept;
@@ -299,7 +326,10 @@ export interface AgentUpdate {
 
 /** What the tab keeps on q, for an agent's get info */
 export interface AgentTab {
+  /** The agent's id for the query shown */
   id: string;
+  /** What keys the result on q, for .kxda calls */
+  key: string;
   query: string;
   connLabel: string;
   path: DrillStep[];
@@ -318,7 +348,8 @@ export function agentTab(): AgentTab | undefined {
     return undefined;
   }
   return {
-    id: cached.tabId,
+    id: queryIdOf(tab.source),
+    key: cached.tabId,
     query: tab.source.query,
     connLabel: tab.source.connLabel,
     path: pathOf(tab.kept.trail),
@@ -380,7 +411,7 @@ export async function updateAgentTab(
   const page = update.page ?? 0;
   if (!moved && update.page === undefined) {
     // Nothing more to change: what the tab shows already
-    return ran ?? { result: tab.result, ran: kept.ran, id: cached.tabId };
+    return ran ?? { result: tab.result, ran: kept.ran, id: queryIdOf(source) };
   }
   const pathMoved = JSON.stringify(path) !== JSON.stringify(pathOf(kept.trail));
   const next: Kept = pathMoved ? { ...kept } : kept;
@@ -390,21 +421,30 @@ export async function updateAgentTab(
     const at = next.cached!;
     const pages = Math.max(1, Math.ceil(at.info.count / PAGE_SIZE));
     if (page >= pages) {
-      // The tab keeps the rest of the change, on its first page
+      // The tab keeps the rest of the change, on its first page, and the
+      // agent is told so, as it is told of a new query run first
       if (result) setResult(result, next.ran);
-      const message = `There is no page ${page}: the table has ${pages} page${pages === 1 ? "" : "s"}, numbered from 0.`;
+      const applied = result || ran;
+      const message = `There is no page ${page}: the table has ${pages} page${pages === 1 ? "" : "s"}, numbered from 0. ${applied ? "The rest of the update was applied, and the tab shows page 0." : "The tab is unchanged."}`;
       return { result: { kind: "error", message } };
     }
     result = await readPage(at, page * PAGE_SIZE);
   }
   if (!setResult(result, next.ran)) return undefined;
-  return { result, ran: next.ran, id: cached.tabId };
+  return { result, ran: next.ran, id: queryIdOf(source) };
 }
 
 // Runs the source's query, drilled down `path`, for the tab: `kept` takes
-// where its result is kept on q and when it ran
-async function runInto(kept: Kept, source: ExplorerSource, path: DrillStep[]) {
-  const shown = await runInExplorer(source, path);
+// where its result is kept on q and when it ran. `asUser` runs it as the
+// user's, without the agent's checks and timeout, when the user's click
+// starts it on a tab an agent opened.
+async function runInto(
+  kept: Kept,
+  source: ExplorerSource,
+  path: DrillStep[],
+  asUser = false,
+) {
+  const shown = await runInExplorer(source, path, asUser);
   kept.cached = shown.cached;
   kept.ran = shown.ran;
   return shown;
@@ -555,7 +595,8 @@ function tabHandlers(
 }
 
 // Runs the query again when its kept result has gone, then takes the tab
-// back down its trail: the same sorts and drills, on the new result
+// back down its trail: the same sorts and drills, on the new result. The
+// user clicks Run again, so it runs as theirs, even on a tab an agent opened.
 async function rerunKept(source: ExplorerSource, kept: Kept) {
   const trail = kept.trail;
   const path = trail.flatMap((crumb) =>
@@ -565,7 +606,7 @@ async function rerunKept(source: ExplorerSource, kept: Kept) {
   );
   const next: Kept = { trail: [] };
   const setResult = openTab(source, path, next);
-  const shown = await runInto(next, source, []);
+  const shown = await runInto(next, source, [], true);
   if (shown.cached && trail.length) {
     shown.result = await applyTrail(next, trail);
     shown.cached = next.cached;
@@ -808,12 +849,14 @@ interface CachedResult {
 async function runInExplorer(
   source: ExplorerSource,
   path: DrillStep[],
+  asUser = false,
 ): Promise<ExplorerShown> {
   const connMngService = new ConnectionManagementService();
+  const agent = asUser ? undefined : source.agent;
   let conn;
   try {
-    conn = source.agent
-      ? source.agent.connection()
+    conn = agent
+      ? agent.connection()
       : connMngService.retrieveConnectedConnection(source.connLabel);
   } catch (error) {
     // Refused through MCP
@@ -836,7 +879,7 @@ async function runInExplorer(
     !path.length &&
     source.language === "q"
   ) {
-    return runOnCache(conn, source, tabId);
+    return runOnCache(conn, source, tabId, agent);
   }
   const started = Date.now();
   const result = await runAgain(source, path, conn, connMngService);
@@ -906,12 +949,14 @@ async function runAgain(
 /**
  * Runs the source's query once with .kxda.open, keeping its result on q for
  * tab `tabId`, and shows its first page. Loads kxda first if this connection
- * hasn't yet; a failure to load it is what the tab shows.
+ * hasn't yet; a failure to load it is what the tab shows. With `agent`, the open
+ * is bounded by its timeout.
  */
 async function runOnCache(
   conn: LocalConnection,
   source: ExplorerSource,
   tabId: string,
+  agent?: AgentRun,
 ): Promise<ExplorerShown> {
   try {
     // Set when this run loads kxda: a .kxda it finds, and that then fails a
@@ -934,7 +979,7 @@ async function runOnCache(
     );
     // An agent's run gives up at MCP's timeout; q still finishes it, and
     // the entry it leaves expires unused
-    const opened = await (source.agent ? source.agent.bound(open) : open);
+    const opened = await (agent ? agent.bound(open) : open);
     if (typeof opened === "string") {
       return { result: cacheError(conn, opened, "open", found) };
     }

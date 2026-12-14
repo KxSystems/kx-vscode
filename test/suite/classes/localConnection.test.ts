@@ -446,7 +446,10 @@ describe("LocalConnection", () => {
 
     it("writes nothing when no one is asked", async () => {
       raw.resolves("missing /p/kxda/init.q");
-      await assert.rejects(conn.ensureKxda(), /wasn't allowed/);
+      await assert.rejects(
+        conn.ensureKxda(),
+        /You chose not to allow installing kxda/,
+      );
       sinon.assert.calledOnce(raw);
     });
 
@@ -457,7 +460,10 @@ describe("LocalConnection", () => {
       const mayWrite = sinon.stub();
       mayWrite.onFirstCall().resolves(false);
       mayWrite.onSecondCall().resolves(true);
-      await assert.rejects(conn.ensureKxda(mayWrite), /wasn't allowed/);
+      await assert.rejects(
+        conn.ensureKxda(mayWrite),
+        /You chose not to allow installing kxda/,
+      );
       const loaded = await conn.ensureKxda(mayWrite);
       assert.strictEqual(loaded.how, "written");
       sinon.assert.calledTwice(mayWrite);

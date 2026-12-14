@@ -30,6 +30,7 @@ import {
   AgentTab,
   agentTab,
   showAgentQuery,
+  shownTabId,
   updateAgentTab,
 } from "../../commands/dataExplorerCommand";
 import { ext } from "../../extensionVariables";
@@ -59,7 +60,7 @@ function withTimeout<T>(promise: Promise<T>, seconds: number): Promise<T> {
       () =>
         reject(
           new QueryTimeout(
-            `The query exceeded its configured ${seconds}-second execution budget, and q did not respond within the additional ${TIMEOUT_GRACE_MS / 1000}-second grace period. q did not confirm that execution stopped, so the query may still be running, and this connection can't cancel it. Wait, or check the process before running more queries.`,
+            `The query exceeded its configured ${seconds}-second timeout. q did not confirm that execution stopped, so the query may still be running, and this connection can't cancel it. Wait, or check the process before running more queries.`,
           ),
         ),
       seconds * 1000 + TIMEOUT_GRACE_MS,
@@ -234,10 +235,6 @@ async function runQ(
   return outcome(text(capOutput(output)), "succeeded");
 }
 
-// Opens the q's result in the Data Explorer. The agent is told what the table
-// holds (rows, columns and their types), not its values: the user sees them,
-// and run_q reads them. Each run, the first and any drill the user makes into
-// it, is checked and timed as run_q is.
 // An agent's way to its connection for the Data Explorer: checked again
 // through MCP each time, and bounded by the query timeout
 function agentFor(connectionName: string): AgentRun {
@@ -261,6 +258,11 @@ function agentFor(connectionName: string): AgentRun {
   };
 }
 
+// Opens the q's result in the Data Explorer. The agent is told what the table
+// holds (rows, columns and their types), not its values: the user sees them,
+// and run_q reads them. The query runs once, checked and timed as run_q is,
+// and the whole call, loading kxda and reading the first page included, is
+// bounded by the same timeout; drills, sorts and pages read the kept result.
 async function showInDataExplorer(
   connectionName: string,
   code: string,
@@ -280,7 +282,23 @@ async function showInDataExplorer(
   }
 
   const agent = agentFor(connectionName);
-  const shown = await showAgentQuery(connectionName, code, agent);
+  const seconds = queryTimeoutSeconds();
+  let shown: AgentShown | undefined;
+  try {
+    shown = await withTimeout(
+      showAgentQuery(connectionName, code, agent),
+      seconds,
+    );
+  } catch (error) {
+    if (!(error instanceof QueryTimeout)) throw error;
+    return outcome(
+      text(
+        `The Data Explorer hasn't shown the result within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds). q may still be running the query, or the user hasn't yet answered a prompt to install the kxda module. Call get_data_explorer_state to see what the tab shows.`,
+        true,
+      ),
+      "timed out",
+    );
+  }
   if (!shown) {
     return outcome(
       text(
@@ -417,10 +435,10 @@ function describeExplorer(
         view?.pages ?? Math.max(1, Math.ceil(rowCount / EXPLORER_PAGE_SIZE)),
     },
     ...opened,
-    data: tab && `.kxda.cache[${qId(tab.id)};${tab.step}]`,
+    data: tab && `.kxda.cache[${qId(tab.key)};${tab.step}]`,
     rows:
       tab &&
-      `.kxda.page[${qId(tab.id)};${tab.step};${current * EXPLORER_PAGE_SIZE};${EXPLORER_PAGE_SIZE}]`,
+      `.kxda.page[${qId(tab.key)};${tab.step};${current * EXPLORER_PAGE_SIZE};${EXPLORER_PAGE_SIZE}]`,
     focusedRow: view?.selected[0]?.row,
     selectedCells: view?.selectedCount || undefined,
     selected: view?.selected.length
@@ -458,14 +476,17 @@ function dataExplorerState(id: string | undefined): CallToolResult {
 }
 
 function noSuchTab(id: string | undefined) {
-  return `No Data Explorer tab has id '${id}': it was closed or replaced. Use "focused" for the open tab, or show_in_data_explorer to open one.`;
+  return `No Data Explorer tab has id '${id}': it was closed, or now shows another query. Use "focused" for the open tab, or show_in_data_explorer to open one.`;
 }
 
-// The tab an update names: "focused", or its id, which is the open tab's
-// while there is one tab
+// The tab a call names: "focused", or its id, which names the query the open
+// tab shows and stops working once it shows another. The tab's id, or
+// "focused" for a tab that shows no query of its own.
 function tabFor(id: string | undefined): string | undefined {
-  const open = DataExplorerPanel.tabId();
-  return !id || id === "focused" || id === open ? open : undefined;
+  if (!DataExplorerPanel.tabId()) return undefined;
+  const shown = shownTabId();
+  if (!id || id === "focused") return shown ?? "focused";
+  return id === shown ? shown : undefined;
 }
 
 /** An agent's update, by column name */
@@ -561,7 +582,7 @@ async function updateDataExplorer(
     if (!(error instanceof QueryTimeout)) throw error;
     log("update_data_explorer timed out");
     return text(
-      `The Data Explorer's update runs in q, which hasn't answered within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds), plus a ${TIMEOUT_GRACE_MS / 1000}-second grace. It may still finish: call get_data_explorer_state to see what the tab shows.`,
+      `The Data Explorer's update runs in q, which hasn't answered within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds). It may still finish: call get_data_explorer_state to see what the tab shows.`,
       true,
     );
   }
@@ -578,23 +599,21 @@ async function updateDataExplorer(
     return text(capOutput(result.message), true);
   }
   log("update_data_explorer succeeded");
-  return text(capOutput(compact(updatedFields(shown, page ?? 0, started))));
+  return text(capOutput(compact(updatedFields(shown, started))));
 }
 
 // What an agent is told after an update: the tab as it now is, no values
 function updatedFields(
   shown: AgentShown,
-  page: number,
   started: number,
 ): Record<string, CompactValue> {
   const tab = agentTab();
   const table = shown.result.kind === "table" ? shown.result.table : undefined;
   const nameOf = (field: string) =>
     table?.columns.find((c) => c.field === field)?.name ?? field;
+  // The page is the one the result shows: an update that changes nothing
+  // leaves the tab on the page the user had
   const fields = openedFields(shown.result);
-  if (typeof fields.paging === "object") {
-    fields.paging = { size: EXPLORER_PAGE_SIZE, current: page };
-  }
   return {
     id: shown.id,
     runtime_ms: Date.now() - started,
@@ -631,7 +650,7 @@ async function sortInWebview(
     if (!(error instanceof QueryTimeout)) throw error;
     log("update_data_explorer timed out");
     return text(
-      `The Data Explorer hasn't sorted within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds), plus a ${TIMEOUT_GRACE_MS / 1000}-second grace. Call get_data_explorer_state to see what the tab shows.`,
+      `The Data Explorer hasn't sorted within the ${seconds}-second limit (kdb.mcp.queryTimeoutSeconds). Call get_data_explorer_state to see what the tab shows.`,
       true,
     );
   }
@@ -679,7 +698,7 @@ const GET_DATA_EXPLORER_STATE_DESCRIPTION = `Report what the user sees in a tab 
 
 const UPDATE_DATA_EXPLORER_DESCRIPTION = `Change what a tab of the kdb extension's Data Explorer shows, leaving everything not named as it is: run a new query in it, go back up the drill path, drill into a cell, sort, or show another page.
 
-Call this whenever the user asks to sort, order or rank the table in the Data Explorer, or one you opened with show_in_data_explorer, by a column (descending, ascending, or none to take the sort off), as clicking the column header does. Don't run the query again with xasc, xdesc, iasc or idesc, or call show_in_data_explorer again, to sort it: the result is kept in q and sorted there, so the query doesn't run again, and the data in q isn't changed. Drilling, going back and paging read the kept result too.
+Call this whenever the user asks to sort, order or rank the table in the Data Explorer, or one you opened with show_in_data_explorer, by a column (descending, ascending, or none to take the sort off), as clicking the column header does. Don't run the query again with xasc, xdesc, iasc or idesc, or call show_in_data_explorer again, to sort it: the result is kept in q and sorted there, so the query doesn't run again. Drilling, going back and paging read the kept result too. Sorting, drilling, going back and paging don't change the data in q; a new query runs in that process as run_q does, so it can change its data and files.
 
 Changes apply in this order: query, back, drill, sort, page. Returns the tab's id, how long the update took, the drill path, the sort, the row count, the page and the columns, not the values.`;
 
@@ -810,7 +829,7 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
             "The page to show, from 0; the first page after any other change",
           ),
       },
-      annotations: { readOnlyHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, idempotentHint: false },
     },
     async (request) => updateDataExplorer(request),
   );

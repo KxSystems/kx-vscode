@@ -265,7 +265,11 @@ const styles = css`
     gap: 0.5em 0.75em;
   }
 
+  /* The notice keeps its text's spaces and line breaks; its button doesn't,
+     and is only as big as its label */
   .expired button {
+    flex: none;
+    white-space: nowrap;
     font: inherit;
     padding: 0.25em 0.75em;
     border: 1px solid
