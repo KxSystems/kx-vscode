@@ -345,6 +345,7 @@ function openedFields(result: ExplorerResult): Record<string, CompactValue> {
       current: Math.floor((table.page?.offset ?? 0) / EXPLORER_PAGE_SIZE),
     },
     truncated: table.truncated || undefined,
+    truncatedBy: table.truncatedBy,
     columns: table.columns.map((column) => ({
       name: column.name,
       type: column.type,

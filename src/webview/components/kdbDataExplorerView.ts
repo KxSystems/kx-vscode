@@ -233,7 +233,11 @@ const styles = css`
     color: var(--vscode-descriptionForeground);
   }
 
+  /* The notice keeps its full height: the grid below it takes the shrinking.
+     A scrolling pre.notice would otherwise shrink to almost nothing, since a
+     scroll container's minimum height in a flex column is 0. */
   .notice {
+    flex: none;
     margin: 0;
     padding: 0.5em 1em;
     white-space: pre-wrap;
@@ -246,7 +250,8 @@ const styles = css`
      line would move the caret. Long lines scroll instead. */
   pre.notice {
     white-space: pre;
-    overflow-x: auto;
+    overflow: auto;
+    max-height: 40vh;
   }
 
   .notice.error {
@@ -1420,8 +1425,10 @@ export class KdbDataExplorerView extends LitElement {
       case "text":
         return message(result.text);
       case "table": {
-        const { rows, total, warnings, truncated, page } = result.table;
+        const { rows, total, warnings, truncated, truncatedBy, page } =
+          result.table;
         const notes = [...warnings];
+        const why = truncatedBy ? ` ${truncatedBy}` : "";
         if (page) {
           // Every row q holds can be paged to; only a cut leaves some out
           if (truncated && total > page.count) {
@@ -1430,10 +1437,12 @@ export class KdbDataExplorerView extends LitElement {
             );
           }
         } else if (truncated && total <= rows.length) {
-          notes.push(`Showing the first ${rows.length.toLocaleString()} rows.`);
+          notes.push(
+            `Showing the first ${rows.length.toLocaleString()} rows.${why}`,
+          );
         } else if (total > rows.length) {
           notes.push(
-            `Showing the first ${rows.length.toLocaleString()} of ${total.toLocaleString()} rows.`,
+            `Showing the first ${rows.length.toLocaleString()} of ${total.toLocaleString()} rows.${why}`,
           );
         }
         return notes.length ? message(notes.join("\n"), "warning") : nothing;

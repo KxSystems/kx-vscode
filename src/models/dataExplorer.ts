@@ -79,8 +79,13 @@ export interface ExplorerTable {
    * result: `truncated` says whether it was cut.
    */
   total: number;
-  /** Whether q cut the result down to TABULAR_LIMIT */
+  /**
+   * Whether the result was cut: by q down to TABULAR_LIMIT, or by the row
+   * count the extension asked Insights for
+   */
   truncated: boolean;
+  /** Why the result was cut, when a warning doesn't already say so */
+  truncatedBy?: string;
   /** What q said about the result, such as that it was truncated */
   warnings: string[];
   /**
