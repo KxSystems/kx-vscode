@@ -16,7 +16,10 @@ import { Position, Range, TextEditor, Uri, window } from "vscode";
 
 import { contextAbove } from "./serverCommand";
 import { getServerForUri, resolveRunTarget } from "./workspaceCommand";
-import { InsightsConnection } from "../classes/insightsConnection";
+import {
+  InsightsConnection,
+  SCRATCHPAD_SAMPLE_SIZE,
+} from "../classes/insightsConnection";
 import { LocalConnection } from "../classes/localConnection";
 import { ext } from "../extensionVariables";
 import {
@@ -1303,18 +1306,29 @@ export function toExplorerResult(
     typeof results.count === "number" && !isTextResult(results)
       ? Math.max(results.count, rows.length)
       : rows.length;
-  const warnings: string[] = Array.isArray(results.warnings)
+  let warnings: string[] = Array.isArray(results.warnings)
     ? results.warnings.map((warning: unknown) => `${warning}`)
     : [];
   // formatQ.q and evaluatePy.q count the rows after the cut, so the warning
   // they add is the only sign of it
-  const truncated =
-    total > rows.length ||
-    warnings.some((warning) => /truncated to TABULAR_LIMIT/i.test(warning));
+  const isTabularLimit = (warning: string) =>
+    /truncated to TABULAR_LIMIT/i.test(warning);
+  const truncated = total > rows.length || warnings.some(isTabularLimit);
+  // Insights gives the TABULAR_LIMIT warning for the scratchpad's sample size
+  // cut too. A full sample is that cut, so the warning would name the wrong
+  // limit: the explorer's own "Showing the first" line says why instead.
+  let truncatedBy: string | undefined;
+  if (isInsights && rows.length >= SCRATCHPAD_SAMPLE_SIZE) {
+    warnings = warnings.filter((warning) => !isTabularLimit(warning));
+    const size = SCRATCHPAD_SAMPLE_SIZE.toLocaleString();
+    truncatedBy =
+      `Results from kdb Insights Enterprise are not retained on the server, so the Data Explorer receives at most ${size} rows per query. ` +
+      "To view additional rows, refine the query with a where clause or select a row range.";
+  }
 
   return {
     kind: "table",
-    table: { columns, rows, total, warnings, truncated },
+    table: { columns, rows, total, warnings, truncated, truncatedBy },
   };
 }
 

@@ -59,6 +59,9 @@ import {
 
 const logger = "insightsConnection";
 
+/** The most rows a scratchpad query asks for when no row limit is given */
+export const SCRATCHPAD_SAMPLE_SIZE = 10000;
+
 /**
  * Builds a human-readable message from an error thrown by an Insights REST
  * request. Handles the cases where the gateway/coordinator goes away mid-query:
@@ -909,7 +912,7 @@ export class InsightsConnection {
         language: !isPython ? "q" : "python",
         context: context || ".",
         sampleFn: rowLimit?.from ?? "first",
-        sampleSize: rowLimit?.limit ?? 10000,
+        sampleSize: rowLimit?.limit ?? SCRATCHPAD_SAMPLE_SIZE,
         requestID: requestID || crypto.randomUUID(),
       };
 
