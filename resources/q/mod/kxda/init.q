@@ -62,9 +62,17 @@ rowsOf:{[o;i]
       99h=type o; (key[o] i)!value[o] i;
       o i]}
 
-/ x, or a function's text as q shows it: a function can't be paged, and the
-/ extension can't read one
-noFn:{$[100h<=type x; .Q.s1 x; x]}
+/ x with every function in it, at any depth (a column, a dictionary's values, a
+/ nested list), as its text as q shows it: a function can't be paged, a locked
+/ one can't be serialized (-22! signals length), and the extension can't read
+/ one. A list of only simple items is passed through without looking at each.
+noFn:{
+    t:type x;
+    $[100h<=t; .Q.s1 x;
+      98h=t; flip noFn flip x;
+      99h=t; (noFn key x)!noFn value x;
+      0h=t; $[all (a>0h) & 77h>a:abs type each x; x; noFn each x];
+      x]}
 
 / the columns of o as the explorer shows them: a table's, a dictionary's key
 / and values, a list's values
@@ -214,8 +222,8 @@ open:{[id;expr;ctx;ev]
     r:ev `code`ctx!(expr;ctx);
     ms:"j"$1e-6*"j"$.z.p-t0;
     if[r`error; :r];
+    if[-1h=type .Q.qp r`data; :`data`error`errorMsg!(::; 1b; "Partitioned and splayed tables cannot be cached; select from them instead")];
     d:noFn r`data;
-    if[-1h=type .Q.qp d; :`data`error`errorMsg!(::; 1b; "Partitioned and splayed tables cannot be cached; select from them instead")];
     e:`expression`ctx`data`trail`views`created`lastUsed`size`total`cut!(expr; ctx; d; (); enlist (d;::); .z.p; .z.p; 0; count allRows[d;::]; 0b);
     e[`size]:sizeOf e;
     if[e[`size] > L`cap; e:cutTo e];
