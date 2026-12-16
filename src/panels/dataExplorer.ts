@@ -180,6 +180,10 @@ export class DataExplorerPanel {
           }
         } else if (message.command === "rerun") {
           this.rerun?.();
+        } else if (message.command === "copy") {
+          if (typeof message.text === "string") {
+            vscode.env.clipboard.writeText(message.text);
+          }
         } else if (message.command === "view") {
           this.view = message.view;
           this.answerWaiters(message.view);

@@ -118,7 +118,13 @@ describe("KdbDataExplorerView", () => {
 
   // The page's focus, on nothing that types text, for the key and copy
   // handlers that leave the query bar's own alone
-  const DOM_GLOBALS = ["document", "HTMLTextAreaElement", "HTMLInputElement"];
+  const DOM_GLOBALS = [
+    "document",
+    "HTMLTextAreaElement",
+    "HTMLInputElement",
+    "HTMLElement",
+    "ClipboardItem",
+  ];
   function focusOutsideTextFields() {
     (globalThis as any).document = { activeElement: null };
     (globalThis as any).HTMLTextAreaElement = class {};
@@ -708,13 +714,13 @@ describe("KdbDataExplorerView", () => {
         view.sort = { field: "a", direction: "ascending" };
         view.cellDown(mouse(), 2, col("a"));
         view.cellDown(mouse({ shiftKey: true }), 0, col("b"));
-        assert.strictEqual(view.selectionText(TABLE), '1\t"z\tw"\n3\tx');
+        assert.strictEqual(view.copyText(TABLE), '1\t"z\tw"\n3\tx');
       });
 
       it("leaves a cell in the block that is not selected blank", () => {
         view.cellDown(mouse(), 0, col("a"));
         view.cellDown(mouse(TOGGLE), 1, col("b"));
-        assert.strictEqual(view.selectionText(TABLE), '3\t\n\t"say ""hi"""');
+        assert.strictEqual(view.copyText(TABLE), '3\t\n\t"say ""hi"""');
       });
 
       it("puts the selection on the clipboard on a copy event", () => {
@@ -731,6 +737,264 @@ describe("KdbDataExplorerView", () => {
         const preventDefault = sinon.stub();
         view.copy(<any>{ clipboardData: {}, preventDefault });
         sinon.assert.notCalled(preventDefault);
+      });
+    });
+
+    describe("headers", () => {
+      // A table with the row numbers' `#` column first
+      const NUMBERED = tableOf(
+        [column("#"), column("a"), column("b")],
+        [
+          { "#": "0", a: "1", b: "x" },
+          { "#": "1", a: "2", b: "line one\nline two" },
+        ],
+      );
+      const numbered = (field: string) =>
+        NUMBERED.columns.find((c) => c.field === field)!;
+
+      function headers() {
+        return [...view.headerSelection].sort();
+      }
+
+      it("selects nothing on a plain click, which sorts", () => {
+        view.headerDown(mouse(), col("a"));
+        view.headerClick(col("a"));
+        assert.deepStrictEqual(headers(), []);
+        assert.deepStrictEqual(view.sort, {
+          field: "a",
+          direction: "descending",
+        });
+      });
+
+      it("selects the headers a drag covers, and does not sort", () => {
+        view.headerDown(mouse(), col("a"));
+        view.headerEnter(mouse(), col("n"));
+        view.headerClick(col("a"));
+        assert.deepStrictEqual(headers(), ["a", "b", "n"]);
+        assert.strictEqual(view.sort, undefined);
+      });
+
+      it("selects with Shift and Ctrl (⌘ on macOS), and does not sort", () => {
+        view.headerDown(mouse(TOGGLE), col("a"));
+        view.headerClick(col("a"));
+        view.headerDown(mouse({ shiftKey: true }), col("b"));
+        view.headerClick(col("b"));
+        assert.deepStrictEqual(headers(), ["a", "b"]);
+        view.headerDown(mouse(TOGGLE), col("a"));
+        assert.deepStrictEqual(headers(), ["b"]);
+        assert.strictEqual(view.sort, undefined);
+      });
+
+      it("selects the row numbers' header too", () => {
+        show(state({ result: { kind: "table", table: NUMBERED } }));
+        view.headerDown(mouse(), numbered("#"));
+        view.headerEnter(mouse(), numbered("a"));
+        assert.deepStrictEqual(headers(), ["#", "a"]);
+        assert.strictEqual(view.copyText(NUMBERED), "#\ta");
+      });
+
+      it("selects headers and cells with a drag from a header into the cells", () => {
+        view.headerDown(mouse(), col("a"));
+        view.cellEnter(mouse(), 1, col("b"));
+        assert.deepStrictEqual(headers(), ["a", "b"]);
+        assert.deepStrictEqual(selected(), ["0\ta", "0\tb", "1\ta", "1\tb"]);
+        assert.strictEqual(
+          view.copyText(TABLE),
+          'a\tb\n3\tx\n10\t"say ""hi"""',
+        );
+      });
+
+      it("selects headers and cells with a drag from a cell up into the headers", () => {
+        view.cellDown(mouse(), 1, col("b"));
+        view.headerEnter(mouse(), col("a"));
+        assert.deepStrictEqual(headers(), ["a", "b"]);
+        assert.deepStrictEqual(selected(), ["0\ta", "0\tb", "1\ta", "1\tb"]);
+      });
+
+      it("selects headers and cells with Shift from a header to a cell", () => {
+        view.headerDown(mouse(TOGGLE), col("b"));
+        view.cellDown(mouse({ shiftKey: true }), 0, col("a"));
+        assert.deepStrictEqual(headers(), ["a", "b"]);
+        assert.deepStrictEqual(selected(), ["0\ta", "0\tb"]);
+      });
+
+      it("adds a header to the cells with Ctrl, a blank above an unselected one", () => {
+        view.cellDown(mouse(), 0, col("a"));
+        view.headerDown(mouse(TOGGLE), col("b"));
+        assert.deepStrictEqual(headers(), ["b"]);
+        assert.deepStrictEqual(selected(), ["0\ta"]);
+        assert.strictEqual(view.copyText(TABLE), "\tb\n3\t");
+      });
+
+      it("drops the headers on a plain click on a cell", () => {
+        view.headerDown(mouse(TOGGLE), col("a"));
+        view.cellDown(mouse(), 1, col("b"));
+        assert.deepStrictEqual(headers(), []);
+        assert.deepStrictEqual(selected(), ["1\tb"]);
+      });
+
+      it("selects only the header a right-click outside the selection is on", () => {
+        view.cellDown(mouse(), 0, col("a"));
+        view.headerDown(mouse({ button: 2 }), col("b"));
+        assert.deepStrictEqual(headers(), ["b"]);
+        assert.deepStrictEqual(selected(), []);
+      });
+
+      it("keeps the selection on a right-click on a selected header", () => {
+        view.headerDown(mouse(), col("a"));
+        view.cellEnter(mouse(), 1, col("b"));
+        view.headerDown(mouse({ button: 2 }), col("b"));
+        assert.deepStrictEqual(headers(), ["a", "b"]);
+        assert.strictEqual(view.selection.size, 4);
+      });
+
+      it("clears the headers on Escape", () => {
+        view.headerDown(mouse(TOGGLE), col("a"));
+        focusOutsideTextFields();
+        view.keydown(<KeyboardEvent>{ key: "Escape" });
+        assert.deepStrictEqual(headers(), []);
+      });
+
+      it("puts headers and cells on the clipboard as text and as a table", () => {
+        show(state({ result: { kind: "table", table: NUMBERED } }));
+        focusOutsideTextFields();
+        view.headerDown(mouse(), numbered("#"));
+        view.cellEnter(mouse(), 1, numbered("b"));
+        const setData = sinon.stub();
+        view.copy(<any>{ clipboardData: { setData }, preventDefault() {} });
+        sinon.assert.calledWith(
+          setData,
+          "text/plain",
+          '#\ta\tb\n0\t1\tx\n1\t2\t"line one\nline two"',
+        );
+        const html = setData
+          .getCalls()
+          .find((call) => call.args[0] === "text/html")!.args[1];
+        assert.ok(html.includes("<tr><td>#</td><td>a</td><td>b</td></tr>"));
+        // A value of several lines stays in one cell
+        assert.ok(
+          html.includes(
+            '<td>line one<br style="mso-data-placement:same-cell">line two</td>',
+          ),
+        );
+        assert.ok(!html.includes("<th"));
+      });
+
+      it("escapes values in the table form", () => {
+        const odd = tableOf([column("a")], [{ a: '<b>&"' }]);
+        show(state({ result: { kind: "table", table: odd } }));
+        focusOutsideTextFields();
+        view.cellDown(mouse(), 0, odd.columns[0]);
+        const setData = sinon.stub();
+        view.copy(<any>{ clipboardData: { setData }, preventDefault() {} });
+        sinon.assert.calledWith(
+          setData,
+          "text/html",
+          sinon.match("<td>&lt;b&gt;&amp;&quot;</td>"),
+        );
+      });
+    });
+
+    describe("the menu's Copy", () => {
+      let write: sinon.SinonStub;
+
+      beforeEach(() => {
+        write = sinon.stub();
+        Object.defineProperty(navigator, "clipboard", {
+          value: { write },
+          configurable: true,
+        });
+        (globalThis as any).ClipboardItem = class {
+          constructor(public items: Record<string, Blob>) {}
+        };
+      });
+
+      afterEach(() => {
+        delete (navigator as any).clipboard;
+      });
+
+      it("writes the selection to the clipboard as text and as a table", async () => {
+        write.resolves();
+        view.cellDown(mouse(), 0, col("b"));
+        receive({ command: "copy" });
+        sinon.assert.calledOnce(write);
+        const [item] = write.firstCall.args[0];
+        assert.strictEqual(await item.items["text/plain"].text(), "x");
+        assert.ok(
+          (await item.items["text/html"].text()).includes("<td>x</td>"),
+        );
+        assert.deepStrictEqual(posted("copy"), []);
+      });
+
+      it("hands the text to the extension when the page can't reach the clipboard", async () => {
+        write.rejects(new Error("not allowed"));
+        view.cellDown(mouse(), 0, col("b"));
+        receive({ command: "copy" });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepStrictEqual(posted("copy"), [
+          { command: "copy", text: "x" },
+        ]);
+      });
+
+      it("copies nothing with nothing selected", () => {
+        receive({ command: "copy" });
+        sinon.assert.notCalled(write);
+        assert.deepStrictEqual(posted("copy"), []);
+      });
+    });
+
+    describe("clicking away", () => {
+      // Stand-ins for the elements a click goes through
+      class Element {
+        dataset: Record<string, string> = {};
+        constructor(
+          public tagName: string,
+          public classes: string[] = [],
+        ) {}
+        classList = { contains: (name: string) => this.classes.includes(name) };
+      }
+
+      function click(...path: Element[]) {
+        view.clickAway(<any>{ button: 0, composedPath: () => [...path, view] });
+      }
+
+      beforeEach(() => {
+        (globalThis as any).HTMLElement = Element;
+        view.cellDown(mouse(), 0, col("a"));
+        view.headerDown(mouse(TOGGLE), col("b"));
+      });
+
+      it("clears the selection on a click beside or below the table", () => {
+        click(new Element("DIV", ["grid"]));
+        assert.strictEqual(view.selection.size, 0);
+        assert.strictEqual(view.headerSelection.size, 0);
+      });
+
+      it("clears it on a click on the space filling out a row", () => {
+        click(new Element("TD", ["filler"]), new Element("TR"));
+        assert.strictEqual(view.selection.size, 0);
+      });
+
+      it("keeps it on a click on a cell or a header", () => {
+        click(new Element("DIV", ["cell"]), new Element("TD"));
+        click(new Element("BUTTON", ["sort"]), new Element("TH"));
+        assert.strictEqual(view.selection.size, 1);
+        assert.strictEqual(view.headerSelection.size, 1);
+      });
+
+      it("keeps it on a click in the query bar or on the pager", () => {
+        click(new Element("TEXTAREA"), new Element("DIV", ["bar"]));
+        click(new Element("BUTTON"), new Element("DIV", ["pager"]));
+        assert.strictEqual(view.selection.size, 1);
+        assert.strictEqual(view.headerSelection.size, 1);
+      });
+
+      it("keeps it on a right-click, for the menu's Copy", () => {
+        view.clickAway(<any>{
+          button: 2,
+          composedPath: () => [new Element("DIV", ["grid"]), view],
+        });
+        assert.strictEqual(view.selection.size, 1);
       });
     });
 
@@ -764,6 +1028,74 @@ describe("KdbDataExplorerView", () => {
         assert.strictEqual(report.view.selectedCount, 150);
         assert.strictEqual(report.view.selected.length, 100);
       });
+    });
+  });
+
+  describe("context menu", () => {
+    class Element {
+      dataset: Record<string, string>;
+      constructor(context?: object) {
+        this.dataset = context
+          ? { vscodeContext: JSON.stringify(context) }
+          : {};
+      }
+    }
+
+    beforeEach(() => {
+      (globalThis as any).HTMLElement = Element;
+      view.dataset = {};
+    });
+
+    function rightClick(...path: Element[]) {
+      view.contextMenu(<any>{ composedPath: () => [...path, view] });
+      return view.dataset.vscodeContext
+        ? JSON.parse(view.dataset.vscodeContext)
+        : undefined;
+    }
+
+    // Every data-vscode-context the table draws, header and cell
+    function contexts(template: any, found: any[] = []) {
+      if (Array.isArray(template)) {
+        for (const each of template) contexts(each, found);
+      } else if (template?.strings) {
+        template.strings.forEach((text: string, at: number) => {
+          if (text.endsWith("data-vscode-context=")) {
+            found.push(JSON.parse(template.values[at]));
+          }
+        });
+        for (const value of template.values) contexts(value, found);
+      }
+      return found;
+    }
+
+    it("hands VS Code the context of what was right-clicked", () => {
+      const context = rightClick(
+        new Element(),
+        new Element({ webviewSection: "explorerColumn", field: "a", row: 0 }),
+        new Element({ outer: true, field: "ignored" }),
+      );
+      assert.deepStrictEqual(context, {
+        webviewSection: "explorerColumn",
+        field: "a",
+        row: 0,
+        outer: true,
+      });
+    });
+
+    it("takes the context off a right-click outside the table", () => {
+      rightClick(new Element({ webviewSection: "explorerColumn" }));
+      assert.strictEqual(rightClick(new Element()), undefined);
+    });
+
+    it("hides VS Code's Cut, Copy and Paste on every header and cell", () => {
+      show();
+      const found = contexts(view.renderTable(TABLE));
+      // A header and three cells for each of the three columns
+      assert.strictEqual(found.length, 12);
+      for (const context of found) {
+        assert.strictEqual(context.webviewSection, "explorerColumn");
+        assert.strictEqual(context.preventDefaultContextMenuItems, true);
+      }
     });
   });
 

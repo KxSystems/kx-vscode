@@ -179,7 +179,9 @@ export type ExplorerHostMessage =
   | { command: "sort"; field: string; direction?: SortDirection }
   /** Fit one column, or every column when `field` is absent, to its data */
   | { command: "fitColumns"; field?: string }
-  | { command: "resetColumnWidths" };
+  | { command: "resetColumnWidths" }
+  /** Copy what the table has selected, answered by a `copy` message back */
+  | { command: "copy" };
 
 /**
  * What a right-click on a table column hands the Data Explorer's context-menu
@@ -187,6 +189,11 @@ export type ExplorerHostMessage =
  */
 export interface ExplorerColumnContext {
   webviewSection: "explorerColumn";
+  /**
+   * Hides VS Code's own Cut, Copy and Paste, all or none: Cut and Paste do
+   * nothing on the table, so the menu has the extension's Copy in their place
+   */
+  preventDefaultContextMenuItems: true;
   field: string;
   /** The cell's row, by position in the result; absent on a header */
   row?: number;
@@ -210,4 +217,6 @@ export type ExplorerViewMessage =
    * `direction` is absent
    */
   | { command: "sort"; field: string; direction?: SortDirection }
-  | { command: "view"; view: ExplorerViewState };
+  | { command: "view"; view: ExplorerViewState }
+  /** The selection's text, for the clipboard, after a `copy` asked for it */
+  | { command: "copy"; text: string };

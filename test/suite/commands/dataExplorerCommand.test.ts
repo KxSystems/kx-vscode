@@ -1939,6 +1939,7 @@ describe("dataExplorerCommand", () => {
 
     const context = (more: object = {}) => ({
       webviewSection: <const>"explorerColumn",
+      preventDefaultContextMenuItems: <const>true,
       field: "a",
       drillable: true,
       ...more,
@@ -1967,6 +1968,11 @@ describe("dataExplorerCommand", () => {
     it("fits nothing without a column", () => {
       dataExplorerCommand.fitExplorerColumn(undefined);
       sinon.assert.notCalled(send);
+    });
+
+    it("asks the tab to copy its selection", () => {
+      dataExplorerCommand.copyExplorerSelection();
+      sinon.assert.calledWith(send, { command: "copy" });
     });
 
     it("fits every column", () => {
