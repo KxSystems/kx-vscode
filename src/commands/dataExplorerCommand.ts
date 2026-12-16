@@ -1238,6 +1238,11 @@ export function fitExplorerColumn(context?: ExplorerColumnContext) {
   }
 }
 
+/** Context menu: copies the selected cells or headers, as Ctrl+C does. */
+export function copyExplorerSelection() {
+  DataExplorerPanel.send({ command: "copy" });
+}
+
 /** Context menu: fits every column of the table to its data. */
 export function fitAllExplorerColumns() {
   DataExplorerPanel.send({ command: "fitColumns" });

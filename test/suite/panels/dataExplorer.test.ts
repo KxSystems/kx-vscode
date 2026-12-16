@@ -320,6 +320,23 @@ describe("DataExplorerPanel", () => {
       sinon.assert.notCalled(drill);
     });
 
+    it("puts the text of the page's Copy on the clipboard", async () => {
+      // VS Code's clipboard can't be stubbed: the real one, put back after
+      const before = await vscode.env.clipboard.readText();
+      try {
+        await vscode.env.clipboard.writeText("before");
+        const { fake } = openReady(state());
+        fake.receive({ command: "copy", text: 3 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(await vscode.env.clipboard.readText(), "before");
+        fake.receive({ command: "copy", text: "a\tb" });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.strictEqual(await vscode.env.clipboard.readText(), "a\tb");
+      } finally {
+        await vscode.env.clipboard.writeText(before);
+      }
+    });
+
     it("runs the query bar's text with the handler of the query shown", () => {
       const run = sinon.stub();
       const { fake } = openReady(state(), { run });

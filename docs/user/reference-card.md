@@ -52,13 +52,20 @@ unsorted; clicking a cell selects it, Shift+click or a drag selects a block, and
 Ctrl+click (⌘+click on macOS) adds or removes a cell. Ctrl+C (⌘C) or the context
 menu's Copy copies the selection as tab-separated rows, ready to paste into a
 spreadsheet; Escape clears it. Click a cell holding a nested value (underlined
-in blue), or right-click it for **Drill Into Value**, to open that value as a
+in blue under the mouse), or right-click it for **Drill Into Value**, to open that value as a
 table (Ctrl+click or Shift+click selects such a cell instead); the breadcrumb
 goes back up. q files only for now. Values are cut off at 40 characters (column
 names never are): drag a header's right edge to widen or narrow its column
 (double-click the edge to fit it), or right-click a column for **Fit Column to
 Data**, **Fit All Columns to Data** (up to 1000 characters) and **Reset Column
-Widths**.
+Widths**. Drag across headers (or Ctrl+click, ⌘+click on macOS, and
+Shift+click) to select them, then Ctrl+C or right-click **Copy** to copy their
+names, tab-separated; a plain click still sorts. A drag or Shift+click can run
+from the headers into the cells, and Copy then puts the names above the values,
+as a spreadsheet copies them. Clicking away from the table clears the
+selection. The table's right-click menu
+has **Copy** for the selected cells or headers, but not Cut or Paste, which do
+nothing on a table.
 
 On a kdb connection the result stays on the q process, kept by the extension's
 `kxda` module, so paging, sorting and drilling read it there without running the

@@ -409,6 +409,19 @@ const styles = css`
     background-color: var(--vscode-list-hoverBackground);
   }
 
+  /* Headers selected, by a drag across them or Ctrl/Shift+click, to copy
+     their names */
+  thead th.selected {
+    color: var(--vscode-list-activeSelectionForeground, inherit);
+    background-color: var(--vscode-list-activeSelectionBackground);
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+  }
+
+  thead th.selected .sort:hover {
+    background: none;
+  }
+
   /* The row numbers' header, which does not sort */
   th .sort.label {
     cursor: default;
@@ -434,9 +447,11 @@ const styles = css`
   }
 
   /* A cell holding a nested value, to drill into by a click or the context
-     menu: underlined in the link colour, solid under the mouse, as a link. */
+     menu: underlined in the link colour under the mouse only, as a link in a
+     dense table, so a column of them is not all underlines. */
   tbody td.drillable .cell {
-    text-decoration: underline dotted var(--vscode-textLink-foreground);
+    text-decoration: none;
+    text-decoration-color: var(--vscode-textLink-foreground);
     text-decoration-thickness: 1px;
     text-underline-offset: 2px;
     /* The cell clips what overflows it, the underline too: room below the
@@ -446,7 +461,7 @@ const styles = css`
   }
 
   tbody td.drillable:hover .cell {
-    text-decoration-style: solid;
+    text-decoration-line: underline;
   }
 
   tbody td.drillable {
@@ -510,9 +525,16 @@ export class KdbDataExplorerView extends LitElement {
   // The selected cells, each named by its row's position in the result, so
   // sorting and paging keep a selection on the same values, and its column
   @state() private selection = new Set<string>();
-  // Where a Shift+click or a drag measures its block of cells from
-  private anchor?: Cell;
+  // The selected headers, by field, to copy their names, alone or over
+  // the selected cells
+  @state() private headerSelection = new Set<string>();
+  // Where a Shift+click or a drag measures its block from: a cell, or a
+  // header, which counts as the row above the page's first
+  private anchor?: Point;
   private dragging = false;
+  // Set when the mouse went down on a header to select rather than sort, so
+  // the click that follows does not sort
+  private headerSelecting = false;
 
   @query(".grid") private grid?: HTMLElement;
   @query(".bar textarea") private queryBar?: HTMLTextAreaElement;
@@ -523,8 +545,53 @@ export class KdbDataExplorerView extends LitElement {
     window.addEventListener("mouseup", this.endDrag);
     window.addEventListener("keydown", this.keydown);
     document.addEventListener("copy", this.copy);
+    this.addEventListener("contextmenu", this.contextMenu);
+    this.addEventListener("mousedown", this.clickAway);
     this.post({ command: "ready" });
   }
+
+  // A click away from the table's cells and headers, as on the space beside
+  // or below the table, takes the selection off. The pager keeps it, paging
+  // keeping a selection on the same values, and so does the query bar.
+  private readonly clickAway = (event: MouseEvent) => {
+    if (event.button !== 0) return;
+    if (!this.selection.size && !this.headerSelection.size) return;
+    const onTable = event
+      .composedPath()
+      .some(
+        (target) =>
+          target instanceof HTMLElement &&
+          (((target.tagName === "TD" || target.tagName === "TH") &&
+            !target.classList.contains("filler") &&
+            !target.classList.contains("empty")) ||
+            target.classList.contains("pager") ||
+            target.classList.contains("bar")),
+      );
+    if (!onTable) this.clearSelection();
+  };
+
+  // VS Code builds the webview's context menu from the data-vscode-context
+  // of the event's target and its ancestors, but it sees the event once it
+  // has left the shadow root, with this element as its target. So the
+  // context of what was right-clicked is copied onto this element first,
+  // merged inner over outer as VS Code merges it, or taken off when there is
+  // none, as in the query bar, whose Cut, Copy and Paste then stay.
+  private readonly contextMenu = (event: MouseEvent) => {
+    let context: Record<string, unknown> | undefined;
+    for (const target of event.composedPath()) {
+      if (target === this) break;
+      const json =
+        target instanceof HTMLElement ? target.dataset.vscodeContext : "";
+      if (!json) continue;
+      try {
+        context = { ...JSON.parse(json), ...context };
+      } catch {
+        // Not ours to report: VS Code would skip it too
+      }
+    }
+    if (context) this.dataset.vscodeContext = JSON.stringify(context);
+    else delete this.dataset.vscodeContext;
+  };
 
   disconnectedCallback() {
     this.barObserver.disconnect();
@@ -534,6 +601,8 @@ export class KdbDataExplorerView extends LitElement {
     window.removeEventListener("mouseup", this.endDrag);
     window.removeEventListener("keydown", this.keydown);
     document.removeEventListener("copy", this.copy);
+    this.removeEventListener("contextmenu", this.contextMenu);
+    this.removeEventListener("mousedown", this.clickAway);
     super.disconnectedCallback();
   }
 
@@ -579,6 +648,16 @@ export class KdbDataExplorerView extends LitElement {
     } else if (event.data?.command === "fitColumns") {
       const field = event.data.field;
       this.fitColumns(field);
+    } else if (event.data?.command === "copy") {
+      // The menu's Copy. The webview may not reach the clipboard from a
+      // menu: the text then goes back for the extension to put there, as
+      // plain text only
+      const table = this.table;
+      if (table && (this.selection.size || this.headerSelection.size)) {
+        this.writeClipboard(table).catch(() =>
+          this.post({ command: "copy", text: this.copyText(table) }),
+        );
+      }
     } else if (event.data?.command === "resetColumnWidths") {
       this.fitted = new Set();
       this.resized = new Map();
@@ -653,9 +732,9 @@ export class KdbDataExplorerView extends LitElement {
   private reported?: string;
 
   // On mousedown, so a right-click selects the cell its menu is for. Click
-  // selects one cell, Shift+click the block from the last cell clicked,
-  // Ctrl+click (⌘+click on macOS) adds or takes away one cell; a drag selects
-  // the block it covers.
+  // selects one cell, Shift+click the block from the last cell or header
+  // clicked, Ctrl+click (⌘+click on macOS) adds or takes away one cell; a
+  // drag selects the block it covers, the headers too if it reaches them.
   private cellDown(event: MouseEvent, row: number, column: ExplorerColumn) {
     const cell = { row, field: column.field };
     const key = cellKey(cell);
@@ -667,8 +746,7 @@ export class KdbDataExplorerView extends LitElement {
     if (event.button !== 0) return;
     const toggle = IS_MAC ? event.metaKey : event.ctrlKey;
     if (event.shiftKey && this.anchor) {
-      const block = this.block(this.anchor, cell);
-      this.selection = toggle ? new Set([...this.selection, ...block]) : block;
+      this.selectBlock(this.anchor, cell, toggle);
     } else if (toggle) {
       const next = new Set(this.selection);
       if (!next.delete(key)) next.add(key);
@@ -699,45 +777,183 @@ export class KdbDataExplorerView extends LitElement {
 
   private cellEnter(event: MouseEvent, row: number, column: ExplorerColumn) {
     if (!this.dragging || !this.anchor || !(event.buttons & 1)) return;
-    this.selection = this.block(this.anchor, { row, field: column.field });
+    this.selectBlock(this.anchor, { row, field: column.field });
   }
 
   private readonly endDrag = () => {
     this.dragging = false;
   };
 
+  // Headers select as cells do, to copy their names: a drag across them, or
+  // on down into the cells, Shift+click for the block from the last header
+  // or cell clicked, Ctrl+click (⌘+click on macOS) to add or take one away.
+  // A plain click still sorts.
+  private headerDown(event: MouseEvent, column: ExplorerColumn) {
+    const header = { field: column.field };
+    this.headerSelecting = false;
+    if (event.button === 2) {
+      // Right-clicking inside the selection keeps it, so Copy copies it all
+      if (!this.headerSelection.has(column.field)) {
+        this.selection = new Set();
+        this.headerSelection = new Set([column.field]);
+      }
+      this.anchor = header;
+      return;
+    }
+    if (event.button !== 0) return;
+    const toggle = IS_MAC ? event.metaKey : event.ctrlKey;
+    if (event.shiftKey && this.anchor) {
+      this.headerSelecting = true;
+      this.selectBlock(this.anchor, header, toggle);
+    } else if (toggle) {
+      this.headerSelecting = true;
+      const next = new Set(this.headerSelection);
+      if (!next.delete(column.field)) next.add(column.field);
+      this.headerSelection = next;
+      this.anchor = header;
+    } else {
+      // Selects nothing yet: only a drag onto another header or a cell does
+      this.anchor = header;
+      this.dragging = true;
+    }
+  }
+
+  private headerEnter(event: MouseEvent, column: ExplorerColumn) {
+    if (!this.dragging || !this.anchor || !(event.buttons & 1)) return;
+    this.headerSelecting = true;
+    this.selectBlock(this.anchor, { field: column.field });
+  }
+
+  private headerClick(column: ExplorerColumn) {
+    if (this.headerSelecting) {
+      this.headerSelecting = false;
+      return;
+    }
+    this.headerSelection = new Set();
+    this.cycleSort(column);
+  }
+
+  // Selects the block between two corners, in place of the selection or,
+  // with `add`, beside it
+  private selectBlock(from: Point, to: Point, add = false) {
+    const { cells, headers } = this.block(from, to);
+    this.selection = add ? new Set([...this.selection, ...cells]) : cells;
+    this.headerSelection = add
+      ? new Set([...this.headerSelection, ...headers])
+      : headers;
+  }
+
+  // What Copy copies, as a spreadsheet copies a block: the selected headers'
+  // names on the first line, over the selected cells' values, in the columns
+  // either covers, left to right. A header or cell inside the block but not
+  // selected is left blank (undefined).
+  private copyGrid(table: ExplorerTable) {
+    const rows = new Set<number>();
+    const fields = new Set(this.headerSelection);
+    for (const key of this.selection) {
+      const cell = parseKey(key);
+      rows.add(cell.row);
+      fields.add(cell.field);
+    }
+    const columns = table.columns.filter((column) => fields.has(column.field));
+    const grid: (string | undefined)[][] = [];
+    if (this.headerSelection.size) {
+      grid.push(
+        columns.map((column) =>
+          this.headerSelection.has(column.field) ? column.name : undefined,
+        ),
+      );
+    }
+    const position = this.displayPositions(table);
+    for (const row of [...rows].sort((a, b) => position[a] - position[b])) {
+      grid.push(
+        columns.map((column) =>
+          this.selection.has(cellKey({ row, field: column.field }))
+            ? (table.rows[row][column.field] ?? "")
+            : undefined,
+        ),
+      );
+    }
+    return grid;
+  }
+
+  // The selection as tab-separated rows, for plain text
+  private copyText(table: ExplorerTable) {
+    return this.copyGrid(table)
+      .map((line) =>
+        line.map((value) => quoteField(value ?? "", "\t")).join("\t"),
+      )
+      .join("\n");
+  }
+
+  // Puts the selection on the clipboard as plain text and as an HTML table.
+  // An app that takes HTML, a spreadsheet or a document, pastes the table as
+  // it is: every value, headers too, a plain cell in the app's own font,
+  // where one turning plain text into a table would draw the first row as
+  // a bold heading, or a line starting `#` as a title.
+  private writeClipboard(table: ExplorerTable) {
+    const grid = this.copyGrid(table);
+    const text = this.copyText(table);
+    const item = new ClipboardItem({
+      "text/plain": new Blob([text], { type: "text/plain" }),
+      "text/html": new Blob([htmlTable(grid)], { type: "text/html" }),
+    });
+    return navigator.clipboard.write([item]);
+  }
+
   private selectOnly(cell: Cell) {
     this.selection = new Set([cellKey(cell)]);
+    this.headerSelection = new Set();
     this.anchor = cell;
   }
 
   private clearSelection() {
     this.selection = new Set();
+    this.headerSelection = new Set();
     this.anchor = undefined;
     this.dragging = false;
   }
 
-  // The cells between two corners, as the table shows them: rows in their
-  // sorted order, columns left to right.
-  private block(from: Cell, to: Cell) {
+  // The cells and headers between two corners, as the table shows them:
+  // rows in their sorted order, columns left to right. A header corner
+  // stands for the row above the page's first, so a block reaching it takes
+  // the headers of its columns and the rows from the top of the page.
+  private block(from: Point, to: Point) {
     const table = this.table;
     const cells = new Set<string>();
-    if (!table) return cells;
+    const headers = new Set<string>();
+    if (!table) return { cells, headers };
     const order = this.displayOrder(table);
     const position = this.displayPositions(table);
     const columns = table.columns.map((column) => column.field);
-    const [top, bottom] = ordered(position[from.row], position[to.row]);
     const [left, right] = ordered(
       columns.indexOf(from.field),
       columns.indexOf(to.field),
     );
-    if (left < 0) return cells;
-    for (let at = top; at <= bottom; at++) {
+    if (left < 0) return { cells, headers };
+    if (from.row === undefined || to.row === undefined) {
       for (let column = left; column <= right; column++) {
-        cells.add(cellKey({ row: order[at], field: columns[column] }));
+        headers.add(columns[column]);
       }
     }
-    return cells;
+    // A page of a result kept on q holds only that page's rows
+    const pageTop = table.page ? 0 : this.page * PAGE_SIZE;
+    const at = (point: Point) =>
+      point.row === undefined ? undefined : position[point.row];
+    const corners = [at(from), at(to)].filter(
+      (each): each is number => each !== undefined,
+    );
+    if (!corners.length) return { cells, headers };
+    const [top, bottom] =
+      corners.length === 2
+        ? ordered(corners[0], corners[1])
+        : [Math.min(pageTop, corners[0]), corners[0]];
+    for (let row = top; row <= bottom; row++) {
+      for (let column = left; column <= right; column++) {
+        cells.add(cellKey({ row: order[row], field: columns[column] }));
+      }
+    }
+    return { cells, headers };
   }
 
   private isSelected(row: number, column: ExplorerColumn) {
@@ -745,7 +961,9 @@ export class KdbDataExplorerView extends LitElement {
   }
 
   private readonly keydown = (event: KeyboardEvent) => {
-    if (inTextField() || !this.selection.size) return;
+    if (inTextField() || !(this.selection.size || this.headerSelection.size)) {
+      return;
+    }
     if (event.key === "Escape") {
       this.clearSelection();
       return;
@@ -757,9 +975,7 @@ export class KdbDataExplorerView extends LitElement {
     const table = this.table;
     if (copyKey && event.key.toLowerCase() === "c" && table) {
       event.preventDefault();
-      navigator.clipboard
-        .writeText(this.selectionText(table))
-        .catch(() => document.execCommand("copy"));
+      this.writeClipboard(table).catch(() => document.execCommand("copy"));
     }
   };
 
@@ -769,35 +985,12 @@ export class KdbDataExplorerView extends LitElement {
   // left blank. Copying in the query bar is left alone.
   private readonly copy = (event: ClipboardEvent) => {
     const table = this.table;
-    if (!table || !this.selection.size || inTextField()) return;
-    const text = this.selectionText(table);
-    event.clipboardData?.setData("text/plain", text);
+    const selected = this.selection.size || this.headerSelection.size;
+    if (!table || !selected || inTextField()) return;
+    event.clipboardData?.setData("text/plain", this.copyText(table));
+    event.clipboardData?.setData("text/html", htmlTable(this.copyGrid(table)));
     event.preventDefault();
   };
-
-  private selectionText(table: ExplorerTable) {
-    const rows = new Set<number>();
-    const fields = new Set<string>();
-    for (const key of this.selection) {
-      const cell = parseKey(key);
-      rows.add(cell.row);
-      fields.add(cell.field);
-    }
-    const position = this.displayPositions(table);
-    const columns = table.columns.filter((column) => fields.has(column.field));
-    return [...rows]
-      .sort((a, b) => position[a] - position[b])
-      .map((row) =>
-        columns
-          .map((column) =>
-            this.selection.has(cellKey({ row, field: column.field }))
-              ? quoteField(table.rows[row][column.field] ?? "", "\t")
-              : "",
-          )
-          .join("\t"),
-      )
-      .join("\n");
-  }
 
   // Fits one column, or every column when `field` is absent, to its data,
   // over any width it was dragged to
@@ -1295,7 +1488,13 @@ export class KdbDataExplorerView extends LitElement {
                     "sortable",
                     column.isKey && "key",
                     this.isFitted(column) && "fitted",
+                    this.headerSelection.has(column.field) && "selected",
                   )}
+                  aria-selected=${this.headerSelection.has(column.field)}
+                  @mousedown=${(event: MouseEvent) =>
+                    this.headerDown(event, column)}
+                  @mouseenter=${(event: MouseEvent) =>
+                    this.headerEnter(event, column)}
                   aria-sort=${ifDefined(
                     isRowNumbers(column)
                       ? undefined
@@ -1310,7 +1509,7 @@ export class KdbDataExplorerView extends LitElement {
                       : html`<button
                           class="sort"
                           title="Sort by ${column.name}"
-                          @click=${() => this.cycleSort(column)}>
+                          @click=${() => this.headerClick(column)}>
                           ${headerName(column)}
                           <span class="direction" aria-hidden="true"
                             >${this.arrow(column)}</span
@@ -1518,6 +1717,35 @@ interface Cell {
   field: string;
 }
 
+// A copied block as an HTML table, every value a plain cell, a blank one
+// left empty. A value's line breaks are kept as <br>, which Excel would take
+// for a new row but for mso-data-placement.
+function htmlTable(grid: (string | undefined)[][]) {
+  const escape = (value: string) =>
+    value.replace(
+      /[&<>"]/g,
+      (char) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]!,
+    );
+  const lines = (value: string) =>
+    value.replace(/\r?\n/g, '<br style="mso-data-placement:same-cell">');
+  const rows = grid
+    .map(
+      (line) =>
+        `<tr>${line
+          .map((value) => `<td>${lines(escape(value ?? ""))}</td>`)
+          .join("")}</tr>`,
+    )
+    .join("");
+  return `<meta charset="utf-8"><table><tbody>${rows}</tbody></table>`;
+}
+
+// A corner of a block: a cell, or a column's header when `row` is absent
+interface Point {
+  row?: number;
+  field: string;
+}
+
 // A row number cannot hold a tab, so it separates the two parts of the key
 function cellKey(cell: Cell) {
   return `${cell.row}\t${cell.field}`;
@@ -1636,6 +1864,7 @@ function columnContext(
 ) {
   const context: ExplorerColumnContext = {
     webviewSection: "explorerColumn",
+    preventDefaultContextMenuItems: true,
     field: column.field,
     row,
     drillable,

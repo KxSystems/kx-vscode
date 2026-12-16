@@ -26,6 +26,7 @@ import { OPEN_RESULTS_HINT } from "./classes/connectionConsole";
 import { connectBuildTools, lintCommand } from "./commands/buildToolsCommand";
 import { connectClientCommands } from "./commands/clientCommand";
 import {
+  copyExplorerSelection,
   drillIntoExplorerCell,
   fitAllExplorerColumns,
   fitExplorerColumn,
@@ -559,6 +560,10 @@ function registerResultsPanelCommands(): CommandRegistration[] {
     {
       command: "kdb.dataExplorer.drillInto",
       callback: drillIntoExplorerCell,
+    },
+    {
+      command: "kdb.dataExplorer.copy",
+      callback: copyExplorerSelection,
     },
     {
       command: "kdb.dataExplorer.fitColumn",
