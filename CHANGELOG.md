@@ -3,6 +3,13 @@
 All notable changes to the **kdb VS Code extension** are documented in this
 file.
 
+## v1.22.1
+
+### Fixes
+
+- Fixed an issue where VS Code 1.133 and earlier stopped responding for about 40 seconds after a query result was written to the connection's output console.
+- Fixed an issue where, in VS Code 1.149 and later, the lines after a line holding only `\` were not highlighted as a comment, and the keywords inside a quke `feature` block, such as `before`, `should` and `expect`, were not highlighted as quke keywords.
+
 ## v1.22.0
 
 ### Enhancements
@@ -12,8 +19,8 @@ file.
     - Execution pauses on uncaught errors (the **Uncaught Errors** breakpoint, on by default) with the q error and its backtrace. Continuing from an error ends the session, as q stops loading a script at its first error.
     - While paused, the **Variables** view shows the locals of the selected stack frame, or the globals at the top level of the script. Hover over a name, add a watch expression, or evaluate q in the **Debug Console**.
     - Values are shown on one line as q writes them, and a value that does not fit expands into the lines q displays it with. **Copy Value** copies those lines, and **Show Value in Debug Console** prints them.
-    - A `q` launch configuration in `launch.json` can set the `program`, its working directory (`cwd`), the q executable (`qExecutable`), and `verboseTrace` to show the raw q debugger output. By default, q is found from `QHOME`, then `kdb.qHomeDirectory`, then `~/.kx`. See [configure a debug session](../guides/debugger.md#configure-a-debug-session).
-    - Debugging a file while a session runs asks to restart that session, or to stop it and debug the new file. On Windows, debugging requires Windows Subsystem for Linux (WSL). See the [prerequisites](../guides/debugger.md#prerequisites).
+    - A `q` launch configuration in `launch.json` can set the `program`, its working directory (`cwd`), the q executable (`qExecutable`), and `verboseTrace` to show the raw q debugger output. By default, q is found from `QHOME`, then `kdb.qHomeDirectory`, then `~/.kx`. See [configure a debug session](https://code.kx.com/vscode/guides/debugger.html#configure-a-debug-session).
+    - Debugging a file while a session runs asks to restart that session, or to stop it and debug the new file. On Windows, debugging requires Windows Subsystem for Linux (WSL). See the [prerequisites](https://code.kx.com/vscode/guides/debugger.html#prerequisites).
 - [KX Notebook](https://code.kx.com/vscode/guides/kx-notebooks.html) table outputs now show at most 100 rows by default, so cells that return large tables run faster. A line gives the full row count when rows are left out.
     - The `kdb.notebookRowLimit` (up to 1,000,000) and `kdb.notebookRowLimitFrom` (`first` or `last`) settings set the defaults.
     - The notebook toolbar sets both for the open notebook only, saved in its `.kxnb` file. A notebook running on the REPL ignores them.
@@ -116,7 +123,7 @@ file.
 
 ### Enhancements
 
-- The [output console](../guides/views/results.md#output-console) now supports
+- The [output console](https://code.kx.com/vscode/guides/views/results.html#output-console) now supports
   wider output, allowing you to scroll horizontally through wide tables instead
   of truncating them to the visible panel width. Rows that exceed the maximum
   console width are truncated rather than wrapped, which is consistent with q
@@ -146,7 +153,7 @@ file.
   workspace_. Assignments for these files are kept in memory and are lost when
   VS Code restarts.
 - Added an
-  [**Output Destination**](https://code.kx.com/vscode/guides/views/results.md#output-destination)
+  [**Output Destination**](https://code.kx.com/vscode/guides/views/results.html#output-destination)
   selector to the editor title bar for `q`, `quke`, `py`, `sql`, and datasource
   (`kdb.json`) files, so that you can send query results either to the
   connection's output console or to the **KDB RESULTS** view.

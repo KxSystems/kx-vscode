@@ -73,6 +73,7 @@ const quke = {
   patterns: [
     {
       begin: _(TestBegin),
+      end: "(?!)",
       captures: {
         1: {
           name: "support.function.q",
@@ -111,6 +112,7 @@ const repository = {
       {
         name: "comment.exit.q",
         begin: _(ExitCommentBegin),
+        end: "(?!)",
       },
       {
         name: "comment.line.q",

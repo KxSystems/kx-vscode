@@ -11,6 +11,7 @@
  * specific language governing permissions and limitations under the License.
  */
 
+import * as semver from "semver";
 import * as vscode from "vscode";
 
 import { getConnShortName } from "../utils/core";
@@ -62,9 +63,15 @@ const SCROLL_TO_BOTTOM = "workbench.action.terminal.scrollToBottom";
 
 const SCROLL_TO_MARK = "workbench.action.terminal.scrollToPreviousCommand";
 
+const MARK_NAVIGATION = "1.134.0";
+
 const LAYOUT_TIMEOUT = 1000;
 
 const ACTIVATE_TIMEOUT = 1000;
+
+function canNavigateMarks(): boolean {
+  return semver.gte(vscode.version, MARK_NAVIGATION);
+}
 
 // A terminal's dimensions as a value that can be compared. VS Code reports a
 // placeholder size (80x30) before the panel has laid the terminal out, so the
@@ -348,7 +355,9 @@ export class ConnectionConsole {
    * Marks where a block starts, for {@link follow} to bring into view.
    */
   mark(): void {
-    this.send(ANSI.MARK);
+    if (canNavigateMarks()) {
+      this.send(ANSI.MARK);
+    }
   }
 
   /**
@@ -364,17 +373,19 @@ export class ConnectionConsole {
     this.answers++;
     if (this.awaited !== undefined && this.answers >= this.awaited) {
       this.awaited = undefined;
-      void this.scrollToMark();
+      void this.scrollIntoView();
     }
   }
 
-  private async scrollToMark(): Promise<void> {
+  private async scrollIntoView(): Promise<void> {
     if (!(await this.activated()) || this._exited) {
       return;
     }
     try {
       await vscode.commands.executeCommand(SCROLL_TO_BOTTOM);
-      await vscode.commands.executeCommand(SCROLL_TO_MARK);
+      if (canNavigateMarks()) {
+        await vscode.commands.executeCommand(SCROLL_TO_MARK);
+      }
     } catch {
       return;
     }
