@@ -3,6 +3,13 @@
 All notable changes to the **kdb VS Code extension** are documented in this
 file.
 
+## v1.22.1
+
+### Fixes
+
+- Fixed an issue where VS Code 1.133 and earlier stopped responding for about 40 seconds after a query result was written to the connection's output console.
+- Fixed an issue where, in VS Code 1.149 and later, the lines after a line holding only `\` were not highlighted as a comment, and the keywords inside a quke `feature` block, such as `before`, `should` and `expect`, were not highlighted as quke keywords.
+
 ## v1.22.0
 
 ### Enhancements
@@ -116,7 +123,7 @@ file.
 
 ### Enhancements
 
-- The [output console](../guides/views/results.md#output-console) now supports
+- The [output console](https://code.kx.com/vscode/guides/views/results.html#output-console) now supports
   wider output, allowing you to scroll horizontally through wide tables instead
   of truncating them to the visible panel width. Rows that exceed the maximum
   console width are truncated rather than wrapped, which is consistent with q
@@ -146,7 +153,7 @@ file.
   workspace_. Assignments for these files are kept in memory and are lost when
   VS Code restarts.
 - Added an
-  [**Output Destination**](https://code.kx.com/vscode/guides/views/results.md#output-destination)
+  [**Output Destination**](https://code.kx.com/vscode/guides/views/results.html#output-destination)
   selector to the editor title bar for `q`, `quke`, `py`, `sql`, and datasource
   (`kdb.json`) files, so that you can send query results either to the
   connection's output console or to the **KDB RESULTS** view.
