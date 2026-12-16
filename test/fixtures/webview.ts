@@ -25,6 +25,21 @@ global.window = <any>{
   },
 };
 
+// Observers the components make as they are built; nothing is observed here
+global.ResizeObserver ??= <any>class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+
+// Older Node has no navigator; components read its userAgent as they load
+if (typeof navigator === "undefined") {
+  Object.defineProperty(global, "navigator", {
+    value: { userAgent: "node" },
+    configurable: true,
+  });
+}
+
 const vsCodeApi = <any>{
   getState() {},
   setState() {},
@@ -67,6 +82,10 @@ export function repeat(items: Iterable<any>, keyFn: any, template: any) {
   return rendered;
 }
 export const noChange = Symbol("noChange");
+export const nothing = Symbol("nothing");
+export function ifDefined(value: unknown) {
+  return value ?? nothing;
+}
 export class Directive {
   constructor(_part: any) {}
 }

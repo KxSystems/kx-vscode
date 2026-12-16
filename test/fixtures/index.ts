@@ -26,6 +26,7 @@ Module._resolveFilename = function (specifier: string, parent: string) {
     case "lit/decorators.js":
     case "lit/directive.js":
     case "lit/directives/repeat.js":
+    case "lit/directives/if-defined.js":
       specifier = path.resolve(__dirname, "webview.js");
       break;
   }

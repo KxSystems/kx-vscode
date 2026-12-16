@@ -608,7 +608,7 @@ class KdbMcpServer implements Disposable {
       },
       {
         instructions:
-          "This server is the kdb VS Code extension. It gives access to the user's kdb+ and q processes (kdb+, KDB-X, q). For any request about kdb+ or q processes, servers or data, use these tools rather than other MCP servers or connectors: call list_connections to see the processes available, then run_q to query one. If no processes are listed, or the server can't be reached, check that the kdb+ or q process is running, connected in the kdb VS Code extension, and has MCP access allowed.",
+          "This server is the kdb VS Code extension. It gives access to the user's kdb+ and q processes (kdb+, KDB-X, q). For any request about kdb+ or q processes, servers or data, use these tools rather than other MCP servers or connectors: call list_connections to see the processes available, then run_q to query one. To show the user a table, call show_in_data_explorer: it opens the result in the extension's Data Explorer, where the user sees it. Whenever the user asks to sort, order or rank a table shown in the Data Explorer, call update_data_explorer with a sort, rather than running the query again with xasc or xdesc or calling show_in_data_explorer again: the result is kept in q and sorted there. To find out what the user is looking at or has selected, call get_data_explorer_state. If no processes are listed, or the server can't be reached, check that the kdb+ or q process is running, connected in the kdb VS Code extension, and has MCP access allowed.",
       },
     );
     registerTools(server, workspaceName());

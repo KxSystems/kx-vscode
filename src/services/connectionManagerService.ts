@@ -18,6 +18,7 @@ import { ConnectionConsole } from "../classes/connectionConsole";
 import { LocalConnection } from "../classes/localConnection";
 import { ext } from "../extensionVariables";
 import { InsightsNode, KdbNode } from "./kdbTreeProvider";
+import { setBackendAllowed } from "./kxdaAccess";
 import { setMcpAccess } from "./mcp/mcpAccess";
 import { startMcpServerIfNeeded, stopMcpServerIfUnused } from "./mcp/mcpServer";
 import { InsightsConnection } from "../classes/insightsConnection";
@@ -245,8 +246,10 @@ export class ConnectionManagementService {
       this.removeConnectionFromContextString(connNode.label);
       this.disconnect(connNode.label);
     }
-    // A deleted connection loses its MCP access, even if re-added later
+    // A deleted connection loses its MCP access, and leave to load the Data
+    // Explorer's backend, even if re-added later
     await setMcpAccess(connNode.label, false);
+    await setBackendAllowed(connNode.label, false);
     let kind = ".kdb";
     if (connNode instanceof InsightsNode) {
       const insights = getInsights();
