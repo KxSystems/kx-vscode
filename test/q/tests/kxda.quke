@@ -206,6 +206,59 @@ feature kxda
             .kxda.open[.test.id2; ".test.kt"; "."; ::];
             (`n~.kxda.cache[.test.id; 0]) and .test.kt~.kxda.cache[.test.id2; 0]
 
+        expect a string to be one row, kept whole
+            .test.load[];
+            r: .kxda.open[.test.id; "\"abc\""; "."; ::];
+            all (`list~r[`data;`kind]; 1=r[`data;`count]; "abc"~.kxda.cache[.test.id; 0])
+
+    should keep functions as functions
+        expect a lambda to be one value, not its text
+            .test.load[];
+            r: .kxda.open[.test.id; "{x+1}"; "."; ::];
+            p: .kxda.page[.test.id; 0; 0; 10];
+            all (not r`error; `atom~r[`data;`kind]; 1=r[`data;`count]; 100h~first r[`data;`columns;`type]; 100h~type p; "{x+1}"~.Q.s1 p)
+
+        expect primitives, keywords, projections and :: to be one value each
+            .test.load[];
+            kinds: {.kxda.open[.test.id; x; "."; ::]; (.kxda.info[.test.id; 0]`kind; type .kxda.page[.test.id; 0; 0; 10])} each ("+"; "sum"; "{x+y}[1]"; "::");
+            all (all `atom~/:kinds[;0]; all 100h<=kinds[;1])
+
+        expect a column of functions to keep them
+            .test.load[];
+            r: .kxda.open[.test.id; "([] f:({x+1};{x*2}))"; "."; ::];
+            p: .kxda.page[.test.id; 0; 0; 2];
+            all (`table~r[`data;`kind]; 2=r[`data;`count]; all 100h=type each p`f; ("{x+1}";"{x*2}")~.Q.s1 each p`f)
+
+        expect a drill into a cell holding a function to give the function
+            .test.load[];
+            .kxda.open[.test.id; "([] f:({x+1};{x*2}))"; "."; ::];
+            info: .kxda.steps[.test.id; enlist ([drill:([row:1; column:`f])])];
+            (`atom~info`kind) and "{x*2}"~.Q.s1 .kxda.cache[.test.id; 1]
+
+        expect a locked function to open, alone or in a column
+            .test.load[];
+            (`:/tmp/kxdaLocked.q) 0: enlist ".test.lockedFn:{x+1}";
+            system "_ /tmp/kxdaLocked.q";
+            system "l /tmp/kxdaLocked.q_";
+            hdel each `:/tmp/kxdaLocked.q`:/tmp/kxdaLocked.q_;
+            alone: .kxda.open[.test.id; ".test.lockedFn"; "."; ::];
+            inCol: .kxda.open[.test.id2; "([] f:enlist .test.lockedFn)"; "."; ::];
+            all (not alone`error; not inCol`error; `atom~alone[`data;`kind]; 100h=type .kxda.page[.test.id; 0; 0; 1]; 100h=type first .kxda.page[.test.id2; 0; 0; 1]`f)
+
+    should measure what it keeps
+        expect bytes to be -22! where q can serialize the value
+            .test.load[];
+            all {(-22!x)=.kxda.bytes x} each (.test.t; .test.kt; .test.d; .test.n; ({x+1}; "ab"; 1 2))
+
+        expect a locked function to count as its text, at any depth
+            .test.load[];
+            (`:/tmp/kxdaLocked.q) 0: enlist ".test.lockedFn:{x+1}";
+            system "_ /tmp/kxdaLocked.q";
+            system "l /tmp/kxdaLocked.q_";
+            hdel each `:/tmp/kxdaLocked.q`:/tmp/kxdaLocked.q_;
+            n: count .Q.s1 .test.lockedFn;
+            all (n=.kxda.bytes .test.lockedFn; (n+-22!1 2)=.kxda.bytes (.test.lockedFn; 1 2); 0<.kxda.bytes ([] f:enlist .test.lockedFn; v:enlist 1))
+
     should clean up
         expect drop to forget a tab
             .test.load[];
