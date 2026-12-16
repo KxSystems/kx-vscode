@@ -51,9 +51,10 @@ ent:{[g]
     E[g;`lastUsed]:.z.p;
     E g}
 
-/ whether o is a single value, one row as the explorer shows it: an atom, or
+/ whether o is a single value, one row as the explorer shows it: an atom, a
+/ function (q or k, a primitive, an adverb, a projection, a dynamic load), or
 / a string, which the explorer shows whole rather than a character a row
-one:{[o] (0>type o) or 10h=type o}
+one:{[o] (0>type o) or (10h=type o) or 100h<=type o}
 
 / the rows i of o, keeping a keyed table or dictionary keyed
 rowsOf:{[o;i]
@@ -62,17 +63,16 @@ rowsOf:{[o;i]
       99h=type o; (key[o] i)!value[o] i;
       o i]}
 
-/ x with every function in it, at any depth (a column, a dictionary's values, a
-/ nested list), as its text as q shows it: a function can't be paged, a locked
-/ one can't be serialized (-22! signals length), and the extension can't read
-/ one. A list of only simple items is passed through without looking at each.
-noFn:{
+/ the bytes x takes serialized. A locked or dynamically loaded function can't
+/ be serialized (-22! signals length), at any depth, so where -22! fails the
+/ parts are measured one by one and such a function counts as its text.
+bytes:{@[-22!; x; {[x;e]
     t:type x;
-    $[100h<=t; .Q.s1 x;
-      98h=t; flip noFn flip x;
-      99h=t; (noFn key x)!noFn value x;
-      0h=t; $[all (a>0h) & 77h>a:abs type each x; x; noFn each x];
-      x]}
+    $[100h<=t; count .Q.s1 x;
+      98h=t; bytes flip x;
+      99h=t; bytes[key x] + bytes value x;
+      0h=t; sum bytes each x;
+      'e]}[x]]}
 
 / the columns of o as the explorer shows them: a table's, a dictionary's key
 / and values, a list's values
@@ -124,7 +124,7 @@ applyStep:{[v;s]
              }[o]/[allRows[o;i]; bs];
          (o; ii)];
       k~`drill;
-        (noFn drillVal[o;"j"$a`row;toSym a`column]; ::);
+        (drillVal[o;"j"$a`row;toSym a`column]; ::);
       k~`plotType;
         v;
       '"kxda: unknown breadcrumb step ",string k]}
@@ -132,7 +132,7 @@ applyStep:{[v;s]
 / bytes an entry holds: its result, plus 8 per row index kept by its steps
 sizeOf:{[e]
     idx:e[`views][;1];
-    (-22!e`data) + 8*sum {$[x~(::); 0; count x]} each idx}
+    bytes[e`data] + 8*sum {$[x~(::); 0; count x]} each idx}
 
 / keep only as many rows as fit under the cap; the entry is marked cut
 cutTo:{[e]
@@ -195,7 +195,7 @@ infoAt:{[g;s]
     `step`count`kind`columns`total`cut!(
         "j"$s;
         count allRows[o;i];
-        $[.Q.qt o; `table; 99h=type o; `dictionary; 0>type o; `atom; `list];
+        $[.Q.qt o; `table; 99h=type o; `dictionary; (0>type o) or 100h<=type o; `atom; `list];
         colsInfo[o; i~(::)];
         e`total;
         e`cut)}
@@ -223,7 +223,7 @@ open:{[id;expr;ctx;ev]
     ms:"j"$1e-6*"j"$.z.p-t0;
     if[r`error; :r];
     if[-1h=type .Q.qp r`data; :`data`error`errorMsg!(::; 1b; "Partitioned and splayed tables cannot be cached; select from them instead")];
-    d:noFn r`data;
+    d:r`data;
     e:`expression`ctx`data`trail`views`created`lastUsed`size`total`cut!(expr; ctx; d; (); enlist (d;::); .z.p; .z.p; 0; count allRows[d;::]; 0b);
     e[`size]:sizeOf e;
     if[e[`size] > L`cap; e:cutTo e];
