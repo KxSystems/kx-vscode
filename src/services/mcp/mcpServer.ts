@@ -89,8 +89,11 @@ function portTakenReason(probe: HealthProbe): string {
 }
 
 // A window asking the serving window to stop so it can serve. SecretStorage is
-// the store whose change event reaches every window.
+// the store whose change event reaches every window, Remote-SSH and WSL ones
+// included, so a request names the window it is for by the INSTANCE that
+// window reports on /health, and every other window ignores it.
 const HANDOVER_KEY = "kdb.mcp.handover";
+const INSTANCE = randomBytes(16).toString("hex");
 // How long a window that handed over leaves the port alone, so a focus or
 // connect there doesn't take it back before the asking window binds
 const HANDOVER_GRACE_MS = 10_000;
@@ -374,15 +377,21 @@ class KdbMcpServer implements Disposable {
   // the port is free. from names that window for the notice if it doesn't.
   async takeOver(port: number, from: string): Promise<void> {
     this.yieldUntil = 0;
-    // at makes every request a change, so the event fires each time
-    await ext.context.secrets.store(
-      HANDOVER_KEY,
-      JSON.stringify({
-        pid: process.pid,
-        workspace: workspaceName(),
-        at: Date.now(),
-      }),
-    );
+    // Ask only the window this one finds on the port, not one serving the
+    // same port on another host
+    const holder = await this.probe(port);
+    if (holder.kind === "kdb" && holder.health.pid !== process.pid) {
+      // at makes every request a change, so the event fires each time
+      await ext.context.secrets.store(
+        HANDOVER_KEY,
+        JSON.stringify({
+          pid: process.pid,
+          workspace: workspaceName(),
+          target: holder.health.instance,
+          at: Date.now(),
+        }),
+      );
+    }
     const deadline = Date.now() + HANDOVER_WAIT_MS;
     // Whether the other window was still serving when the wait ended, so
     // the notice blames the window that failed
@@ -421,7 +430,8 @@ class KdbMcpServer implements Disposable {
 
   // Another window asked to serve: stop, and leave the port to it
   async handOver(): Promise<void> {
-    let request: { pid?: unknown; workspace?: unknown } | undefined;
+    let request:
+      { pid?: unknown; workspace?: unknown; target?: unknown } | undefined;
     try {
       request = JSON.parse((await ext.context.secrets.get(HANDOVER_KEY)) ?? "");
     } catch {
@@ -432,7 +442,8 @@ class KdbMcpServer implements Disposable {
       !this.running ||
       port === undefined ||
       typeof request?.pid !== "number" ||
-      request.pid === process.pid
+      request.pid === process.pid ||
+      request.target !== INSTANCE
     ) {
       return;
     }
@@ -543,8 +554,9 @@ class KdbMcpServer implements Disposable {
       const path = url.pathname;
 
       // Unauthenticated so a port probe never sends the token. It reveals the
-      // window's folder name and the pid, not the path. A probe's challenge
-      // gets the proof that this server holds the token (see probeHealth).
+      // window's folder name, the pid and a random id, not the path. A probe's
+      // challenge gets the proof that this server holds the token (see
+      // probeHealth).
       if (path === "/health") {
         if (req.method !== "GET") {
           res.setHeader("Allow", "GET");
@@ -555,6 +567,7 @@ class KdbMcpServer implements Disposable {
           server: "kdb-mcp",
           workspace: workspaceName(),
           pid: process.pid,
+          instance: INSTANCE,
           ...(isHealthChallenge(challenge) && this.token
             ? { proof: healthProof(this.token, port, challenge) }
             : {}),

@@ -267,6 +267,51 @@ describe("kdb MCP server", () => {
     });
   });
 
+  describe("handover", () => {
+    // What a window asking to serve stores; every window sees it
+    async function requestHandover(target: string): Promise<void> {
+      await ext.context.secrets.store(
+        "kdb.mcp.handover",
+        JSON.stringify({
+          pid: process.pid + 1,
+          workspace: "other",
+          target,
+          at: Date.now(),
+        }),
+      );
+    }
+
+    it("reports a random instance id on /health", async () => {
+      const body = JSON.parse((await httpRequest(port, "GET", "/health")).body);
+
+      assert.match(body.instance, /^[0-9a-f]{32}$/);
+    });
+
+    it("stops when a window asks this one to hand over", async () => {
+      const body = JSON.parse((await httpRequest(port, "GET", "/health")).body);
+      await requestHandover(body.instance);
+
+      await kdbMcpServer.handOver();
+
+      assert.strictEqual(kdbMcpServer.running, false);
+      assert.ok(said(/now served from the VS Code window 'other'/));
+    });
+
+    // SecretStorage reaches Remote-SSH and WSL windows too, which may serve
+    // the same port on their own host
+    it("keeps serving when the request is for another window", async () => {
+      await requestHandover("0".repeat(32));
+
+      await kdbMcpServer.handOver();
+
+      assert.strictEqual(kdbMcpServer.running, true);
+      assert.strictEqual(
+        (await httpRequest(port, "GET", "/health")).status,
+        200,
+      );
+    });
+  });
+
   describe("starting when the port is taken", () => {
     beforeEach(async () => {
       await kdbMcpServer.stop();

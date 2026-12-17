@@ -107,6 +107,8 @@ type McpHealth = {
   server: "kdb-mcp";
   workspace: string;
   pid?: number;
+  // Random per window, unlike pids, which repeat across machines
+  instance?: string;
 };
 
 // What a probe found on the port: a kdb MCP server that proved it holds the
@@ -241,6 +243,11 @@ export async function probeHealth(
       server: "kdb-mcp",
       workspace: windowLabel(health.workspace),
       pid: typeof health.pid === "number" ? health.pid : undefined,
+      instance:
+        typeof health.instance === "string" &&
+        /^[0-9a-f]{32}$/.test(health.instance)
+          ? health.instance
+          : undefined,
     },
   };
 }

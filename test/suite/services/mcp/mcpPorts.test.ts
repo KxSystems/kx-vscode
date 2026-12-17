@@ -127,6 +127,44 @@ describe("MCP ports", () => {
 
       assert.strictEqual((await probeHealth(port, "secret")).kind, "other");
     });
+
+    // The instance names the window a handover is for, so only the id format
+    // gets through from whatever holds the port
+    for (const [instance, kept] of [
+      ["ab".repeat(16), true],
+      ["not-an-id", false],
+      [42, false],
+    ] as const) {
+      it(`${kept ? "keeps" : "drops"} the instance ${JSON.stringify(instance)}`, async () => {
+        const server = await serveHttp((req, res) => {
+          const challenge = new URL(
+            req.url ?? "/",
+            "http://localhost",
+          ).searchParams.get("challenge")!;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              server: "kdb-mcp",
+              workspace: "team",
+              pid: 1,
+              instance,
+              proof: healthProof("secret", server.port, challenge),
+            }),
+          );
+        });
+        try {
+          const probe = await probeHealth(server.port, "secret");
+
+          assert.strictEqual(probe.kind, "kdb");
+          assert.strictEqual(
+            probe.kind === "kdb" && probe.health.instance,
+            kept ? instance : undefined,
+          );
+        } finally {
+          await server.close();
+        }
+      });
+    }
   });
 
   describe("nextFreePort", () => {
