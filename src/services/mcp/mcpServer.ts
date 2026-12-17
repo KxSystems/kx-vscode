@@ -688,18 +688,43 @@ export async function stopMcpServerIfUnused(): Promise<void> {
   }
 }
 
+// Editors built on VS Code (Open VSX) may lack the lm MCP API. Without it the
+// server still runs for agents configured by URL, it just isn't listed in the
+// editor's own MCP servers.
+function registerDefinitionProvider(context: ExtensionContext): void {
+  if (typeof lm?.registerMcpServerDefinitionProvider !== "function") {
+    notify(
+      "MCP server definition provider API unavailable in this editor.",
+      MessageKind.DEBUG,
+      { logger },
+    );
+    return;
+  }
+  try {
+    context.subscriptions.push(
+      lm.registerMcpServerDefinitionProvider("kdb.mcp", {
+        onDidChangeMcpServerDefinitions: kdbMcpServer.onDidChange,
+        provideMcpServerDefinitions: () => {
+          const definition = kdbMcpServer.definition();
+          return definition ? [definition] : [];
+        },
+      }),
+    );
+  } catch (error) {
+    notify(
+      "Could not register the MCP server definition provider.",
+      MessageKind.DEBUG,
+      { logger, params: error },
+    );
+  }
+}
+
 export function registerMcpServer(context: ExtensionContext): void {
   updateMcpContext();
+  registerDefinitionProvider(context);
 
   context.subscriptions.push(
     kdbMcpServer,
-    lm.registerMcpServerDefinitionProvider("kdb.mcp", {
-      onDidChangeMcpServerDefinitions: kdbMcpServer.onDidChange,
-      provideMcpServerDefinitions: () => {
-        const definition = kdbMcpServer.definition();
-        return definition ? [definition] : [];
-      },
-    }),
     context.secrets.onDidChange((event) => {
       if (event.key === TOKEN_KEY) {
         void kdbMcpServer.reloadToken();
