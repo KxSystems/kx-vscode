@@ -1117,7 +1117,7 @@ describe("QDebugSession methods", () => {
       ];
       s.topLevelPaused = s.statements[0];
       answer("kdb.qls.identifiersOnLines", [{ name: "f", canon: ".f" }]);
-      driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
+      driver.on2(/^\.dbg\.trappable/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
       await s.stepper.stepInto();
       assert.ok(driver.commands.includes(".dbg.bs[`.f;`long$()]"));
       assert.strictEqual(events("stopped")[0].body.reason, "step");
@@ -1155,7 +1155,7 @@ describe("QDebugSession methods", () => {
       ];
       s.topLevelPaused = s.statements[0];
       answer("kdb.qls.identifiersOnLines", [{ name: "f", canon: ".f" }]);
-      driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
+      driver.on2(/^\.dbg\.trappable/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
       driver.on2(/s\d+\.q$/, () => {
         driver.promptDepth = 2;
         driver.stopReason = "breakpoint";
@@ -2153,7 +2153,7 @@ describe("QDebugSession methods", () => {
         undefined,
       );
       assert.deepStrictEqual(driver.commands, []);
-      driver.on2(/^100h~type/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
+      driver.on2(/^\.dbg\.trappable/, "1b").on2(/^\.dbg\.traceName/, '"..f"');
       driver.on2(/^\.dbg\.bound/, '""');
       assert.strictEqual(
         await s.traps.resolveBoundTarget("g", "fn"),
@@ -2177,7 +2177,7 @@ describe("QDebugSession methods", () => {
       answer("kdb.qls.identifiersOnLines", [{ name: "f", canon: "f" }]);
       driver
         .on2(/^\.dbg\.bound\[f\]$/, '"..g"')
-        .on2(/^100h~type/, "1b")
+        .on2(/^\.dbg\.trappable/, "1b")
         .on2(/^\.dbg\.traceName/, '"..g"');
       await s.traps.armStepIn(program, 2, 2, "apply");
       assert.deepStrictEqual([...s.traps.stepIn.keys()], ["g#"]);

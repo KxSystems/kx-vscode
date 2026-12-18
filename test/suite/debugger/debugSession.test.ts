@@ -12,6 +12,8 @@
  */
 
 import * as assert from "assert";
+import { mkdtemp, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
 import * as path from "path";
 
 import {
@@ -32,6 +34,7 @@ import {
   SUSPEND_MARKER_RE,
   TRAP_MARKER,
 } from "../../../src/debugger/qBacktrace";
+import { qText } from "../../../src/debugger/qText";
 
 const GLOBALS_VAR_REF = 999;
 
@@ -65,6 +68,7 @@ const CROSS_DEFINER_FIXTURE = fixture("crossDefiner.q");
 const CROSS_CALLER_FIXTURE = fixture("crossCaller.q");
 const VIRTUAL_CALLER_FIXTURE = fixture("virtualCaller.q");
 const VSTEP_CALLER_FIXTURE = fixture("vstepCaller.q");
+const LOCKED_CALLER_FIXTURE = fixture("lockedCaller.q");
 const FOO_FIXTURE = fixture("foo.q");
 const BAR_MODULE_FIXTURE = fixture("mod", "bar.q");
 const FOREIGN_FIXTURE = fixture("foreign.q");
@@ -2913,6 +2917,42 @@ describe("QDebugSession", function () {
         await client.request("disconnect", {});
       } finally {
         client.close();
+      }
+    });
+  });
+
+  describe("KXI-75329", () => {
+    it("steps over a locked function", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "kdb-locked-"));
+      const client = DapClient.start();
+      try {
+        const source = path.join(dir, "lockedAdd.q");
+        await writeFile(source, "lockedAdd:{x+y}\n");
+        const session = getOrCreateDebugTerminal(FIXTURES);
+        await session.ready;
+        await session.process.sendCommand(
+          `system "_ ",${qText(source)}`,
+          false,
+        );
+        await session.process.sendCommand(
+          `system "l ",${qText(`${source}_`)}`,
+          false,
+        );
+
+        const threadId = await launch(client, LOCKED_CALLER_FIXTURE, [4]);
+        assert.deepStrictEqual(
+          await stopsWhileStepping(client, "stepIn", threadId),
+          [
+            "<top level>:4",
+            "<top level>:5",
+            "wrap:2",
+            "wrap:3",
+            "<top level>:6",
+          ],
+        );
+      } finally {
+        client.close();
+        await rm(dir, { recursive: true, force: true });
       }
     });
   });
