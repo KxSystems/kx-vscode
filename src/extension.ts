@@ -255,7 +255,7 @@ export async function activate(context: vscode.ExtensionContext) {
         ext.queryTreeProvider.reload();
         ext.scratchpadTreeProvider.reload();
       }
-      if (event.affectsConfiguration("kdb.connectionLabelsMap")) {
+      if (event.affectsConfiguration("kdb.labelsConnectionMap")) {
         ext.serverProvider.reload();
       }
       if (event.affectsConfiguration("kdb.connectionLabels")) {
@@ -947,7 +947,7 @@ function registerConnectionsCommands(): CommandRegistration[] {
             value: item.label,
           });
           if (name) {
-            renameLabel(item.label, name);
+            await renameLabel(item.label, name);
           }
         }
       },

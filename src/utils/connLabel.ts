@@ -186,7 +186,7 @@ export function retrieveConnLabelsNames(
   return labels;
 }
 
-export function renameLabel(name: string, newName: string) {
+export async function renameLabel(name: string, newName: string) {
   if (name === newName || newName === "") {
     return;
   }
@@ -197,23 +197,21 @@ export function renameLabel(name: string, newName: string) {
     });
     return;
   }
-  const found = ext.connLabelList.find((item) => item.name === name);
-  if (found) {
-    found.name = newName;
-  }
+  const labels = ext.connLabelList.map((item) =>
+    item.name === name ? { ...item, name: newName } : item,
+  );
   getWorkspaceLabelsConnMap();
-  const target = ext.labelConnMapList.find((item) => item.labelName === name);
-  if (target) {
-    target.labelName = newName;
-  }
-  workspace
+  const map = ext.labelConnMapList.map((item) =>
+    item.labelName === name ? { ...item, labelName: newName } : item,
+  );
+  ext.connLabelList.splice(0, ext.connLabelList.length, ...labels);
+  ext.labelConnMapList.splice(0, ext.labelConnMapList.length, ...map);
+  await workspace
     .getConfiguration()
-    .update("kdb.labelsConnectionMap", ext.labelConnMapList, true)
-    .then(() =>
-      workspace
-        .getConfiguration()
-        .update("kdb.connectionLabels", ext.connLabelList, true),
-    );
+    .update("kdb.connectionLabels", labels, true);
+  await workspace
+    .getConfiguration()
+    .update("kdb.labelsConnectionMap", map, true);
   NewConnectionPannel.refreshLabels();
 }
 

@@ -200,6 +200,39 @@ describe("connLabels", () => {
     assert.strictEqual(ext.connLabelList[0].name, "label2");
   });
 
+  it("should keep a rename when the tree refreshes between its writes", async () => {
+    const store: { [key: string]: any } = {
+      "kdb.connectionLabels": [
+        { name: "label1", color: { name: "red", colorHex: "#FF0000" } },
+      ],
+      "kdb.labelsConnectionMap": [
+        { labelName: "label1", connections: ["conn1"] },
+      ],
+    };
+    let refreshed = false;
+
+    getConfigurationStub.returns({
+      get: (key: string) => structuredClone(store[key]),
+      update: async (key: string, value: unknown) => {
+        store[key] = structuredClone(value);
+        if (!refreshed) {
+          refreshed = true;
+          LabelsUtils.clearWorkspaceLabels();
+        }
+      },
+    });
+
+    await LabelsUtils.renameLabel("label1", "label2");
+
+    assert.deepStrictEqual(
+      store["kdb.connectionLabels"].map((label: Labels) => label.name),
+      ["label2"],
+    );
+    assert.deepStrictEqual(store["kdb.labelsConnectionMap"], [
+      { labelName: "label2", connections: ["conn1"] },
+    ]);
+  });
+
   it("should not rename a label if the name is the same of other label", () => {
     getConfigurationStub.returns({
       get: sinon.stub().returns([
