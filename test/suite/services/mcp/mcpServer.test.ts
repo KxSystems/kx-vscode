@@ -20,6 +20,7 @@ import {
   connectedLocal,
   freePort,
   httpRequest,
+  isolateClaudeConfig,
   serveHttp,
   TOKEN_KEY,
   waitUntil,
@@ -78,6 +79,8 @@ describe("kdb MCP server", () => {
     ext.connectedConnectionList.length = 0;
     sinon.restore();
   });
+
+  isolateClaudeConfig();
 
   describe("requests", () => {
     it("answers /health without a token and leaks no folder path", async () => {

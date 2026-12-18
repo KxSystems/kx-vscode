@@ -16,7 +16,11 @@ import * as sinon from "sinon";
 import * as vscode from "vscode";
 
 import { fakeContext } from "./fakeContext";
-import { kdbNode, LOCAL_NODE_LABEL } from "./mcpTestHelpers";
+import {
+  isolateClaudeConfig,
+  kdbNode,
+  LOCAL_NODE_LABEL,
+} from "./mcpTestHelpers";
 import { LocalConnection } from "../../../../src/classes/localConnection";
 import { ext } from "../../../../src/extensionVariables";
 import { ConnectionManagementService } from "../../../../src/services/connectionManagerService";
@@ -44,6 +48,8 @@ describe("MCP and connection management", () => {
     ext.connectedConnectionList.length = 0;
     sinon.restore();
   });
+
+  isolateClaudeConfig();
 
   it("removeConnection clears the MCP access of the deleted connection", async () => {
     await mcpAccess.setMcpAccess(LOCAL_NODE_LABEL, true);

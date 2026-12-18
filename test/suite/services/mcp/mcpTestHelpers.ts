@@ -12,8 +12,11 @@
  */
 
 import * as assert from "assert";
+import { mkdtempSync, rmSync } from "fs";
 import * as http from "http";
 import * as net from "net";
+import { tmpdir } from "os";
+import { join } from "path";
 import * as vscode from "vscode";
 
 import { LocalConnection } from "../../../../src/classes/localConnection";
@@ -131,4 +134,27 @@ export async function waitUntil(condition: () => boolean): Promise<void> {
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+// Points CLAUDE_CONFIG_DIR at an empty folder for the enclosing describe, so
+// the real ~/.claude.json is never read: starting the server looks there for a
+// Claude Code entry whose token file has gone. before and after run outside
+// every beforeEach and afterEach, so a server started or stopped in one is
+// covered too.
+export function isolateClaudeConfig(): void {
+  let dir: string;
+  let saved: string | undefined;
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), "kdb-claude-config-"));
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = dir;
+  });
+  after(() => {
+    if (saved === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = saved;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
 }
