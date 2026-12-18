@@ -15,11 +15,9 @@ import { basename, join } from "path";
 import * as vscode from "vscode";
 
 import { QDebugSession } from "../debugger/debugSession";
-import { killDebugTerminal } from "../debugger/debugTerminal";
+import { DEBUG_TYPE, killDebugTerminal } from "../debugger/debugTerminal";
 import { ext } from "../extensionVariables";
 import { MessageKind, notify } from "../utils/notifications";
-
-export const DEBUG_TYPE = "q";
 
 const STOP = "Stop and Debug";
 const RESTART = "Restart";

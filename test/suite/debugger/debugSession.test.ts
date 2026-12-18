@@ -96,6 +96,8 @@ const PASSED_FN_SHADOW_FIXTURE = fixture("passedFnShadow.q");
 const PASSED_FN_K_FIXTURE = fixture("passedFnK.q");
 const PASSED_FN_PROJECTION_FIXTURE = fixture("passedFnProjection.q");
 const PASSED_FN_RECURSIVE_FIXTURE = fixture("passedFnRecursive.q");
+const TERMINAL_SYNC_FIXTURE = fixture("terminalSync.q");
+const TERMINAL_SYNC_ERROR_FIXTURE = fixture("terminalSyncError.q");
 
 interface StackFrame {
   id: number;
@@ -197,12 +199,14 @@ async function launch(
   client: DapClient,
   program: string,
   breakpoints?: number[],
+  capabilities: Record<string, boolean> = {},
 ): Promise<number> {
   await client.request("initialize", {
     adapterID: "q",
     pathFormat: "path",
     linesStartAt1: true,
     columnsStartAt1: true,
+    ...capabilities,
   });
   await client.waitForEvent("initialized");
   await client.request("launch", { program });
@@ -2493,6 +2497,350 @@ describe("QDebugSession", function () {
         assert.ok(out.includes("  [1]  printed, not a frame"), out.join("\n"));
         assert.ok(!out.includes(TRAP_MARKER), out.join("\n"));
         await client.request("disconnect", {});
+      } finally {
+        client.close();
+      }
+    });
+  });
+
+  describe("lines typed in the q Debug terminal", () => {
+    async function typed(line: string): Promise<void> {
+      const session = (QDebugSession as any).current;
+      terminals.ptyOf(session.terminal)!.handleInput!(`${line}\r`);
+      await session.pendingOp;
+    }
+
+    async function where(client: DapClient, threadId: number) {
+      const [top] = await stackFrames(client, threadId);
+      return `${top.name}:${top.line}`;
+    }
+
+    function printedSince(terminal: any, from: number) {
+      return terminals.outputOf(terminal).slice(from).replace(/\r/g, "");
+    }
+
+    async function finished(client: DapClient) {
+      await client.waitForEvent("terminated");
+      await client.request("disconnect", {});
+      await (QDebugSession as any).releasing;
+    }
+
+    it("shows the prompt q stopped at", async () => {
+      const client = DapClient.start();
+      try {
+        const terminal = getOrCreateDebugTerminal(FIXTURES).terminal;
+        const from = terminals.outputOf(terminal).length;
+        await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        assert.match(printedSince(terminal, from), /\nq\)\)$/);
+        await client.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        client.close();
+      }
+    });
+
+    it("follows a step and a continue typed in the terminal", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        assert.strictEqual(await where(client, threadId), "h:3");
+
+        await typed(">");
+        await client.waitForEvent("continued");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "step",
+        );
+        assert.match(await where(client, threadId), /^h:[34]$/);
+
+        await typed(":");
+        await client.waitForEvent("continued");
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 26"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("keeps the breakpoint stop through a mistyped name", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        await typed("nosuchname");
+        assert.ok(printedSince(terminal, from).includes("'nosuchname"));
+
+        await client.request("continue", { threadId });
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 26"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("reads the locals of the frame asked for after the frame pointer moved", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        await typed("`");
+        const [top, caller] = await stackFrames(client, threadId);
+        assertContains(await localsOf(client, top.id), {
+          name: "a",
+          value: "11",
+        });
+        assertContains(await localsOf(client, caller.id), {
+          name: "y",
+          value: "5",
+        });
+        await client.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        client.close();
+      }
+    });
+
+    it("refreshes the variables after an assignment, and runs with it", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3], {
+          supportsInvalidatedEvent: true,
+        });
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        await typed("a:100");
+        const invalidated = await client.waitForEvent("invalidated");
+        assert.deepStrictEqual(invalidated.areas, ["variables"]);
+        const [top] = await stackFrames(client, threadId);
+        assertContains(await localsOf(client, top.id), {
+          name: "a",
+          value: "100",
+        });
+
+        await client.request("continue", { threadId });
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 204"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("ends the run when the terminal aborts the stop", async () => {
+      const client = DapClient.start();
+      try {
+        await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        await typed("\\");
+        await client.waitForEvent("continued");
+        await finished(client);
+        assert.ok(!printedSince(terminal, from).includes("after:"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("runs on with a value returned for an error", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_ERROR_FIXTURE);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        assert.strictEqual(await where(client, threadId), "k:2");
+
+        await typed(":5");
+        await client.waitForEvent("continued");
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 10"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("debugs a call typed at a top-level pause, then pauses there again", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [9, 3]);
+        assert.strictEqual(await where(client, threadId), "<top level>:9");
+
+        await typed("g[1]");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        const [inCall] = await stackFrames(client, threadId);
+        assert.strictEqual(`${inCall.name}:${inCall.line}`, "h:3");
+        assertContains(await localsOf(client, inCall.id), {
+          name: "z",
+          value: "2",
+        });
+
+        await client.request("continue", { threadId });
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        assert.strictEqual(await where(client, threadId), "<top level>:9");
+
+        await client.request("continue", { threadId });
+        await client.waitForEvent("stopped");
+        const [inRun] = await stackFrames(client, threadId);
+        assert.strictEqual(`${inRun.name}:${inRun.line}`, "h:3");
+        assertContains(await localsOf(client, inRun.id), {
+          name: "z",
+          value: "10",
+        });
+
+        await client.request("continue", { threadId });
+        await finished(client);
+      } finally {
+        client.close();
+      }
+    });
+
+    it("stops in a function defined just before a top-level pause", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [5, 3]);
+        assert.strictEqual(await where(client, threadId), "<top level>:5");
+
+        await typed("h[1]");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        const [top] = await stackFrames(client, threadId);
+        assert.strictEqual(`${top.name}:${top.line}`, "h:3");
+        assertContains(await localsOf(client, top.id), {
+          name: "z",
+          value: "1",
+        });
+        await client.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        client.close();
+      }
+    });
+
+    it("reports a breakpoint that a call typed at a breakpoint reaches", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+        const outer = await stackFrames(client, threadId);
+
+        await typed("h[1]");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        const nested = await stackFrames(client, threadId);
+        assert.strictEqual(`${nested[0].name}:${nested[0].line}`, "h:3");
+        assert.ok(nested.length > outer.length);
+
+        await client.request("continue", { threadId });
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        const back = await stackFrames(client, threadId);
+        assert.strictEqual(back.length, outer.length);
+        assertContains(await localsOf(client, back[0].id), {
+          name: "z",
+          value: "10",
+        });
+
+        await client.request("continue", { threadId });
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 26"));
+      } finally {
+        client.close();
+      }
+    });
+
+    it("steps through a call typed at a breakpoint and back to the stop", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const outer = await stackFrames(client, threadId);
+
+        await typed("h[1]");
+        await client.waitForEvent("stopped");
+        await client.request("next", { threadId });
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "step",
+        );
+        assert.strictEqual(await where(client, threadId), "h:4");
+
+        await client.request("next", { threadId });
+        await client.waitForEvent("stopped");
+        const back = await stackFrames(client, threadId);
+        assert.strictEqual(`${back[0].name}:${back[0].line}`, "h:3");
+        assert.strictEqual(back.length, outer.length);
+        await client.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        client.close();
+      }
+    });
+
+    it("goes back to the breakpoint when an error in a typed call is continued", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+
+        await typed("{x+1}`a");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "exception",
+        );
+
+        await client.request("continue", { threadId });
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        assert.strictEqual(await where(client, threadId), "h:3");
+
+        await client.request("continue", { threadId });
+        await finished(client);
+        const printed = printedSince(terminal, from);
+        assert.ok(printed.includes("after: 26"));
+        assert.strictEqual(printed.split("'type").length, 2);
+      } finally {
+        client.close();
+      }
+    });
+
+    it("goes back to the breakpoint once an error in a typed call is aborted", async () => {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, TERMINAL_SYNC_FIXTURE, [3]);
+        const terminal = (QDebugSession as any).current.terminal;
+        const from = terminals.outputOf(terminal).length;
+
+        await typed("{x+1}`a");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "exception",
+        );
+
+        await typed("\\");
+        assert.strictEqual(
+          (await client.waitForEvent("stopped")).reason,
+          "breakpoint",
+        );
+        assert.strictEqual(await where(client, threadId), "h:3");
+
+        await client.request("continue", { threadId });
+        await finished(client);
+        assert.ok(printedSince(terminal, from).includes("after: 26"));
       } finally {
         client.close();
       }
