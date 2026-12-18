@@ -157,6 +157,11 @@ themselves.
   Agent configs keep working, since the port and token stay the same.
 - A window that isn't serving also tries again the next time it connects or is
   focused, so it takes over once the serving window closes.
+- Every window starts the server when it opens, since access is saved for all
+  of them, so the first to open serves even with nothing connected. A window
+  serving no connected connection moves the server, without asking, to the
+  window where you connect one with MCP access, and the window it leaves says
+  so. Until then the other windows only log that it runs elsewhere.
 - Copilot is told about the server in the window that serves it.
 
 ### Port

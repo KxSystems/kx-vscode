@@ -109,6 +109,8 @@ type McpHealth = {
   pid?: number;
   // Random per window, unlike pids, which repeat across machines
   instance?: string;
+  // Whether agents reach any connection there. Unset by older windows.
+  connected?: boolean;
 };
 
 // What a probe found on the port: a kdb MCP server that proved it holds the
@@ -248,6 +250,8 @@ export async function probeHealth(
         /^[0-9a-f]{32}$/.test(health.instance)
           ? health.instance
           : undefined,
+      connected:
+        typeof health.connected === "boolean" ? health.connected : undefined,
     },
   };
 }

@@ -272,16 +272,22 @@ describe("kdb MCP server", () => {
 
   describe("handover", () => {
     // What a window asking to serve stores; every window sees it
-    async function requestHandover(target: string): Promise<void> {
+    async function requestHandover(target: string, auto = false) {
       await ext.context.secrets.store(
         "kdb.mcp.handover",
         JSON.stringify({
           pid: process.pid + 1,
           workspace: "other",
           target,
+          auto,
           at: Date.now(),
         }),
       );
+    }
+
+    async function instance(): Promise<string> {
+      return JSON.parse((await httpRequest(port, "GET", "/health")).body)
+        .instance;
     }
 
     it("reports a random instance id on /health", async () => {
@@ -298,6 +304,43 @@ describe("kdb MCP server", () => {
 
       assert.strictEqual(kdbMcpServer.running, false);
       assert.ok(said(/now served from the VS Code window 'other'/));
+    });
+
+    it("says on /health whether an allowed connection is connected", async () => {
+      const health = async () =>
+        JSON.parse((await httpRequest(port, "GET", "/health")).body);
+      assert.strictEqual((await health()).connected, false);
+
+      await mcpAccess.setMcpAccess("local-q", true);
+      ext.connectedConnectionList.push(connectedLocal("local-q"));
+
+      assert.strictEqual((await health()).connected, true);
+    });
+
+    it("stops for a window that asked because none is connected here, and says why", async () => {
+      await requestHandover(await instance(), true);
+
+      await kdbMcpServer.handOver();
+
+      assert.strictEqual(kdbMcpServer.running, false);
+      assert.ok(
+        said(
+          /now served from the VS Code window 'other', which has a connection with MCP access connected/,
+        ),
+      );
+    });
+
+    // The asking window found nothing connected here, but one connected
+    // before its request arrived
+    it("keeps serving when a window asks because none is connected here and one now is", async () => {
+      await mcpAccess.setMcpAccess("local-q", true);
+      ext.connectedConnectionList.push(connectedLocal("local-q"));
+      await requestHandover(await instance(), true);
+
+      await kdbMcpServer.handOver();
+
+      assert.strictEqual(kdbMcpServer.running, true);
+      assert.ok(!said(/now served from/));
     });
 
     // SecretStorage reaches Remote-SSH and WSL windows too, which may serve
@@ -346,6 +389,110 @@ describe("kdb MCP server", () => {
           said(/already running in another VS Code window \('sales'\)/),
         );
         assert.ok(said(/One window serves it at a time/));
+      } finally {
+        await other.close();
+      }
+    });
+
+    // Another window serving on the port, which says whether it has an
+    // allowed connection connected
+    async function otherWindow(connected: boolean) {
+      const token = await kdbMcpServer.getToken();
+      return serveHttp((req, res) => {
+        const challenge = new URL(req.url ?? "/", "http://x").searchParams.get(
+          "challenge",
+        )!;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            server: "kdb-mcp",
+            workspace: "sales",
+            pid: 1,
+            instance: "a".repeat(32),
+            connected,
+            proof: mcpPorts.healthProof(token, port, challenge),
+          }),
+        );
+      }, port);
+    }
+
+    it("takes over from a window with nothing connected once one is connected here", async () => {
+      await mcpAccess.setMcpAccess("local-q", true);
+      ext.connectedConnectionList.push(connectedLocal("local-q"));
+      const other = await otherWindow(false);
+      const store = sinon.spy(ext.context.secrets, "store");
+      let closed = false;
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(), false);
+
+        // It asks the window it found, and serves once that one stops
+        await waitUntil(() => store.calledWith("kdb.mcp.handover"));
+        const request = JSON.parse(
+          String(store.withArgs("kdb.mcp.handover").firstCall.args[1]),
+        );
+        assert.strictEqual(request.target, "a".repeat(32));
+        assert.strictEqual(request.auto, true);
+        assert.ok(!said(/already running in another VS Code window/));
+
+        await other.close();
+        closed = true;
+        await waitUntil(() => kdbMcpServer.running);
+        assert.ok(said(/MCP server moved from window 'sales'/));
+      } finally {
+        if (!closed) {
+          await other.close();
+        }
+      }
+    });
+
+    it("says nothing when the serving window has nothing connected and neither has this one", async () => {
+      await mcpAccess.setMcpAccess("local-q", true);
+      const other = await otherWindow(false);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), false);
+
+        assert.ok(!said(/already running in another VS Code window/));
+        assert.strictEqual(
+          await ext.context.secrets.get("kdb.mcp.handover"),
+          undefined,
+        );
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("says another window serves when the user just allowed access here, though it has nothing connected", async () => {
+      await mcpAccess.setMcpAccess("local-q", true);
+      const other = await otherWindow(false);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true, true), false);
+
+        assert.ok(
+          said(/already running in another VS Code window \('sales'\)/),
+        );
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("leaves a window that has a connection connected, and says it serves", async () => {
+      await mcpAccess.setMcpAccess("local-q", true);
+      ext.connectedConnectionList.push(connectedLocal("local-q"));
+      const other = await otherWindow(true);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), false);
+
+        assert.ok(
+          said(/already running in another VS Code window \('sales'\)/),
+        );
+        assert.strictEqual(
+          await ext.context.secrets.get("kdb.mcp.handover"),
+          undefined,
+        );
       } finally {
         await other.close();
       }

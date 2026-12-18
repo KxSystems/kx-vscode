@@ -156,6 +156,11 @@ function listUsableConnections() {
     .map((conn) => ({ name: conn.connLabel }));
 }
 
+// Whether list_connections would list anything from this window
+export function hasUsableConnection(): boolean {
+  return listUsableConnections().length > 0;
+}
+
 function text(message: string, isError = false): CallToolResult {
   return { content: [{ type: "text", text: message }], isError };
 }

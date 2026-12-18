@@ -54,7 +54,11 @@ import {
   workspaceKey,
 } from "./mcpPorts";
 import { checkProcessTimeouts } from "./qTimeout";
-import { isAllowedAndConnected, registerTools } from "./tools";
+import {
+  hasUsableConnection,
+  isAllowedAndConnected,
+  registerTools,
+} from "./tools";
 import { ext } from "../../extensionVariables";
 import { MessageKind, notify } from "../../utils/notifications";
 
@@ -134,6 +138,8 @@ class KdbMcpServer implements Disposable {
   private yieldUntil = 0;
   // Why the last start didn't serve, for a handover that fails here
   private notStarted?: string;
+  // A takeover is waiting for the port, so starts meanwhile don't ask again
+  private takingOver = false;
   private port?: number;
   private token?: string;
   private readonly changed = new EventEmitter<void>();
@@ -331,6 +337,24 @@ class KdbMcpServer implements Disposable {
       if (probe.kind === "kdb" && probe.health.pid !== process.pid) {
         const { health } = probe;
         this.notStarted = `the VS Code window '${health.workspace}' still serves on port ${port}`;
+        // Agents reach nothing through a window with no allowed connection
+        // connected (access is saved for every window, so the first window to
+        // start serves). This window takes over once it has one connected,
+        // and until then there's nothing to tell the user unless they asked.
+        if (health.connected === false) {
+          if (hasUsableConnection()) {
+            void this.takeOver(port, health.workspace, true);
+            return false;
+          }
+          if (!announce) {
+            notify(
+              `MCP server runs in window '${health.workspace}', which has no allowed connection connected; connecting one here moves it`,
+              MessageKind.DEBUG,
+              { logger },
+            );
+            return false;
+          }
+        }
         this.tellOtherWindow(health.workspace, health.pid, port, announce);
         return false;
       }
@@ -405,7 +429,25 @@ class KdbMcpServer implements Disposable {
 
   // Asks the window serving on port to stop, then serves from this one once
   // the port is free. from names that window for the notice if it doesn't.
-  async takeOver(port: number, from: string): Promise<void> {
+  // auto: the user didn't ask; this window has an allowed connection
+  // connected and the serving one has none (see listen).
+  async takeOver(port: number, from: string, auto = false): Promise<void> {
+    if (auto && this.takingOver) {
+      return;
+    }
+    this.takingOver = true;
+    try {
+      await this.waitToTakeOver(port, from, auto);
+    } finally {
+      this.takingOver = false;
+    }
+  }
+
+  private async waitToTakeOver(
+    port: number,
+    from: string,
+    auto: boolean,
+  ): Promise<void> {
     this.yieldUntil = 0;
     // Ask only the window this one finds on the port, not one serving the
     // same port on another host
@@ -418,6 +460,7 @@ class KdbMcpServer implements Disposable {
           pid: process.pid,
           workspace: workspaceName(),
           target: holder.health.instance,
+          auto,
           at: Date.now(),
         }),
       );
@@ -426,6 +469,7 @@ class KdbMcpServer implements Disposable {
     // Whether the other window was still serving when the wait ended, so
     // the notice blames the window that failed
     let stillServed = false;
+    let pid: number | undefined;
     while (Date.now() < deadline) {
       const probe = await this.probe(port);
       stillServed = probe.kind === "kdb" && probe.health.pid !== process.pid;
@@ -434,12 +478,14 @@ class KdbMcpServer implements Disposable {
           this.notStarted = "no connection has MCP access allowed";
           break;
         }
-        await startMcpServerIfNeeded(true, true);
+        await startMcpServerIfNeeded(!auto, !auto);
         if (this.running) {
           notify(
-            `MCP server handed over from window '${from}'`,
+            auto
+              ? `MCP server moved from window '${from}', which had no allowed connection connected`
+              : `MCP server handed over from window '${from}'`,
             MessageKind.DEBUG,
-            { logger, telemetry: "MCP.TakeOver" },
+            { logger, telemetry: auto ? "MCP.AutoTakeOver" : "MCP.TakeOver" },
           );
           return;
         }
@@ -447,7 +493,16 @@ class KdbMcpServer implements Disposable {
         // longer won't help
         break;
       }
+      if (probe.kind === "kdb") {
+        pid = probe.health.pid;
+      }
       await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    // The serving window kept it, having connected a connection of its own
+    // meanwhile: say so as for any window found serving
+    if (auto && stillServed) {
+      this.tellOtherWindow(from, pid, port, false);
+      return;
     }
     notify(
       stillServed
@@ -461,7 +516,8 @@ class KdbMcpServer implements Disposable {
   // Another window asked to serve: stop, and leave the port to it
   async handOver(): Promise<void> {
     let request:
-      { pid?: unknown; workspace?: unknown; target?: unknown } | undefined;
+      | { pid?: unknown; workspace?: unknown; target?: unknown; auto?: unknown }
+      | undefined;
     try {
       request = JSON.parse((await ext.context.secrets.get(HANDOVER_KEY)) ?? "");
     } catch {
@@ -481,13 +537,26 @@ class KdbMcpServer implements Disposable {
       typeof request.workspace === "string"
         ? windowLabel(request.workspace)
         : "another window";
+    const auto = request.auto === true;
+    // Asked only because this window had nothing connected for agents. It
+    // has now, so it keeps serving and the asking window says so.
+    if (auto && hasUsableConnection()) {
+      notify(
+        `MCP server kept here: window '${to}' asked for it, but a connection allowed here is now connected`,
+        MessageKind.DEBUG,
+        { logger },
+      );
+      return;
+    }
     this.yieldUntil = Date.now() + HANDOVER_GRACE_MS;
     // This notice says where it went, so the next failed start here only logs
     // that that window serves
     this.toldOther = { pid: request.pid };
     await this.stop();
     const picked = await notify(
-      `The kdb MCP server is now served from the VS Code window '${to}', so agents reach the connections connected there.`,
+      auto
+        ? `The kdb MCP server is now served from the VS Code window '${to}', which has a connection with MCP access connected. None is connected here, so agents reach the connections connected there.`
+        : `The kdb MCP server is now served from the VS Code window '${to}', so agents reach the connections connected there.`,
       MessageKind.INFO,
       { logger },
       SERVE_HERE,
@@ -584,9 +653,9 @@ class KdbMcpServer implements Disposable {
       const path = url.pathname;
 
       // Unauthenticated so a port probe never sends the token. It reveals the
-      // window's folder name, the pid and a random id, not the path. A probe's
-      // challenge gets the proof that this server holds the token (see
-      // probeHealth).
+      // window's folder name, the pid, a random id and whether it has an
+      // allowed connection connected, not the path. A probe's challenge gets
+      // the proof that this server holds the token (see probeHealth).
       if (path === "/health") {
         if (req.method !== "GET") {
           res.setHeader("Allow", "GET");
@@ -598,6 +667,7 @@ class KdbMcpServer implements Disposable {
           workspace: workspaceName(),
           pid: process.pid,
           instance: INSTANCE,
+          connected: hasUsableConnection(),
           ...(isHealthChallenge(challenge) && this.token
             ? { proof: healthProof(this.token, port, challenge) }
             : {}),
