@@ -104,6 +104,8 @@ const TERMINAL_SYNC_FIXTURE = fixture("terminalSync.q");
 const TERMINAL_SYNC_ERROR_FIXTURE = fixture("terminalSyncError.q");
 const LAMBDA_ADVERB_FIXTURE = fixture("lambdaAdverb.q");
 const LAMBDA_ADVERB_STEP_FIXTURE = fixture("lambdaAdverbStep.q");
+const K_FRAME_FIXTURE = fixture("kFrame.q");
+const IGNORES_INTERRUPT_FIXTURE = fixture("ignoresInterrupt.q");
 
 interface StackFrame {
   id: number;
@@ -2953,6 +2955,97 @@ describe("QDebugSession", function () {
       } finally {
         client.close();
         await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("KXI-75456", () => {
+    async function upTwiceThenStep(
+      moveUp: (client: DapClient, threadId: number) => Promise<void>,
+    ): Promise<string[]> {
+      const client = DapClient.start();
+      try {
+        const threadId = await launch(client, K_FRAME_FIXTURE, [2]);
+        await moveUp(client, threadId);
+        const stops = await stopsWhileStepping(client, "next", threadId);
+        await client.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+        return stops.slice(0, 3);
+      } finally {
+        client.close();
+      }
+    }
+
+    it("steps over after moving up into a k frame from the Debug Console", async () => {
+      assert.deepStrictEqual(
+        await upTwiceThenStep(async (client, threadId) => {
+          const [top] = await stackFrames(client, threadId);
+          const repl = async (expression: string) =>
+            (
+              await client.request<{ result: string }>("evaluate", {
+                expression,
+                frameId: top.id,
+                context: "repl",
+              })
+            ).result;
+          assert.match(await repl("`"), /bar:/);
+          assert.match(await repl("`"), /\.q\.each:k\)/);
+          assert.strictEqual(await repl("y"), "0 1 2");
+        }),
+        ["foo:2", "foo:3", "foo:4"],
+      );
+    });
+
+    it("steps over after moving up into a k frame from the q Debug terminal", async () => {
+      assert.deepStrictEqual(
+        await upTwiceThenStep(async () => {
+          const session = (QDebugSession as any).current;
+          for (let i = 0; i < 2; i++) {
+            terminals.ptyOf(session.terminal)!.handleInput!("`\r");
+            await session.pendingOp;
+          }
+        }),
+        ["foo:2", "foo:3", "foo:4"],
+      );
+    });
+
+    it("steps over after reading the locals of a k frame", async () => {
+      assert.deepStrictEqual(
+        await upTwiceThenStep(async (client, threadId) => {
+          const frames = await stackFrames(client, threadId);
+          await localsOf(client, frames[2].id);
+        }),
+        ["foo:2", "foo:3", "foo:4"],
+      );
+    });
+
+    it("debugs again at once after a stop had to kill q", async () => {
+      const first = DapClient.start();
+      try {
+        await first.request("initialize", {
+          adapterID: "q",
+          pathFormat: "path",
+          linesStartAt1: true,
+          columnsStartAt1: true,
+        });
+        await first.request("launch", { program: IGNORES_INTERRUPT_FIXTURE });
+        await first.request("configurationDone", {});
+        await terminals.waitFor("before");
+        await first.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        first.close();
+      }
+
+      const second = DapClient.start();
+      try {
+        const threadId = await launch(second, K_FRAME_FIXTURE, [2]);
+        const [top] = await stackFrames(second, threadId);
+        assert.strictEqual(`${top.name}:${top.line}`, "foo:2");
+        await second.request("disconnect", {});
+        await (QDebugSession as any).releasing;
+      } finally {
+        second.close();
       }
     });
   });

@@ -21,9 +21,23 @@ const Q_PIPE_ENV = { KX_TTY: "1", KX_LINE: "0" };
 
 export type StopReason = "breakpoint" | "exception";
 
-const PROMPT_RE = /(?:^|\n|(?<=[^\n\w.]))(q([.\w]*)(\)+))[ \t]*$/;
+const Q_PROMPT = "q([.\\w]*)(\\)+)";
 
-const FIRST_PROMPT_RE = /(?:^|\n|(?<=[^\n\w.]))(q([.\w]*)(\)+))[ \t]*/;
+const K_PROMPT = "(?<=^|\\n) ([.\\w]*) (\\)+)";
+
+const PROMPT_START = "(?:^|\\n|(?<=[^\\n\\w.]))";
+
+const PROMPT_TAIL = `(${Q_PROMPT}|${K_PROMPT})[ \\t]*`;
+
+const PROMPT_RE = new RegExp(`${PROMPT_START}${PROMPT_TAIL}$`);
+
+const FIRST_PROMPT_RE = new RegExp(
+  `${PROMPT_START}(${Q_PROMPT}|${K_PROMPT}(?=[ \\t]*$))[ \\t]*`,
+);
+
+const PARTIAL_PROMPT = "(?:q[.\\w]*\\)*| [.\\w]*(?: \\)*)?)";
+
+const PARTIAL_PROMPT_RE = new RegExp(`^${PARTIAL_PROMPT}?$`);
 
 function stopOf(line: string): { kind: StopReason; signal?: string } {
   return line.startsWith("'")
@@ -48,10 +62,6 @@ function findStopMarker(
 }
 
 const KILL_ESCALATION_MS = 300;
-
-const PROMPT_TAIL = "(q([.\\w]*)(\\)+))[ \\t]*";
-
-const PARTIAL_PROMPT_RE = /^(?:q[.\w]*\)*)?$/;
 
 interface Sync {
   entry: QueueEntry;
@@ -97,6 +107,7 @@ export class QProcess extends EventEmitter {
   private buffer = "";
   private depth = 1;
   private ns = "";
+  private promptText = "q)";
   private exitedFlag = false;
   private lastStop: StopReason | undefined;
 
@@ -170,7 +181,7 @@ export class QProcess extends EventEmitter {
   }
 
   public get prompt(): string {
-    return `q${this.ns}${")".repeat(this.depth)}`;
+    return this.promptText;
   }
 
   public get stopReason(): StopReason | undefined {
@@ -339,8 +350,7 @@ export class QProcess extends EventEmitter {
       const raw = this.buffer.slice(0, m.index);
       this.buffer = this.buffer.slice(m.index + m[0].length);
 
-      this.ns = m[2] ?? "";
-      this.depth = (m[3] ?? ")").length;
+      this.takePrompt(m, 1);
 
       const output = raw.replace(/^\n+/, "").replace(/\n+$/, "");
 
@@ -363,6 +373,13 @@ export class QProcess extends EventEmitter {
       this.queue.shift();
       this.settle(head, output);
     }
+  }
+
+  private takePrompt(m: RegExpExecArray, at: number): void {
+    const [text, qNs, qParens, kNs, kParens] = m.slice(at, at + 5);
+    this.promptText = text;
+    this.ns = qNs ?? kNs;
+    this.depth = qParens?.length ?? kParens.length + 1;
   }
 
   private promptRe(): RegExp {
@@ -398,10 +415,7 @@ export class QProcess extends EventEmitter {
       if (!prompted && PARTIAL_PROMPT_RE.test(buffer.slice(end))) break;
       visible += buffer.slice(last, m.index);
       last = end;
-      if (prompted) {
-        this.ns = m[3] ?? "";
-        this.depth = (m[4] ?? ")").length;
-      }
+      if (prompted) this.takePrompt(m, 2);
       latest =
         prompted && Number(m[1]) === this.syncSeq && end === buffer.length;
     }
@@ -428,8 +442,7 @@ export class QProcess extends EventEmitter {
 
     const prompt = PROMPT_RE.exec(tail);
     if (prompt && this.buffer.length === 0) {
-      this.ns = prompt[2] ?? "";
-      this.depth = (prompt[3] ?? ")").length;
+      this.takePrompt(prompt, 1);
       this.typedAhead = false;
       this.sendMarker();
     }
@@ -437,7 +450,7 @@ export class QProcess extends EventEmitter {
 
   private partialMarker(text: string): number {
     const token = `${this.syncToken}-`;
-    const shape = new RegExp(`^${token}\\d*(\\n(q[.\\w]*\\)*)?)?$`);
+    const shape = new RegExp(`^${token}\\d*(\\n${PARTIAL_PROMPT}?)?$`);
     for (let i = 0; i < text.length; i++) {
       if (i > 0 && text[i - 1] !== "\n" && text[i - 1] !== ")") continue;
       const tail = text.slice(i);

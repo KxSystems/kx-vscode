@@ -826,6 +826,30 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(events("terminated").length, 1);
     });
 
+    it("keeps the Debug Console in the frame it moved to", async () => {
+      driver.promptDepth = 2;
+      s.qCurrentIndex = 4;
+      s.qExecIndex = 4;
+      driver
+        .on2(/^`$/, () => `  [${s.qCurrentIndex - 1}]  /lib.q:9: f:{x}`)
+        .on2(/^\.$/, () => `  [${s.qCurrentIndex + 1}]  /lib.q:2: f:{x}`);
+      const repl = (expression: string, frameId: number) =>
+        s.onEvaluate(response(), { expression, frameId, context: "repl" });
+      await repl("`", 4);
+      await repl("x", 4);
+      assert.deepStrictEqual(driver.commands, ["`", "x"]);
+      assert.strictEqual(s.qCurrentIndex, 3);
+
+      await s.resetFramePointer();
+      await repl("x", 4);
+      assert.deepStrictEqual(driver.commands, ["`", "x", ".", "`", "x"]);
+
+      driver.commands.length = 0;
+      await repl("x", 2);
+      await repl("x", 4);
+      assert.deepStrictEqual(driver.commands, ["`", "x", ".", ".", "x"]);
+    });
+
     it("refuses to evaluate in a frame when q fails", async () => {
       driver.promptDepth = 2;
       sinon.stub(driver, "sendCommand").rejects(new Error("x"));
@@ -2272,6 +2296,28 @@ describe("QDebugSession methods", () => {
         sinon.assert.calledOnce((driver as any).interrupt);
         sinon.assert.calledOnce(driver.kill);
         assert.ok(!driver.commands.includes("\\d ."));
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it("waits for a killed q to exit before it is released", async () => {
+      const clock = sinon.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout"],
+      });
+      try {
+        s.pendingOp = new Promise(() => undefined);
+        driver.busy = true;
+        (driver as any).interrupt = sinon.spy();
+        let released = false;
+        const releasing = s.release().then(() => (released = true));
+        await clock.tickAsync(2000);
+        sinon.assert.calledOnce(driver.kill);
+        assert.strictEqual(released, false);
+        driver.exited = true;
+        driver.emit("exit", 0);
+        await releasing;
+        assert.strictEqual(released, true);
       } finally {
         clock.restore();
       }
