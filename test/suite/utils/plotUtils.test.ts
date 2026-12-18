@@ -112,6 +112,46 @@ describe("plotUtils", () => {
     });
   });
 
+  describe("an image that is not a PNG data URI (KXI-75749)", () => {
+    // The payload of an image comes from a q process. It ends up in a file the
+    // chart editor loads, and in the markup of a notebook output, so a quote or
+    // bracket in it must never get that far.
+    const hostile = [
+      `data:image/png;base64,x" onerror="alert(1)`,
+      `data:image/png;base64,"><script>alert(1)</script>`,
+      "https://attacker.example/pixel.png",
+    ];
+
+    it("should not write it to a plot file", async () => {
+      const addWorkspaceFile = sinon.stub(workspaceUtils, "addWorkspaceFile");
+      const setUriContent = sinon.stub(workspaceUtils, "setUriContent");
+
+      for (const value of hostile) {
+        await plotUtils.writePlotToFile(value);
+      }
+
+      sinon.assert.notCalled(addWorkspaceFile);
+      sinon.assert.notCalled(setUriContent);
+    });
+
+    it("should not render it into a notebook output or a file", async () => {
+      const addWorkspaceFile = sinon.stub(workspaceUtils, "addWorkspaceFile");
+      const appendOutput = sinon.stub();
+      ext.pendingImageTargets.set("req-1", <any>{
+        execution: { appendOutput },
+        outputs: [],
+        cell: makeCell(),
+      });
+
+      for (const value of hostile) {
+        await plotUtils.renderImage("req-1", value);
+      }
+
+      sinon.assert.notCalled(appendOutput);
+      sinon.assert.notCalled(addWorkspaceFile);
+    });
+  });
+
   describe("registerImageTarget", () => {
     it("should retire an entry once it can no longer receive an image", () => {
       const clock = sinon.useFakeTimers();

@@ -16,7 +16,7 @@ import { customElement, state } from "lit/decorators.js";
 
 import { baseStyles } from "./baseStyles";
 import { chartStyles } from "./styles";
-import { Plot } from "../../models/plot";
+import { parsePlot, Plot } from "../../models/plot";
 
 @customElement("kdb-chart-view")
 export class KdbChartView extends LitElement {
@@ -38,7 +38,7 @@ export class KdbChartView extends LitElement {
   }
 
   readonly message = (event: MessageEvent) => {
-    this.plot = JSON.parse(event.data);
+    this.plot = parsePlot(event.data);
   };
 
   render() {

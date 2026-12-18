@@ -19,6 +19,7 @@ describe("Commands", () => {
   const commands = new Map();
   let palette: any;
   let keybindings: any;
+  let pkg: any;
 
   before(() => {
     const config = JSON.parse(
@@ -31,6 +32,41 @@ describe("Commands", () => {
     );
     palette = config.contributes.menus.commandPalette;
     keybindings = config.contributes.keybindings;
+    pkg = config;
+  });
+
+  describe("Untrusted workspaces (KXI-75749)", () => {
+    it("should be limited, not fully supported", () => {
+      assert.strictEqual(
+        pkg.capabilities.untrustedWorkspaces.supported,
+        "limited",
+      );
+    });
+
+    it("should ignore the workspace settings that name what to run", () => {
+      const restricted: string[] =
+        pkg.capabilities.untrustedWorkspaces.restrictedConfigurations;
+      assert.ok(restricted.includes("kdb.qHomeDirectoryWorkspace"));
+      for (const setting of restricted) {
+        assert.ok(pkg.contributes.configuration.properties[setting], setting);
+      }
+    });
+
+    it("should hide the commands that start q from a restricted workspace", () => {
+      const menus = Object.values<any[]>(pkg.contributes.menus).flat();
+      for (const command of [
+        "kdb.repl.start",
+        "kdb.repl.openFolder",
+        "kdb.debugFile",
+      ]) {
+        const entries = menus.filter((entry) => entry.command === command);
+        assert.ok(entries.length > 0, command);
+        for (const entry of entries) {
+          if (entry.when === "false") continue;
+          assert.match(entry.when ?? "", /isWorkspaceTrusted/, command);
+        }
+      }
+    });
   });
 
   describe("Command Palette", () => {
@@ -50,7 +86,6 @@ describe("Commands", () => {
         "kdb.scratchpad.python.create",
         "kdb.scratchpad.sql.create",
         "kdb.connections.add",
-        "kdb.repl.start",
         "kdb.createNotebook",
         "kdb.query.create",
         "kdb.query.convert",
@@ -67,6 +102,8 @@ describe("Commands", () => {
         "kdb.file.pickTarget",
         "kdb.file.populateScratchpad",
         "kdb.scratchpad.editor.reset",
+        // Only in a trusted workspace: it runs the q the workspace points to.
+        "kdb.repl.start",
         "kdb.execute.selectedQuery",
         "kdb.execute.fileQuery",
         "kdb.scratchpad.python.run",

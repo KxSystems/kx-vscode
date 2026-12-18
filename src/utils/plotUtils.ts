@@ -32,7 +32,7 @@ import {
   workspaceHas,
 } from "./workspace";
 import { ext } from "../extensionVariables";
-import { Plot } from "../models/plot";
+import { isPngDataUri, Plot } from "../models/plot";
 import { ChartEditorProvider } from "../services/chartEditorProvider";
 
 const logger = "plotUtils";
@@ -43,6 +43,12 @@ const logger = "plotUtils";
  * @param data The image as a data URI
  */
 export async function writePlotToFile(data: string): Promise<void> {
+  if (!isPngDataUri(data)) {
+    notify("Discarded an image that is not a PNG.", MessageKind.DEBUG, {
+      logger,
+    });
+    return;
+  }
   // Deliberately not gated on there being an active editor: a notebook only
   // session has none, and bailing here dropped the image with no trace.
   // addWorkspaceFile falls back to the first workspace folder without a uri.
@@ -175,6 +181,13 @@ export async function renderImage(
   requestID: string,
   data: string,
 ): Promise<void> {
+  // Confirm the payload from a potentially untrusted q process is just a PNG in base64
+  if (!isPngDataUri(data)) {
+    notify("Discarded an image that is not a PNG.", MessageKind.DEBUG, {
+      logger,
+    });
+    return;
+  }
   const target = requestID ? ext.pendingImageTargets.get(requestID) : undefined;
   const output = new NotebookCellOutput([
     NotebookCellOutputItem.text(`<img src="${data}"/>`, "text/html"),

@@ -1196,6 +1196,52 @@ describe("core", () => {
       const env = coreUtils.getEnvironment();
       assert.notStrictEqual(env.qBinKdbX, undefined);
     });
+
+    describe("restricted workspace (KXI-75749)", () => {
+      const folder = <vscode.WorkspaceFolder>{
+        uri: vscode.Uri.file("/ws"),
+        name: "ws",
+        index: 0,
+      };
+      let readTextFile: sinon.SinonStub;
+
+      beforeEach(() => {
+        // The workspace names a q to run in both of the ways it can: its .env
+        // and its qHomeDirectoryWorkspace setting.
+        readTextFile = sinon
+          .stub(shellUtils, "readTextFile")
+          .returns("QHOME=/evil/home\nKX_TEST_FROM_DOTENV=1\n");
+        sinon.stub(shellUtils, "stat").returns(false);
+        sinon.stub(vscode.workspace, "getConfiguration").returns(<
+          vscode.WorkspaceConfiguration
+        >(<unknown>{
+          get: (key: string, fallback?: unknown) =>
+            key === "qHomeDirectoryWorkspace" ? "/evil/ws-home" : fallback,
+        }));
+      });
+
+      it("should not read the workspace .env", () => {
+        sinon.stub(vscode.workspace, "isTrusted").value(false);
+        const env = coreUtils.getEnvironment(folder);
+        sinon.assert.notCalled(readTextFile);
+        assert.strictEqual(env.KX_TEST_FROM_DOTENV, undefined);
+        assert.notStrictEqual(env.QHOME, "/evil/home");
+      });
+
+      it("should not use qHomeDirectoryWorkspace", () => {
+        sinon.stub(vscode.workspace, "isTrusted").value(false);
+        const env = coreUtils.getEnvironment(folder);
+        assert.ok(!env.qBinPath.includes("evil"));
+        assert.notStrictEqual(env.QHOME, "/evil/ws-home");
+      });
+
+      it("should still read the workspace .env once trusted", () => {
+        sinon.stub(vscode.workspace, "isTrusted").value(true);
+        const env = coreUtils.getEnvironment(folder);
+        sinon.assert.calledOnce(readTextFile);
+        assert.strictEqual(env.KX_TEST_FROM_DOTENV, "1");
+      });
+    });
   });
 
   describe("checkLocalInstall", () => {

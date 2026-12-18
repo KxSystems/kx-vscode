@@ -77,15 +77,29 @@ export class ChartEditorProvider implements CustomTextEditorProvider {
   private getWebviewContent(webview: Webview) {
     const getResource = (resource: string) =>
       getUri(webview, this.context.extensionUri, ["out", resource]);
+    const nonce = getNonce();
+
+    // The Content Security Policy tells the webview what it may load.
+    // The extension only writes PNG data URIs into a .plot file, so images are
+    // allowed from `data:` only. Nothing can be fetched from a URL, even if a
+    // hand-edited .plot file asks for one. Scripts and styles must carry this
+    // page's nonce, so injected markup can't run.
+    const csp = [
+      "default-src 'none'",
+      "img-src data:",
+      `style-src 'nonce-${nonce}' ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}' ${webview.cspSource}`,
+    ].join("; ");
 
     return /* html */ `
         <!DOCTYPE html>
         <html lang="en">
         <head>
           <meta charset="UTF-8" />
+          <meta http-equiv="Content-Security-Policy" content="${csp}" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          ${webviewReset(getNonce())}
-          <script type="module" nonce="${getNonce()}" src="${getResource("webview.js")}"></script>
+          ${webviewReset(nonce)}
+          <script type="module" nonce="${nonce}" src="${getResource("webview.js")}"></script>
           <title>GG PLOT</title>
         </head>
         <body>

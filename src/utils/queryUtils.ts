@@ -18,6 +18,7 @@ import { ext } from "../extensionVariables";
 import { MessageKind, notify, Runner } from "./notifications";
 import { ServerType } from "../models/connectionsModels";
 import { DataSourceFiles, DataSourceTypes } from "../models/dataSource";
+import { isPngDataUri } from "../models/plot";
 import { QueryHistory } from "../models/queryHistory";
 import { StructuredTextResults, withErrorPrefix } from "../models/queryResult";
 import {
@@ -568,7 +569,11 @@ export function resultToBase64(result: any): string | undefined {
       : undefined;
 
   if (encoded) {
-    return `data:image/png;base64,${encoded}`;
+    // isEncodedPng is only checking the intended format,
+    // but doesn't verify if it's safe to inject into a tag,
+    // so isPngDataUri is run on any PNGs
+    const uri = `data:image/png;base64,${encoded}`;
+    return isPngDataUri(uri) ? uri : undefined;
   }
 
   const bytes =

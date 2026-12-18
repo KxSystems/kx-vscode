@@ -18,6 +18,7 @@ import { QDebugSession } from "../debugger/debugSession";
 import { killDebugTerminal } from "../debugger/debugTerminal";
 import { ext } from "../extensionVariables";
 import { MessageKind, notify } from "../utils/notifications";
+import { requireTrust } from "../utils/trust";
 
 export const DEBUG_TYPE = "q";
 
@@ -45,6 +46,7 @@ function unsupportedPlatform() {
 }
 
 export async function debugFile(uri?: vscode.Uri) {
+  if (!requireTrust("Debugging q")) return;
   const editor = vscode.window.activeTextEditor;
   const document = uri
     ? await vscode.workspace.openTextDocument(uri)

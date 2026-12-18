@@ -101,6 +101,19 @@ describe("debugCommand", () => {
       sinon.assert.calledOnce(showErrorMessage);
     });
 
+    describe("KXI-75749", () => {
+      it("should not start a debug session in a restricted workspace", async () => {
+        sinon.stub(vscode.workspace, "isTrusted").value(false);
+        const notify = sinon.stub(notifications, "notify");
+        const doc = document("/tmp/prog.q", "q", true);
+        editor(doc);
+        await debugFile();
+        sinon.assert.calledOnce(notify);
+        sinon.assert.notCalled(doc.save as sinon.SinonStub);
+        sinon.assert.notCalled(startDebugging);
+      });
+    });
+
     describe("KXI-75415", () => {
       it("should warn on native Windows before saving", async () => {
         platform.value("win32");

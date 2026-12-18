@@ -26,6 +26,7 @@ import * as vscode from "vscode";
 import * as repl from "../../../src/classes/replConnection";
 import * as setupCommand from "../../../src/commands/setupCommand";
 import * as coreUtils from "../../../src/utils/core";
+import * as notifications from "../../../src/utils/notifications";
 
 describe("REPL", () => {
   let stdinChunk: string;
@@ -352,6 +353,37 @@ describe("REPL", () => {
       instance["handleExit"](0);
       assert.strictEqual(instance["exited"], true);
       sinon.assert.calledWithMatch(sendToTerminalStub, /exited with code/);
+    });
+  });
+
+  describe("restricted workspace (KXI-75749)", () => {
+    let notify: sinon.SinonStub;
+
+    beforeEach(() => {
+      notify = sinon.stub(notifications, "notify");
+      sinon.stub(vscode.workspace, "isTrusted").value(false);
+    });
+
+    it("should refuse to open a REPL, registering nothing", async () => {
+      const folder = vscode.Uri.file(path.join(os.tmpdir(), "kx-untrusted"));
+      await assert.rejects(
+        repl.ReplConnection.openInFolder(folder),
+        repl.QNotFoundError,
+      );
+      sinon.assert.calledOnce(notify);
+      assert.strictEqual(
+        repl.ReplConnection["repls"].has(folder.toString()),
+        false,
+      );
+    });
+
+    it("should not start a q process, nor look for one", () => {
+      (<sinon.SinonStub>(
+        (<any>repl.ReplConnection.prototype).createProcess
+      )).restore();
+      const environment = sinon.stub(coreUtils, "getEnvironment");
+      assert.throws(() => instance["createProcess"](), repl.QNotFoundError);
+      sinon.assert.notCalled(environment);
     });
   });
 

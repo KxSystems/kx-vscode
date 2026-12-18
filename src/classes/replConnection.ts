@@ -33,6 +33,7 @@ import { normalizeQuery } from "../utils/queryUtils";
 import { moduleSearchPath } from "../utils/replPath";
 import { activationCommand, quote } from "../utils/replPython";
 import { errorMessage } from "../utils/shared";
+import { assertTrust } from "../utils/trust";
 import { pickWorkspace } from "../utils/workspace";
 
 const logger = "replConnection";
@@ -320,6 +321,7 @@ export class ReplConnection {
   }
 
   private createProcess() {
+    assertTrust("Starting a REPL", QNotFoundError);
     this.env = getEnvironment(this.workspace);
     if (!this.env.qBinPath) {
       showSetupError(this.workspace);
@@ -1198,6 +1200,9 @@ export class ReplConnection {
     workspace?: vscode.WorkspaceFolder,
     baseUri?: vscode.Uri,
   ) {
+    // Refuse before the python environment is resolved, the terminal made or a
+    // REPL registered: nothing of one should exist in a restricted workspace.
+    assertTrust("Starting a REPL", QNotFoundError);
     this.trackActiveTerminal();
     const venv = await this.selectEnvironment(baseUri ?? workspace?.uri);
     const repl = new ReplConnection(workspace, venv, baseUri);

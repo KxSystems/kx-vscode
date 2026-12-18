@@ -212,7 +212,13 @@ export function getEnvironment(resource?: WorkspaceFolder): {
     qBinKdbX: "true",
   };
 
-  if (resource) {
+  // Everything the workspace itself supplies (its .env and its
+  // qHomeDirectoryWorkspace setting) can name the binary to run, so none of it
+  // is used until the workspace is trusted. VS Code already ignores the setting
+  // there (restrictedConfigurations); the check keeps this safe on its own.
+  const trusted = workspace.isTrusted;
+
+  if (resource && trusted) {
     try {
       loadEnvironment(resource.uri.fsPath, env);
     } catch (error) {
@@ -224,9 +230,11 @@ export function getEnvironment(resource?: WorkspaceFolder): {
     .getConfiguration("kdb", resource)
     .get<string>("qHomeDirectory", "");
 
-  let qHomeDirectoryWorkspace = workspace
-    .getConfiguration("kdb", resource)
-    .get<string>("qHomeDirectoryWorkspace", "");
+  let qHomeDirectoryWorkspace = trusted
+    ? workspace
+        .getConfiguration("kdb", resource)
+        .get<string>("qHomeDirectoryWorkspace", "")
+    : "";
 
   if (
     resource &&

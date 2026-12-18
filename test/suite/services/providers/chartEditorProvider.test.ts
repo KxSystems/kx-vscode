@@ -57,5 +57,40 @@ describe("ChartEditorProvider", () => {
       panel.listeners.onDidChangeViewState();
       panel.listeners.onDidDispose();
     });
+
+    describe("content security policy (KXI-75749)", () => {
+      async function html() {
+        const provider = new ChartEditorProvider(context);
+        const document = await vscode.workspace.openTextDocument({
+          language: "kdbplot",
+          content: "{}",
+        });
+        sinon.stub(utils, "getUri").value(() => "");
+        const panel = createPanel();
+        (<any>panel.panel.webview).cspSource = "vscode-webview-resource:";
+        await provider.resolveCustomTextEditor(document, panel.panel);
+        return panel.panel.webview.html;
+      }
+
+      it("should allow images only from data: URIs, and nothing else", async () => {
+        const page = await html();
+        const csp = /Content-Security-Policy" content="([^"]*)"/.exec(
+          page,
+        )?.[1];
+        assert.ok(csp, "the page has a Content-Security-Policy");
+        assert.match(csp, /default-src 'none'/);
+        assert.match(csp, /img-src data:(;|$)/);
+        assert.ok(!/https?:|\*|unsafe-/.test(csp), csp);
+      });
+
+      it("should tie its script and style to the page's one nonce", async () => {
+        const page = await html();
+        const nonces = [...page.matchAll(/nonce[="-]+([A-Za-z0-9]+)/g)].map(
+          (match) => match[1],
+        );
+        assert.ok(nonces.length >= 4, "csp, style and script each carry one");
+        assert.strictEqual(new Set(nonces).size, 1);
+      });
+    });
   });
 });

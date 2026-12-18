@@ -12,7 +12,11 @@
   "aiConnString": "InstrumentationKey=7efda3fc-3ece-4716-8512-703e8b3d5f9e;IngestionEndpoint=https://eastus-8.in.applicationinsights.azure.com/;LiveEndpoint=https://eastus.livediagnostics.monitor.azure.com/;ApplicationId=de289870-7089-416e-99f5-a7c4d2f16da6",
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "In a restricted workspace the REPL and the q debugger are disabled, and the workspace's .env file and its kdb.qHomeDirectoryWorkspace setting are ignored, because they can point at a program to run. Editing, language features, and connecting to kdb servers still work.",
+      "restrictedConfigurations": [
+        "kdb.qHomeDirectoryWorkspace"
+      ]
     }
   },
   "categories": [
@@ -962,7 +966,7 @@
         },
         {
           "command": "kdb.repl.start",
-          "when": "true"
+          "when": "isWorkspaceTrusted"
         },
         {
           "command": "kdb.execute.selectedQuery",
@@ -1082,7 +1086,7 @@
         },
         {
           "command": "kdb.debugFile",
-          "when": "resourceFilename =~ /\\.q$/i"
+          "when": "isWorkspaceTrusted && resourceFilename =~ /\\.q$/i"
         },
         {
           "command": "kdb.debug.showValue",
@@ -1345,7 +1349,7 @@
         {
           "command": "kdb.debugFile",
           "group": "q1@3",
-          "when": "resourceFilename =~ /\\.q$/i"
+          "when": "isWorkspaceTrusted && resourceFilename =~ /\\.q$/i"
         }
       ],
       "editor/context": [
@@ -1445,7 +1449,8 @@
         },
         {
           "command": "kdb.repl.openFolder",
-          "group": "q@3"
+          "group": "q@3",
+          "when": "isWorkspaceTrusted"
         }
       ]
     },

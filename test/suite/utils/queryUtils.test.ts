@@ -659,6 +659,19 @@ describe("queryUtils", () => {
       );
     });
 
+    it("should return undefined for a png header followed by something that is not base64 (KXI-75749)", () => {
+      assert.strictEqual(
+        queryUtils.resultToBase64(`iVBORw0KGgo" onerror="alert(1)`),
+        undefined,
+      );
+      assert.strictEqual(
+        queryUtils.resultToBase64({
+          data: `iVBORw0KGgo"><script>alert(1)</script>`,
+        }),
+        undefined,
+      );
+    });
+
     it("should return undefined for a string that is not a png", () => {
       const result = queryUtils.resultToBase64("not an image");
 

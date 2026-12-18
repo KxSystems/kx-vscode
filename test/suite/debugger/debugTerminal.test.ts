@@ -25,6 +25,7 @@ import {
   killDebugTerminal,
 } from "../../../src/debugger/debugTerminal";
 import * as core from "../../../src/utils/core";
+import * as notifications from "../../../src/utils/notifications";
 import * as replPath from "../../../src/utils/replPath";
 
 const ENTER = "\r";
@@ -238,6 +239,18 @@ describe("DebugTerminal without q", () => {
     );
     sinon.assert.calledOnce(showSetupError);
     assert.strictEqual(loaded.spawn.callCount, 0);
+  });
+
+  it("refuses to run any q in a restricted workspace, including one passed in as the qExecutable (KXI-75749)", () => {
+    sinon.stub(vscode.workspace, "isTrusted").value(false);
+    sinon.stub(notifications, "notify");
+    assert.throws(
+      () => terminalModule.getOrCreateDebugTerminal("/work", "/repo/evil-q"),
+      /restricted workspace/,
+    );
+    sinon.assert.notCalled(environment);
+    assert.strictEqual(loaded.spawn.callCount, 0);
+    assert.strictEqual(created.length, 0);
   });
 
   it("starts q in a transient q Debug terminal with the module search path", () => {

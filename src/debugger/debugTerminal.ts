@@ -19,6 +19,7 @@ import { QNotFoundError } from "../classes/replConnection";
 import { showSetupError } from "../commands/setupCommand";
 import { getEnvironment } from "../utils/core";
 import { moduleSearchPath } from "../utils/replPath";
+import { assertTrust } from "../utils/trust";
 
 const ENTER = "\r";
 const BACKSPACE = "\x7f";
@@ -141,6 +142,9 @@ export function getOrCreateDebugTerminal(
   cwd: string,
   qExecutable?: string,
 ): DebugTerminal {
+  // A workspace's launch.json can set `qExecutable` to a malicious executable,
+  // so only allow debugging in trusted workspaces.
+  assertTrust("Debugging q", QNotFoundError);
   const { qBinPath, env, folder } = debugEnvironment(cwd);
   const executable = qExecutable || qBinPath;
   if (!executable) {

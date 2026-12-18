@@ -20,6 +20,12 @@ If neither `qHomeDirectoryWorkspace`, `QHOME` nor `qHomeDirectory` is set in any
 
 Both layouts are recognised under whichever directory is used: `bin/q` for `KDB-X` and the platform folder for `kdb+`, such as `w64/q.exe` on Windows, `m64/q` on macOS and `l64/q` on Linux.
 
+## Restricted workspaces
+
+In untrusted workspaces, the REPL and q debugger are disabled, and the menu items are not exposed. Also, the `.env` files and `kdb.qHomeDirectoryWorkspace` setting are ignored.
+
+Choose **Manage** in the Restricted Mode banner to trust the workspace and enable them.
+
 ## Windows
 
 `KDB-X` has no native Windows build, so a native Windows REPL runs `kdb+`. Point `QHOME` or one of the `kdb.qHomeDirectory` settings at the installation, for example `C:\q` for a `C:\q\w64\q.exe` executable. The system path is searched as well, so a `q.exe` already on `PATH` is found without any configuration.

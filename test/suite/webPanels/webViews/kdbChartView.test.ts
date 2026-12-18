@@ -49,12 +49,40 @@ describe("kdbChartView.ts", () => {
   });
 
   it("should update from message", () => {
-    const data = { charts: [{ data: "test" }] };
+    const data = {
+      charts: [{ data: "data:image/png;base64,iVBORw0KGgo=" }],
+    };
     view.message(<MessageEvent>{
       data: JSON.stringify(data),
     });
     assert.deepStrictEqual(view.plot, data);
     const result = view.render();
     assert.ok(result);
+  });
+
+  describe("a plot file that did not come from the extension (KXI-75749)", () => {
+    function show(text: string) {
+      view.message(<MessageEvent>{ data: text });
+    }
+
+    it("should show nothing for a file that is not JSON", () => {
+      assert.doesNotThrow(() => show("{not json"));
+      assert.deepStrictEqual(view.plot, { charts: [] });
+    });
+
+    it("should show nothing for JSON of the wrong shape", () => {
+      assert.doesNotThrow(() => show('{"charts":5}'));
+      assert.deepStrictEqual(view.plot, { charts: [] });
+      assert.doesNotThrow(() => view.render());
+    });
+
+    it("should not load an image from a URL", () => {
+      show(
+        JSON.stringify({
+          charts: [{ data: "https://attacker.example/pixel.png?x=1" }],
+        }),
+      );
+      assert.deepStrictEqual(view.plot, { charts: [] });
+    });
   });
 });
