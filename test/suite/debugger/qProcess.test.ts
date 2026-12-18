@@ -185,6 +185,25 @@ describe("QProcess without q", () => {
     assert.strictEqual(proc.namespace, ".foo");
   });
 
+  it("takes the namespace and depth from the prompt of a k frame", async () => {
+    await started();
+    const up = proc.sendCommand("`");
+    await reply("  [2]  <q.k>:4: .q.each:k){x'y}\n          ^\n .q )");
+    assert.deepStrictEqual(await up, {
+      output: "  [2]  <q.k>:4: .q.each:k){x'y}\n          ^",
+      depth: 2,
+      namespace: ".q",
+      errored: false,
+    });
+    assert.strictEqual(proc.prompt, " .q )");
+
+    const nested = proc.sendCommand("`");
+    await reply("  [5]  /a.q:2: h:k){g x}\n          ^\n  ))");
+    assert.strictEqual((await nested).depth, 3);
+    assert.strictEqual(proc.namespace, "");
+    assert.strictEqual(proc.prompt, "  ))");
+  });
+
   it("flags an error result", async () => {
     await started();
     const result = proc.sendCommand("1+`a");

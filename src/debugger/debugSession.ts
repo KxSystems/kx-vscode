@@ -27,6 +27,7 @@ import {
   Variable,
 } from "@vscode/debugadapter";
 import type { DebugProtocol } from "@vscode/debugprotocol";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -149,6 +150,10 @@ function resumes(line: string, exception: boolean): boolean {
   return line === "\\" || RETURN_RE.test(line) || (!exception && line === ">");
 }
 
+function movesFrame(line: string): boolean {
+  return line === "`" || line === ".";
+}
+
 function controls(line: string): boolean {
   return line === "\\" || line === ">" || RETURN_RE.test(line);
 }
@@ -213,6 +218,8 @@ class QDebugSession extends DebugSession {
   private qExecIndex = 0;
 
   private qTypedIndex = 0;
+
+  private consoleFrame: { selected?: number; index: number } | undefined;
 
   private currentMarker: { line: number; col: number } | undefined;
   private readonly sourceCache = new Map<string, string>();
@@ -794,7 +801,9 @@ class QDebugSession extends DebugSession {
     ]).then(() => false);
     const timedOut = await Promise.race([idle, expired]);
     clearTimeout(timer);
-    if (timedOut) driver.kill();
+    if (!timedOut) return;
+    driver.kill();
+    if (!driver.exited) await once(driver, "exit");
   }
 
   private respond(
@@ -1224,6 +1233,7 @@ class QDebugSession extends DebugSession {
 
     this.qExecIndex = this.qCurrentIndex;
     this.qTypedIndex = this.qCurrentIndex;
+    this.consoleFrame = undefined;
 
     await this.traps.recoverStepIn(this.currentFrames);
     await this.captureMarker(parseCurrentPosition(trace));
@@ -1702,17 +1712,25 @@ class QDebugSession extends DebugSession {
     expression: string,
     args: DebugProtocol.EvaluateArguments,
   ): Promise<EvaluateBody | undefined> {
-    if (!(await this.enterFrame(args.frameId))) return undefined;
+    const repl = args.context === "repl";
+    if (repl && this.consoleFrame?.selected !== args.frameId) {
+      this.consoleFrame = undefined;
+    }
+    const kept = repl ? this.consoleFrame?.index : undefined;
+    if (!(await this.enterFrame(kept ?? args.frameId))) return undefined;
     const watched =
       args.context === "watch"
         ? await this.watchValue(expression, args.frameId)
         : undefined;
-    return (
-      watched ?? {
-        result: (await this.evaluateLines(expression)).output.trim(),
-        variablesReference: 0,
-      }
-    );
+    if (watched) return watched;
+    const result = await this.evaluateLines(expression);
+    if (repl && result.moved) {
+      this.consoleFrame = {
+        selected: args.frameId,
+        index: this.qCurrentIndex,
+      };
+    }
+    return { result: result.output.trim(), variablesReference: 0 };
   }
 
   private async watchable(text: string): Promise<boolean> {
@@ -1839,10 +1857,13 @@ class QDebugSession extends DebugSession {
     return result;
   }
 
-  private async evaluateLines(text: string): Promise<QCommandResult> {
+  private async evaluateLines(
+    text: string,
+  ): Promise<QCommandResult & { moved: boolean }> {
     const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
     const outputs: string[] = [];
     let result: QCommandResult | undefined;
+    let moved = false;
     for (const line of lines) {
       const finished = await this.leaveFreshTrap(
         line,
@@ -1855,8 +1876,13 @@ class QDebugSession extends DebugSession {
       }
       result = await this.evaluate(line);
       if (result.output.length > 0) outputs.push(result.output);
+      const frame = movesFrame(line) && parseBacktrace(result.output)[0];
+      if (frame && this.driver?.suspended) {
+        this.qCurrentIndex = frame.index;
+        moved = true;
+      }
     }
-    return { ...result!, output: outputs.join("\n") };
+    return { ...result!, output: outputs.join("\n"), moved };
   }
 
   private cleanBacktrace(text: string): string {
