@@ -138,8 +138,23 @@ interface ReportedStop {
   topLevel?: QStatement;
 }
 
+interface TypedBatch {
+  command: string;
+  errored: boolean;
+  continued: boolean;
+  forwarded: boolean;
+}
+
 function resumes(line: string, exception: boolean): boolean {
   return line === "\\" || RETURN_RE.test(line) || (!exception && line === ">");
+}
+
+function controls(line: string): boolean {
+  return line === "\\" || line === ">" || RETURN_RE.test(line);
+}
+
+function unthrown(line: string): string {
+  return `${line} not signalled: the call returned on leaving the trap`;
 }
 
 function sameStack(a: string, b: string): boolean {
@@ -1109,14 +1124,13 @@ class QDebugSession extends DebugSession {
 
     const depth = this.driver?.promptDepth ?? 0;
     await this.continueFromBreakpoint();
-    if (this.driver?.suspended) {
-      if (this.driver.promptDepth < depth) {
-        await this.reportOuterStop();
-        return;
-      }
-      if (await this.stepper.handleSuspension()) return;
-    }
-    await this.runStatements();
+    if (!this.driver?.suspended) await this.runStatements();
+    else if (this.driver.promptDepth < depth) await this.reportOuterStop();
+    else await this.continueFromSuspension();
+  }
+
+  private async continueFromSuspension(): Promise<void> {
+    if (!(await this.stepper.handleSuspension())) await this.runStatements();
   }
 
   private async pausedLambdaLine(): Promise<number | undefined> {
@@ -1280,20 +1294,17 @@ class QDebugSession extends DebugSession {
       await sent;
       return;
     }
-    const continued =
-      before.depth >= 2 && resumes(line, before.stopReason === "exception");
     if (before.topLevel) {
       await this.traps.syncBreakpoints(this.loadedThroughLine);
     } else {
       await this.navigateTo(this.qTypedIndex);
     }
-    if (continued) this.sendEvent(new ContinuedEvent(THREAD_ID, true));
     await this.leaveStop(async () => {
-      const result = await this.sendTyped(line, before.depth, continued);
+      const batch = await this.sendTyped(line, before);
       if (this.cancelled) return;
       this.typedStop = true;
       try {
-        await this.syncWithQ(before, line, result, continued);
+        await this.syncWithQ(before, batch);
       } finally {
         this.typedStop = false;
       }
@@ -1302,21 +1313,33 @@ class QDebugSession extends DebugSession {
 
   private async sendTyped(
     line: string,
-    depth: number,
-    forwarded: boolean,
-  ): Promise<QCommandResult> {
+    before: ReportedStop,
+  ): Promise<TypedBatch> {
     const driver = this.driver;
     if (!driver) throw new Error("no active debug session");
-    const finished = await this.leaveFreshTrap(line, depth);
-    if (finished) {
-      this.sendFollowing();
-      return finished;
-    }
-    const sent = forwarded
-      ? this.sendForwarded(line)
-      : driver.sendCommand(line);
+    const finished = await this.leaveFreshTrap(line, before.depth);
+    const first = finished && line !== "\\" ? ">" : line;
+    const lines = [first, ...(this.following ?? [])];
+    const exception = before.stopReason === "exception";
+    const resumed = (l: string) => before.depth >= 2 && resumes(l, exception);
+    const continued = lines.some(resumed);
+    const forwarded = resumed(first);
+    if (continued) this.sendEvent(new ContinuedEvent(THREAD_ID, true));
+    if (first !== line) emitOnNewLine(driver, unthrown(line) + "\n");
+    const sent = finished
+      ? Promise.resolve(finished)
+      : forwarded
+        ? this.sendForwarded(line)
+        : driver.sendCommand(line);
     this.sendFollowing();
-    return sent;
+    const result = await sent;
+    const command = [...lines].reverse().find(controls) ?? first;
+    return {
+      command,
+      errored: command !== lines[0] || result.errored,
+      continued,
+      forwarded,
+    };
   }
 
   private sendFollowing(): void {
@@ -1329,9 +1352,7 @@ class QDebugSession extends DebugSession {
 
   private async syncWithQ(
     before: ReportedStop,
-    command: string,
-    result: QCommandResult,
-    continued: boolean,
+    { command, errored, continued, forwarded }: TypedBatch,
   ): Promise<void> {
     const driver = this.driver;
     if (!driver) return;
@@ -1348,13 +1369,16 @@ class QDebugSession extends DebugSession {
         stmt: before.topLevel,
         reason: before.reason === "step" ? "step" : "breakpoint",
       };
-      if (!(await this.stepper.handleSuspension())) await this.runStatements();
+      if (driver.stopReason === "exception") {
+        await this.reportStopped("exception", true);
+      } else {
+        await this.continueFromSuspension();
+      }
       return;
     }
 
     if (!driver.suspended) {
-      const unwound =
-        command === "\\" || (command.startsWith("'") && result.errored);
+      const unwound = command === "\\" || (command.startsWith("'") && errored);
       if (this.adhoc) await this.runStatements();
       else if (unwound) this.terminate();
       else if (command === ">") await this.pauseAfterStep();
@@ -1384,14 +1408,14 @@ class QDebugSession extends DebugSession {
     if (depth > before.depth) {
       this.outerStops.push(before);
       if (driver.stopReason === "exception") {
-        await this.reportStopped("exception", !continued);
-      } else if (!(await this.stepper.handleSuspension())) {
-        await this.runStatements();
+        await this.reportStopped("exception", !forwarded);
+      } else {
+        await this.continueFromSuspension();
       }
     } else if (driver.stopReason === "exception") {
-      await this.reportStopped("exception", !continued);
+      await this.reportStopped("exception", !forwarded);
     } else if (RETURN_RE.test(command)) {
-      if (!(await this.stepper.handleSuspension())) await this.runStatements();
+      await this.continueFromSuspension();
     } else {
       await this.reportStopped("step");
     }
@@ -1825,6 +1849,7 @@ class QDebugSession extends DebugSession {
         this.driver?.promptDepth ?? 0,
       );
       if (finished) {
+        if (line !== "\\") outputs.push(unthrown(line));
         result = finished;
         break;
       }

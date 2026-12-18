@@ -31,11 +31,28 @@ const ASTRAL_START = 0x10000;
 
 export const DEBUG_TYPE = "q";
 
+const WIDE_BMP: readonly (readonly [number, number])[] = [
+  [0x1100, 0x115f],
+  [0x2329, 0x232a],
+  [0x2e80, 0x303e],
+  [0x3040, 0xa4cf],
+  [0xac00, 0xd7a3],
+  [0xf900, 0xfaff],
+  [0xfe10, 0xfe19],
+  [0xfe30, 0xfe6f],
+  [0xff00, 0xff60],
+  [0xffe0, 0xffe6],
+];
+
+function widthOf(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code >= ASTRAL_START) return 2;
+  return WIDE_BMP.some(([low, high]) => code >= low && code <= high) ? 2 : 1;
+}
+
 function columnsOf(text: string): number {
   let columns = 0;
-  for (const ch of text) {
-    columns += (ch.codePointAt(0) ?? 0) >= ASTRAL_START ? 2 : 1;
-  }
+  for (const ch of text) columns += widthOf(ch);
   return columns;
 }
 
@@ -89,15 +106,14 @@ class DebugPty implements vscode.Pseudoterminal {
   private redraw(prompt: string, line: string): string {
     if (this.tail === prompt) return this.lineBuffer;
     if (this.tail === "") return line;
-    if (this.tail === this.lineBuffer) return this.eraseTail() + line;
+    if (this.tail === this.lineBuffer && this.columns > 0) {
+      return this.eraseTail() + line;
+    }
     return "\n" + line;
   }
 
   private eraseTail(): string {
-    const rows =
-      this.columns > 0
-        ? Math.floor((columnsOf(this.tail) - 1) / this.columns)
-        : 0;
+    const rows = Math.floor((columnsOf(this.tail) - 1) / this.columns);
     return rows > 0 ? `\r\x1b[${rows}A\x1b[J` : "\r\x1b[K";
   }
 

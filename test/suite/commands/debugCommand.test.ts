@@ -16,11 +16,11 @@ import * as sinon from "sinon";
 import * as vscode from "vscode";
 
 import {
-  DEBUG_TYPE,
   debugFile,
   registerDebugger,
   showValueInConsole,
 } from "../../../src/commands/debugCommand";
+import { DEBUG_TYPE } from "../../../src/debugger/debugTerminal";
 import * as loggers from "../../../src/utils/loggers";
 import * as notifications from "../../../src/utils/notifications";
 

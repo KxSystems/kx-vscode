@@ -470,7 +470,7 @@ describe("DebugTerminal without q", () => {
   it("redraws a line typed before a stop after the prompt", async () => {
     const { session, pty, child } = open();
     listen(pty);
-    pty.open(undefined);
+    pty.open({ columns: 80, rows: 24 });
     child.out("q)");
     await session.ready;
     session.process.emit("data", "\nout\n");
@@ -483,6 +483,41 @@ describe("DebugTerminal without q", () => {
     assert.strictEqual(written, "\r\x1b[Kq))ab");
     pty.handleInput!("\r");
     assert.deepStrictEqual(child.lines.slice(-1), ["ab"]);
+  });
+
+  it("draws a line typed before a stop on a new row while the terminal size is unknown", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\nout\n");
+    pty.handleInput!("abcdefghijklmnopqrstuvwxy");
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\nq))");
+    await stopped;
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(written, "\r\nq))abcdefghijklmnopqrstuvwxy");
+  });
+
+  it("counts a full-width character as two columns when erasing a wrapped line", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open({ columns: 10, rows: 24 });
+    child.out("q)");
+    await session.ready;
+    session.process.emit("data", "\nout\n");
+    pty.handleInput!("\u4e2d\u6587\u4e2d\u6587\u4e2d\u6587");
+    const stopped = session.process.sendCommand("f[]", false);
+    child.out("#1\nq))");
+    await stopped;
+    written = "";
+    session.process.showPrompt();
+    assert.strictEqual(
+      written,
+      "\r\x1b[1A\x1b[Jq))\u4e2d\u6587\u4e2d\u6587\u4e2d\u6587",
+    );
   });
 
   it("erases every row of a typed line that wrapped before redrawing it", async () => {
@@ -531,6 +566,17 @@ describe("DebugTerminal without q", () => {
     await session.ready;
     pty.handleInput!("a\u{1F600}\x7f\r");
     assert.strictEqual(written, "q)a\u{1F600}\b\b  \b\b\r\n");
+    assert.deepStrictEqual(child.lines, ["a"]);
+  });
+
+  it("erases a full-width character with a single backspace", async () => {
+    const { session, pty, child } = open();
+    listen(pty);
+    pty.open(undefined);
+    child.out("q)");
+    await session.ready;
+    pty.handleInput!("a\u4e2d\x7f\r");
+    assert.strictEqual(written, "q)a\u4e2d\b\b  \b\b\r\n");
     assert.deepStrictEqual(child.lines, ["a"]);
   });
 

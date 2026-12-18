@@ -19,8 +19,6 @@ import { DEBUG_TYPE, killDebugTerminal } from "../debugger/debugTerminal";
 import { ext } from "../extensionVariables";
 import { MessageKind, notify } from "../utils/notifications";
 
-export { DEBUG_TYPE };
-
 const STOP = "Stop and Debug";
 const RESTART = "Restart";
 

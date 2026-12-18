@@ -894,6 +894,19 @@ describe("QDebugSession methods", () => {
       assert.deepStrictEqual(driver.commands, [".dbg.atTrap[]", ">"]);
     });
 
+    it("tells the console a throw was not signalled once stepping off the trap finished the call", async () => {
+      driver.promptDepth = 2;
+      driver.stopReason = "breakpoint";
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^>$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      const result = await s.evaluateLines("'boom");
+      assert.deepStrictEqual(driver.commands, [".dbg.atTrap[]", ">"]);
+      assert.match(result.output, /^'boom not signalled/);
+    });
+
     it("throws when there is no driver", async () => {
       s.driver = undefined;
       await assert.rejects(s.evaluate("1"), /no active debug session/);
@@ -2706,6 +2719,22 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(s.topLevelPaused, stmt);
     });
 
+    it("leaves the banner of an error a line typed at a top-level pause raises to q", async () => {
+      s.reportTopLevelStopped(stmt);
+      driver.on2(/^\.Q\.bt\[\]$/, `>>[1]  ${program}:1: f:{x}`);
+      driver.on2(/^f\[\]$/, () => {
+        driver.promptDepth = 2;
+        driver.stopReason = "exception";
+        return "'type";
+      });
+      const report = sinon.spy(s, "emitExceptionReport");
+      const advance = sinon.spy(s.stepper, "handleSuspension");
+      await s.runTyped("f[]");
+      sinon.assert.notCalled(report);
+      sinon.assert.notCalled(advance);
+      assert.strictEqual(events("stopped").at(-1).body.reason, "exception");
+    });
+
     it("refreshes values without telling a client that cannot take it", async () => {
       s.invalidates = false;
       s.reportTopLevelStopped(stmt);
@@ -2793,6 +2822,24 @@ describe("QDebugSession methods", () => {
       await s.runTyped("\\");
       assert.deepStrictEqual(driver.commands.slice(-2), [".dbg.atTrap[]", ">"]);
       assert.strictEqual(events("terminated").length, 1);
+    });
+
+    it("reports a typed throw it could not apply and pauses after the step that finished the call", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      driver.on2(/^\.dbg\.atTrap\[\]$/, "true");
+      driver.on2(/^>$/, () => {
+        driver.promptDepth = 1;
+        return "";
+      });
+      const pause = sinon.stub(s, "pauseAfterStep").resolves();
+      const run = sinon.stub(s, "runStatements").resolves();
+      await s.runTyped("'boom");
+      assert.deepStrictEqual(driver.commands.slice(-2), [".dbg.atTrap[]", ">"]);
+      assert.ok(driver.data.some((t) => t.includes("'boom not signalled")));
+      sinon.assert.calledOnce(pause);
+      sinon.assert.notCalled(run);
+      assert.strictEqual(events("terminated").length, 0);
     });
 
     it("steps off a trap it has just reached before passing on a typed throw", async () => {
@@ -2908,6 +2955,36 @@ describe("QDebugSession methods", () => {
       assert.strictEqual(passed, 0);
       sinon.assert.calledOnceWithExactly(driver.passInput, "hello");
       assert.ok(!driver.commands.includes("hello"));
+    });
+
+    it("ends the run when an abort pasted after another line unwinds q", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      sinon.replace(
+        driver,
+        "passInput",
+        sinon.fake(async (line: string) => {
+          if (line === "\\") driver.promptDepth = 1;
+        }),
+      );
+      const run = sinon.stub(s, "runStatements").resolves();
+      const typed = s.onInput("x:1");
+      const next = s.onInput("\\");
+      await Promise.all([typed, next]);
+      assert.strictEqual(events("continued").length, 1);
+      assert.strictEqual(events("terminated").length, 1);
+      sinon.assert.notCalled(run);
+    });
+
+    it("stops again where it was when a resume pasted after another line does not move", async () => {
+      stoppedIn(`>>[1]  ${program}:1: f:{x}`);
+      await s.reportStopped("breakpoint");
+      const typed = s.onInput("x:1");
+      const next = s.onInput(":42");
+      await Promise.all([typed, next]);
+      assert.ok(!driver.commands.includes(":42"));
+      assert.strictEqual(events("continued").length, 1);
+      assert.strictEqual(events("stopped").length, 2);
     });
 
     it("leaves lines typed during a console evaluation to q, then shows the prompt", async () => {
