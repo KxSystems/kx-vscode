@@ -126,6 +126,14 @@ async function claudeCodeEntries(): Promise<Entry[]> {
   });
 }
 
+// The headersHelper commands of Claude Code's user-scope entries, so a token
+// file an entry reads can be made again when it has gone
+export async function claudeCodeHelpers(): Promise<string[]> {
+  return servers(await readJson(claudeCodeFile()))
+    .map(([, server]) => server?.headersHelper)
+    .filter((helper): helper is string => typeof helper === "string");
+}
+
 // The mcp-remote bridge: the URL is one of the args, and the header is an
 // arg, with ${VAR} filled from env
 async function claudeDesktopEntries(): Promise<Entry[]> {

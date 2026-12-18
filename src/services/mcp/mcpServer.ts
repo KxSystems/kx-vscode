@@ -32,6 +32,7 @@ import {
   findAgentConfigs,
   MCP_SERVER_NAME,
 } from "./agentConfigs";
+import { syncClaudeHeaders } from "./claudeHeaders";
 import {
   getMcpAllowedLabels,
   isMcpEnabled,
@@ -156,8 +157,30 @@ class KdbMcpServer implements Disposable {
     if (!this.token) {
       this.token = randomBytes(32).toString("base64url");
       await ext.context.secrets.store(TOKEN_KEY, this.token);
+      await this.refreshHeaders();
     }
     return this.token;
+  }
+
+  // Claude Code reads the token from a file at each connect, so a new one
+  // reaches it without setting it up again, and a file that has gone is made
+  // again (see syncClaudeHeaders)
+  private async refreshHeaders(): Promise<void> {
+    if (!this.token) {
+      return;
+    }
+    try {
+      await syncClaudeHeaders(this.token);
+    } catch (error) {
+      notify(
+        "Couldn't update the token file Claude Code reads",
+        MessageKind.DEBUG,
+        {
+          logger,
+          params: error,
+        },
+      );
+    }
   }
 
   // Probes with the token as stored now, so a token another window has just
@@ -170,12 +193,16 @@ class KdbMcpServer implements Disposable {
   async regenerateToken(): Promise<void> {
     this.token = randomBytes(32).toString("base64url");
     await ext.context.secrets.store(TOKEN_KEY, this.token);
+    await this.refreshHeaders();
     this.changed.fire();
   }
 
-  // Another window replaced the token
+  // Another window replaced the token. That window already rewrote the file
+  // if it shares this one's storage; a remote window's storage is another
+  // host's, so it is written here too.
   async reloadToken(): Promise<void> {
     this.token = await ext.context.secrets.get(TOKEN_KEY);
+    await this.refreshHeaders();
     this.changed.fire();
   }
 
@@ -339,6 +366,9 @@ class KdbMcpServer implements Disposable {
       void this.tellRunning(port, announce, known);
     }
     this.toldRunning = true;
+    // Also on each start, so Claude Code can connect again after the file
+    // went while VS Code was closed
+    void this.refreshHeaders();
     notify(
       `MCP server listening on http://${MCP_HOST}:${port}/mcp for window '${workspaceName()}'`,
       MessageKind.DEBUG,

@@ -11,13 +11,21 @@
  * specific language governing permissions and limitations under the License.
  */
 
+import { tmpdir } from "os";
+import { join } from "path";
 import * as vscode from "vscode";
 
-// The parts of ExtensionContext the MCP code reads: globalState and secrets
+// Where tests' extension storage goes, so the token file Claude Code reads is
+// never written to the real one
+export const TEST_STORAGE = join(tmpdir(), "kdb-mcp-test-storage");
+
+// The parts of ExtensionContext the MCP code reads: globalState, secrets and
+// the storage folder
 export function fakeContext(): vscode.ExtensionContext {
   const globals = new Map<string, unknown>();
   const secrets = new Map<string, string>();
   return {
+    globalStorageUri: vscode.Uri.file(TEST_STORAGE),
     globalState: {
       get: <T>(key: string, fallback?: T) =>
         globals.has(key) ? (globals.get(key) as T) : fallback,

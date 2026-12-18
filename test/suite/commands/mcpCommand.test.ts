@@ -12,6 +12,16 @@
  */
 
 import * as assert from "assert";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import * as sinon from "sinon";
 import * as vscode from "vscode";
 
@@ -24,17 +34,51 @@ import {
 } from "../../../src/commands/mcpCommand";
 import { ext } from "../../../src/extensionVariables";
 import * as agentConfigs from "../../../src/services/mcp/agentConfigs";
+import * as claudeHeaders from "../../../src/services/mcp/claudeHeaders";
+import {
+  claudeHeadersFile,
+  claudeHeadersHelper,
+} from "../../../src/services/mcp/claudeHeaders";
 import * as mcpAccess from "../../../src/services/mcp/mcpAccess";
 import { kdbMcpServer } from "../../../src/services/mcp/mcpServer";
 import * as notifications from "../../../src/utils/notifications";
-import { fakeContext } from "../services/mcp/fakeContext";
+import { fakeContext, TEST_STORAGE } from "../services/mcp/fakeContext";
 import { kdbNode, LOCAL_NODE_LABEL } from "../services/mcp/mcpTestHelpers";
+
+// The JSON entry the copied Claude Code command passes to claude
+function entryIn(command: string): unknown {
+  return JSON.parse(
+    command.slice(command.indexOf("'") + 1, command.lastIndexOf("'")),
+  );
+}
+
+// Whether a notification with this text was shown
+function shownIn(notify: sinon.SinonStub, text: string): boolean {
+  return notify.args.some(([message]) => String(message).includes(text));
+}
 
 describe("MCP commands", () => {
   let reload: sinon.SinonStub;
   let notify: sinon.SinonStub;
+  // The real claude and ~/.claude.json are never reached: an empty PATH, no
+  // bundled claude and a Claude config folder of the test's own, whatever a
+  // test answers to Add to Claude Code
+  let isolated: string;
+  let realPath: string | undefined;
+  let realConfigDir: string | undefined;
 
   beforeEach(() => {
+    isolated = mkdtempSync(join(tmpdir(), "kdb-mcp-command-"));
+    realPath = process.env.PATH;
+    realConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.PATH = isolated;
+    process.env.CLAUDE_CONFIG_DIR = isolated;
+    const getExtension = vscode.extensions.getExtension;
+    sinon
+      .stub(vscode.extensions, "getExtension")
+      .callsFake((id: string) =>
+        id === "anthropic.claude-code" ? undefined : getExtension(id),
+      );
     // The real agent config files aren't read
     sinon.stub(agentConfigs, "findAgentConfigs").resolves([]);
     sinon.stub(agentConfigs, "agentsWithEntry").resolves(new Set());
@@ -50,6 +94,14 @@ describe("MCP commands", () => {
     // Allowing access starts the server, even with nothing connected
     await kdbMcpServer.stop();
     sinon.restore();
+    process.env.PATH = realPath;
+    if (realConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = realConfigDir;
+    }
+    rmSync(isolated, { recursive: true, force: true });
+    rmSync(TEST_STORAGE, { recursive: true, force: true });
   });
 
   describe("consent dialog", () => {
@@ -160,6 +212,25 @@ describe("MCP commands", () => {
 
       assert.notStrictEqual(await kdbMcpServer.getToken(), before);
       assert.match(notify.firstCall.args[0], /old one no longer works/);
+    });
+
+    it("says Claude Code reads the new token by itself once it was set up", async () => {
+      rmSync(TEST_STORAGE, { recursive: true, force: true });
+      await claudeHeaders.writeClaudeHeaders("old-token");
+      try {
+        await regenerateMcpToken();
+
+        assert.match(
+          notify.firstCall.args[0],
+          /Claude Code reads the new token by itself/,
+        );
+        assert.deepStrictEqual(
+          JSON.parse(readFileSync(claudeHeadersFile(), "utf8")),
+          { Authorization: `Bearer ${await kdbMcpServer.getToken()}` },
+        );
+      } finally {
+        rmSync(TEST_STORAGE, { recursive: true, force: true });
+      }
     });
   });
 
@@ -300,11 +371,214 @@ describe("MCP commands", () => {
       const copied = await vscode.env.clipboard.readText();
       assert.ok(
         copied.startsWith(
-          "claude mcp remove --scope user kdb-vscode; claude mcp add --scope user --transport http kdb-vscode ",
+          "claude mcp remove --scope user kdb-vscode; claude mcp add-json --scope user kdb-vscode '",
         ),
       );
-      assert.ok(copied.includes("http://127.0.0.1:7500/mcp"));
-      assert.ok(copied.includes("Bearer secret-token"));
+      // Nothing secret goes on the clipboard or into the shell history: the
+      // entry reads the token from a file
+      assert.ok(!copied.includes("secret-token"));
+      assert.deepStrictEqual(entryIn(copied), {
+        type: "http",
+        url: "http://127.0.0.1:7500/mcp",
+        headersHelper: claudeHeadersHelper(),
+      });
+      assert.deepStrictEqual(
+        JSON.parse(readFileSync(claudeHeadersFile(), "utf8")),
+        { Authorization: "Bearer secret-token" },
+      );
+      // Either notice says the existing entry is replaced first, and where
+      // the token is kept
+      assert.ok(
+        shownIn(
+          notify,
+          "This replaces the 'kdb-vscode' entry already in your Claude Code user configuration (~/.claude.json).",
+        ),
+      );
+      assert.ok(shownIn(notify, "Your MCP token is saved in a file"));
+    });
+  });
+
+  // A stand-in claude on PATH records each call's arguments, which any user on
+  // the host can read, and fails add-json when told to. The script is POSIX
+  // sh, so not on Windows.
+  describe("Add to Claude Code", () => {
+    let dir: string;
+    let path: string | undefined;
+
+    // Each call's arguments, one array per call
+    const calls = (): string[][] =>
+      existsSync(join(dir, "args.log"))
+        ? readFileSync(join(dir, "args.log"), "utf8")
+            .split("---\n")
+            .filter(Boolean)
+            .map((call) => call.replace(/\n$/, "").split("\n"))
+        : [];
+    const shown = (text: string) => shownIn(notify, text);
+
+    beforeEach(function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      rmSync(TEST_STORAGE, { recursive: true, force: true });
+      dir = mkdtempSync(join(tmpdir(), "kdb-claude-"));
+      writeFileSync(
+        join(dir, "claude"),
+        [
+          "#!/bin/sh",
+          // The test's PATH holds only this folder
+          "PATH=/usr/bin:/bin",
+          'd=$(dirname "$0")',
+          'printf \'%s\\n\' "$@" >> "$d/args.log"',
+          'echo --- >> "$d/args.log"',
+          'if [ "$2" = "add-json" ] && [ -f "$d/fail" ]; then',
+          '  echo "Error: simulated add-json failure" >&2',
+          "  exit 1",
+          "fi",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(join(dir, "claude"), 0o755);
+      // On top of the empty PATH every test gets
+      path = process.env.PATH;
+      process.env.PATH = dir;
+      sinon.stub(kdbMcpServer, "running").get(() => true);
+      sinon.stub(kdbMcpServer, "currentPort").get(() => 7500);
+      sinon.stub(kdbMcpServer, "getToken").resolves("secret-token");
+      sinon
+        .stub(vscode.window, "showQuickPick")
+        .callsFake(async (items: any) =>
+          (await items).find((item: any) => item.label === "Claude Code"),
+        );
+    });
+
+    afterEach(() => {
+      if (dir) {
+        process.env.PATH = path;
+        rmSync(dir, { recursive: true, force: true });
+      }
+      rmSync(TEST_STORAGE, { recursive: true, force: true });
+    });
+
+    it("passes an entry with no token, saves the token file, and replaces the old entry", async () => {
+      (agentConfigs.agentsWithEntry as sinon.SinonStub).resolves(
+        new Set(["claude"]),
+      );
+      notify.onFirstCall().resolves("Add to Claude Code");
+
+      await generateMcpConfig();
+
+      const [remove, add] = calls();
+      assert.deepStrictEqual(remove, [
+        "mcp",
+        "remove",
+        "--scope",
+        "user",
+        "kdb-vscode",
+      ]);
+      assert.deepStrictEqual(add.slice(0, 5), [
+        "mcp",
+        "add-json",
+        "--scope",
+        "user",
+        "kdb-vscode",
+      ]);
+      assert.deepStrictEqual(JSON.parse(add[5]), {
+        type: "http",
+        url: "http://127.0.0.1:7500/mcp",
+        headersHelper: claudeHeadersHelper(),
+      });
+      assert.ok(
+        calls().every((call) => !call.join(" ").includes("secret-token")),
+      );
+      assert.deepStrictEqual(
+        JSON.parse(readFileSync(claudeHeadersFile(), "utf8")),
+        { Authorization: "Bearer secret-token" },
+      );
+      assert.ok(shown("replacing the kdb entry it already had"));
+    });
+
+    it("says the old entry was removed when adding fails", async () => {
+      (agentConfigs.agentsWithEntry as sinon.SinonStub).resolves(
+        new Set(["claude"]),
+      );
+      writeFileSync(join(dir, "fail"), "");
+      notify.onFirstCall().resolves("Add to Claude Code");
+
+      await generateMcpConfig();
+
+      assert.ok(shown("simulated add-json failure"));
+      assert.ok(
+        shown(
+          "The existing 'kdb-vscode' entry was removed, so Claude Code has no kdb MCP server until the server is added again.",
+        ),
+      );
+      assert.ok(shown("Copy the command to run it in a terminal instead."));
+      assert.ok(!shown("up to date"));
+    });
+
+    it("says nothing was removed when adding fails with no old entry", async () => {
+      writeFileSync(join(dir, "fail"), "");
+      notify.onFirstCall().resolves("Add to Claude Code");
+
+      await generateMcpConfig();
+
+      assert.ok(calls().every((call) => call[1] !== "remove"));
+      assert.ok(shown("simulated add-json failure"));
+      assert.ok(!shown("was removed"));
+    });
+
+    it("runs nothing, so the old entry stays, when the token file can't be saved", async () => {
+      (agentConfigs.agentsWithEntry as sinon.SinonStub).resolves(
+        new Set(["claude"]),
+      );
+      sinon
+        .stub(claudeHeaders, "writeClaudeHeaders")
+        .rejects(new Error("disk full"));
+      notify.onFirstCall().resolves("Add to Claude Code");
+
+      await generateMcpConfig();
+
+      assert.deepStrictEqual(calls(), []);
+      assert.ok(shown("Couldn't save the MCP token file Claude Code reads"));
+    });
+
+    it("copies the command when Copy is picked after a failure", async () => {
+      writeFileSync(join(dir, "fail"), "");
+      await vscode.env.clipboard.writeText("");
+      notify.onFirstCall().resolves("Add to Claude Code");
+      notify.onSecondCall().resolves("Copy");
+
+      await generateMcpConfig();
+
+      const copied = await vscode.env.clipboard.readText();
+      assert.ok(
+        copied.startsWith("claude mcp add-json --scope user kdb-vscode '"),
+      );
+      assert.deepStrictEqual(entryIn(copied), {
+        type: "http",
+        url: "http://127.0.0.1:7500/mcp",
+        headersHelper: claudeHeadersHelper(),
+      });
+    });
+
+    it("offers only Copy when no claude is found", async () => {
+      rmSync(join(dir, "claude"));
+      const pick = vscode.window.showQuickPick as sinon.SinonStub;
+
+      await generateMcpConfig();
+
+      const items = await pick.firstCall.args[0];
+      const item = items.find((entry: any) => entry.label === "Claude Code");
+      assert.match(item.description, /copies a command to run in a terminal/);
+      assert.ok(
+        shown(
+          "Copy a command that adds the kdb MCP server to Claude Code for all projects",
+        ),
+      );
+      assert.ok(shown("Your MCP token is saved in a file"));
+      assert.ok(!shown("Add the kdb MCP server to Claude Code"));
+      // Nothing is written until Copy is picked
+      assert.ok(!existsSync(claudeHeadersFile()));
     });
   });
 });

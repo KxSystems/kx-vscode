@@ -136,10 +136,11 @@ keeps its access; changing its host or port, or removing it, clears access.
   shows the config in a notification, and its **Copy** button puts the token on
   the clipboard, where clipboard history tools can keep it: Windows clipboard
   history (Win+V) keeps it, and syncs it to your other devices if clipboard sync
-  is on. Clear the clipboard history after pasting, or turn it off. A
-  `claude mcp add` command you run yourself is also saved in your shell history;
-  **Add to Claude Code** avoids both. If the token may have leaked, run **KX:
-  Regenerate MCP token**.
+  is on. Clear the clipboard history after pasting, or turn it off. Claude
+  Code's setup has no token in it, so nothing secret goes on the clipboard, on
+  a command line or into your shell history (see [Claude Code](#claude-code)).
+  If the token may
+  have leaked, run **KX: Regenerate MCP token**.
 
 ### One window at a time
 
@@ -214,19 +215,47 @@ and pick **Claude Code**, then:
 
 - **Add to Claude Code** adds the server for you, for every project and window,
   like other MCP servers you've added for yourself. It runs
-  `claude mcp add --scope user` itself, with the `claude` on your PATH or, when
-  there's none, the copy the Claude Code extension bundles (the extension
-  doesn't put `claude` on PATH). The token never goes on the clipboard. Then
-  start a new conversation, or run `/mcp`.
-- **Copy** copies the `claude mcp add --scope user` command instead, to run in a
-  terminal where `claude` is installed. It's the only choice when no `claude`
-  can be found, and is offered again if adding fails.
+  `claude mcp add-json --scope user` itself, with the copy of `claude` the
+  Claude Code extension bundles or, when that extension isn't installed, the
+  `claude` on your PATH. Then start a new conversation, or run `/mcp`.
+- **Copy** copies a `claude mcp add-json --scope user` command instead, to paste
+  and run in a terminal where `claude` is installed: bash, zsh or PowerShell
+  7.3 or later, not `cmd.exe` or Windows PowerShell 5.1, which drop the quotes
+  inside the entry. Copy is the only choice when no `claude` can be found, and
+  is offered again if adding fails.
 
-The server and token are saved in `~/.claude.json` in your home directory, never
-in the project folder, so the token can't be committed by mistake. After **KX:
-Regenerate MCP token**, set it up again. When Claude Code already has a
-`kdb-vscode` entry, or one for the port, it's removed first, as `claude mcp add`
-won't replace an entry with the same name.
+Both replace the `kdb-vscode` entry already in your Claude Code user
+configuration (`~/.claude.json`), or one set up for the same port, and both
+say so before you choose. When Claude Code already has such an entry, it's
+removed first, as `claude mcp add-json` won't replace an entry with the same
+name. If adding fails, the notification gives the reason Claude Code reported;
+any existing entry has already been removed by then, so Claude Code has no kdb
+MCP server until it is added. To check what Claude Code has, run
+`claude mcp get kdb-vscode` or `claude mcp list`.
+
+The entry doesn't hold your token. The extension saves the token in a file only
+you can read, `mcp-headers.json` in VS Code's storage for the kdb extension,
+and the entry's `headersHelper` command prints that file each time Claude Code
+connects. So the token is never passed to `claude`, where other users on a
+shared host could read it from the process list, and isn't kept in
+`~/.claude.json`. The file is in your home directory, never in a project
+folder. These are the default locations; VS Code Insiders, portable mode,
+`--user-data-dir`, and Snap or Flatpak installs keep VS Code's storage
+elsewhere, and the extension uses wherever VS Code's is:
+
+| VS Code | `mcp-headers.json` is in |
+| --- | --- |
+| Linux | `~/.config/Code/User/globalStorage/kx.kdb/` |
+| macOS | `~/Library/Application Support/Code/User/globalStorage/kx.kdb/` |
+| Windows | `%APPDATA%\Code\User\globalStorage\kx.kdb\` |
+| Remote-SSH or WSL window | `~/.vscode-server/data/User/globalStorage/kx.kdb/` on the remote side |
+
+After **KX: Regenerate MCP token**, the extension rewrites the file, and Claude
+Code uses the new token from its next connection, with nothing to set up
+again. If the file is removed, for example by reinstalling the extension or
+clearing VS Code's storage, the extension makes it again the next time the
+server starts, as long as Claude Code's `kdb-vscode` entry still reads it. Any version of Claude Code that supports `headersHelper` works, so it
+needn't be updated first.
 
 ### Claude Desktop
 
