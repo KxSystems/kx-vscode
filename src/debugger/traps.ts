@@ -204,7 +204,7 @@ export class Traps {
     name: string,
   ): Promise<QLambdaTarget | undefined> {
     const res = await this.ctx.evaluate(
-      `100h~type ${dbgCall("nested", { name, descentPath: [] })}`,
+      `.dbg.trappable ${dbgCall("nested", { name, descentPath: [] })}`,
     );
     if (res.errored || res.output.trim() !== "1b") return undefined;
 

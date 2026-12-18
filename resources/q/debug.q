@@ -45,11 +45,15 @@
      $[count paths; first paths iasc count each paths; ""]]];
   .dbg.out res };
 
+.dbg.trappable:{[f] $[100h=type f; 0<count first value f; 0b] };
+
 .dbg.bs:{[nm;path]
   f:.dbg.nested[nm;path];
-  if[not 0xff = first (value f) 0; .Q.bs[f; 0]] };
+  if[(.dbg.trappable f) and not 0xff = first (value f) 0; .Q.bs[f; 0]] };
 
-.dbg.bu:{[nm;path] .Q.bu[.dbg.nested[nm;path]; 0] };
+.dbg.bu:{[nm;path]
+  f:.dbg.nested[nm;path];
+  if[.dbg.trappable f; .Q.bu[f; 0]] };
 
 .dbg.trapped:{[nm;path]
   f:.dbg.lookup[nm;path];
