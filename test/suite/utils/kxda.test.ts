@@ -91,10 +91,15 @@ describe("kxda", () => {
       assert.ok(KXDA_LOADER.includes('if[has[] and mode<2; :state "found"];'));
     });
 
-    it("calls a loaded copy stale only when it has another kx-vscode stamp", () => {
+    it("calls a loaded copy stale only when another kx-vscode stamp is no newer", () => {
       assert.ok(
         KXDA_LOADER.includes(
-          '$[10h<>type s; how; (s like "kx-vscode *") and not s~stamp; "stale"; how]',
+          'older:{[a;b] v:{3#("J"$"." vs first "-" vs x),0 0 0}; a:v a; b:v b; i:first where a<>b; $[null i; 0b; a[i]<b[i]]};',
+        ),
+      );
+      assert.ok(
+        KXDA_LOADER.includes(
+          '$[10h<>type s; how; not s like "kx-vscode *"; how; s~stamp; how; older[(" " vs stamp)1; (" " vs s)1]; how; "stale"]',
         ),
       );
     });
