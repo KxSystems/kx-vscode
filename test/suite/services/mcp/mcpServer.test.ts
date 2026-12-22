@@ -518,6 +518,29 @@ describe("kdb MCP server", () => {
       }
     });
 
+    it("still tells VS Code it is running when the picked port can't be saved", async () => {
+      const other = await serveHttp(
+        (_req, res) => res.writeHead(404).end(),
+        port,
+      );
+      const next = await freePort();
+      sinon.stub(mcpPorts, "askForAnotherPort").resolves(next);
+      save.rejects(new Error("settings.json has unsaved changes"));
+      const listener = sinon.stub();
+      const subscription = kdbMcpServer.onDidChange(listener);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), true);
+
+        assert.strictEqual(kdbMcpServer.currentPort, next);
+        assert.ok(listener.called, "Copilot was not told the server runs");
+        assert.ok(said(/kdb\.mcp\.port couldn't be saved/));
+      } finally {
+        subscription.dispose();
+        await other.close();
+      }
+    });
+
     it("stays off when the user picks Don't start", async () => {
       const other = await serveHttp(
         (_req, res) => res.writeHead(404).end(),

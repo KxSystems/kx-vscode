@@ -381,9 +381,18 @@ class KdbMcpServer implements Disposable {
 
     this.port = port;
     // Every window then uses the port picked, and agent configs keep working
-    // next session
+    // next session. The server is listening by now, so a failed save (say,
+    // settings.json has unsaved changes) mustn't stop VS Code hearing of it.
     if (port !== configured) {
-      await saveConfiguredPort(port);
+      try {
+        await saveConfiguredPort(port);
+      } catch (error) {
+        notify(
+          `The kdb MCP server is running on port ${port}, but kdb.mcp.port couldn't be saved, so next session it starts on port ${configured} again. Set kdb.mcp.port to ${port} to keep agent configs made now working.`,
+          MessageKind.WARNING,
+          { logger, params: error },
+        );
+      }
     }
     const known = isKnownPort(port);
     if (announce || !this.toldRunning) {
