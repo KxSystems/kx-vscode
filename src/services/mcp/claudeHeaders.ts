@@ -29,12 +29,16 @@ export function claudeHeadersFile(): string {
   return join(ext.context.globalStorageUri.fsPath, "mcp-headers.json");
 }
 
-// The headersHelper command. Claude Code runs it in a shell, so every
-// character but letters, digits and / . _ - : is backslash-escaped; on
-// Windows the path takes / so the backslashes aren't read as escapes.
+// The headersHelper command. Claude Code runs it in a shell: on Windows that
+// is cmd.exe, which has no cat, so the file is printed with type and its path
+// double-quoted, which also works in PowerShell, where type is Get-Content.
+// Elsewhere every character but letters, digits and / . _ - : is
+// backslash-escaped.
 export function claudeHeadersHelper(file = claudeHeadersFile()): string {
-  const path = process.platform === "win32" ? file.replace(/\\/g, "/") : file;
-  return `cat ${path.replace(/[^\w/.:-]/g, (char) => `\\${char}`)}`;
+  if (process.platform === "win32") {
+    return `type "${file.replace(/\//g, "\\")}"`;
+  }
+  return `cat ${file.replace(/[^\w/.:-]/g, (char) => `\\${char}`)}`;
 }
 
 // Written to a new file that then replaces the old one, so Claude Code never

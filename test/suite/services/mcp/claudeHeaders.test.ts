@@ -12,7 +12,7 @@
  */
 
 import * as assert from "assert";
-import { execFileSync } from "child_process";
+import { execSync } from "child_process";
 import {
   existsSync,
   mkdirSync,
@@ -153,12 +153,10 @@ describe("the token file Claude Code reads", () => {
     assert.notStrictEqual(await kdbMcpServer.getToken(), "old-token");
   });
 
-  // Claude Code runs the helper in a shell, so a path with a space must still
-  // print the file
-  it("prints the file from a shell, even with a space in its path", function () {
-    if (process.platform === "win32") {
-      this.skip();
-    }
+  // Claude Code runs the helper in Node's default shell (shell: true), cmd.exe
+  // on Windows and /bin/sh elsewhere, as execSync does, so a path with a space
+  // must still print the file in either
+  it("prints the file from a shell, even with a space in its path", () => {
     const dir = mkdtempSync(join(tmpdir(), "kdb headers "));
     try {
       mkdirSync(join(dir, "Application Support"));
@@ -166,11 +164,9 @@ describe("the token file Claude Code reads", () => {
       writeFileSync(file, '{"Authorization":"Bearer x"}');
 
       const helper = claudeHeadersHelper(file);
-      const printed = execFileSync("/bin/sh", ["-c", helper], {
-        encoding: "utf8",
-      });
+      const printed = execSync(helper, { encoding: "utf8" });
 
-      assert.match(helper, /^cat /);
+      assert.match(helper, process.platform === "win32" ? /^type "/ : /^cat /);
       assert.strictEqual(printed, '{"Authorization":"Bearer x"}');
     } finally {
       rmSync(dir, { recursive: true, force: true });
