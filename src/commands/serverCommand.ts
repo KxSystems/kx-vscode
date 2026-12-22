@@ -55,6 +55,7 @@ import {
   MetaObjectPayloadNode,
 } from "../services/kdbTreeProvider";
 import { updateMcpAccessOnEdit } from "../services/mcp/mcpAccess";
+import { stopMcpServerIfUnused } from "../services/mcp/mcpServer";
 import { MetaContentProvider } from "../services/metaContentProvider";
 import { inputVariable } from "../services/notebookProviders";
 import { handleLabelsConnMap, removeConnFromLabels } from "../utils/connLabel";
@@ -603,6 +604,7 @@ export async function editKdbConnection(
           oldServer.serverName === kdbData.serverName &&
             String(oldServer.serverPort) === String(kdbData.serverPort),
         );
+        await stopMcpServerIfUnused();
         const newServers = getServers();
         if (newServers != undefined) {
           ext.latestLblsChanged.length = 0;

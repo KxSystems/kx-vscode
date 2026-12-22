@@ -15,6 +15,7 @@ import * as assert from "assert";
 import * as sinon from "sinon";
 import * as vscode from "vscode";
 
+import { fakeContext } from "./mcp/fakeContext";
 import { InsightsConnection } from "../../../src/classes/insightsConnection";
 import { LocalConnection } from "../../../src/classes/localConnection";
 import { ext } from "../../../src/extensionVariables";
@@ -26,7 +27,11 @@ import {
   KdbNode,
   KdbTreeProvider,
 } from "../../../src/services/kdbTreeProvider";
+import * as mcpAccess from "../../../src/services/mcp/mcpAccess";
+import { kdbMcpServer } from "../../../src/services/mcp/mcpServer";
+import * as coreUtils from "../../../src/utils/core";
 import * as loggers from "../../../src/utils/loggers";
+import * as notifications from "../../../src/utils/notifications";
 import AuthSettings from "../../../src/utils/secretStorage";
 import { getMetaResponse } from "../../fixtures/api/getMeta";
 
@@ -1024,6 +1029,47 @@ describe("ConnectionManagementService", () => {
       kdbAuthMapStub.value([authData]);
       connectionManagerService.exportConnection(undefined, true);
       assert.strictEqual(ext.kdbAuthMap.length, 0);
+    });
+  });
+
+  describe("removeConnection MCP server", () => {
+    let stopStub: sinon.SinonStub;
+    let previousContext: vscode.ExtensionContext;
+    let previousProvider: KdbTreeProvider;
+
+    beforeEach(async () => {
+      previousContext = ext.context;
+      previousProvider = ext.serverProvider;
+      ext.context = fakeContext();
+      ext.serverProvider = { refresh: sinon.stub() } as any;
+      sinon.stub(connectionManagerService, "isConnected").returns(false);
+      sinon.stub(coreUtils, "getServers").returns({ testServer: {} as any });
+      sinon.stub(coreUtils, "getKeyForServerName").returns("testServer");
+      sinon.stub(coreUtils, "updateServers").resolves();
+      sinon.stub(notifications, "notify");
+      stopStub = sinon.stub(kdbMcpServer, "stop").resolves();
+      await mcpAccess.setMcpAccess(kdbNode.label, true);
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      ext.context = previousContext;
+      ext.serverProvider = previousProvider;
+    });
+
+    it("stops the server when the last allowed connection is deleted", async () => {
+      await connectionManagerService.removeConnection(kdbNode);
+
+      assert.deepStrictEqual(mcpAccess.getMcpAllowedLabels(), []);
+      sinon.assert.calledOnce(stopStub);
+    });
+
+    it("keeps the server when another connection is still allowed", async () => {
+      await mcpAccess.setMcpAccess("other [otherhost:5001]", true);
+
+      await connectionManagerService.removeConnection(kdbNode);
+
+      sinon.assert.notCalled(stopStub);
     });
   });
 });

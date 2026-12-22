@@ -247,6 +247,7 @@ export class ConnectionManagementService {
     }
     // A deleted connection loses its MCP access, even if re-added later
     await setMcpAccess(connNode.label, false);
+    await stopMcpServerIfUnused();
     let kind = ".kdb";
     if (connNode instanceof InsightsNode) {
       const insights = getInsights();
