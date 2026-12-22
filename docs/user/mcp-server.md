@@ -222,12 +222,13 @@ and pick **Claude Code**, then:
   like other MCP servers you've added for yourself. It runs
   `claude mcp add-json --scope user` itself, with the copy of `claude` the
   Claude Code extension bundles or, when that extension isn't installed, the
-  `claude` on your PATH. Then start a new conversation, or run `/mcp`.
+  `claude` on your PATH, including one installed with npm on Windows. Then
+  start a new conversation, or run `/mcp`.
 - **Copy** copies a `claude mcp add-json --scope user` command instead, to paste
-  and run in a terminal where `claude` is installed: bash, zsh or PowerShell
-  7.3 or later, not `cmd.exe` or Windows PowerShell 5.1, which drop the quotes
-  inside the entry. Copy is the only choice when no `claude` can be found, and
-  is offered again if adding fails.
+  and run in a terminal where `claude` is installed. On Windows the command is
+  for PowerShell, any version, not `cmd.exe`; elsewhere it's for bash, zsh or
+  another POSIX shell. Copy is the only choice when no `claude` can be found,
+  and is offered again if adding fails.
 
 Both replace the `kdb-vscode` entry already in your Claude Code user
 configuration (`~/.claude.json`), or one set up for the same port, and both

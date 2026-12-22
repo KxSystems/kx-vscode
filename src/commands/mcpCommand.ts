@@ -236,12 +236,12 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   // Only plain names go into the command, so nothing read from a config file
   // reaches the shell unchecked; any other is left for the user to remove
   const [removable, unremovable] = partition(namesFor("claude"), isPlainName);
-  // ; rather than && so it runs in PowerShell as well as POSIX shells. The
-  // entry is single-quoted, with any ' in it closed and escaped.
-  const claudeCommand = [
+  // Where the copied command runs: on Windows it's for PowerShell alone
+  const terminal = process.platform === "win32" ? "PowerShell" : "a terminal";
+  const claudeCommand = claudeShellCommand([
     ...removable.map((old) => `claude mcp remove --scope user ${old}`),
-    `claude mcp add-json --scope user ${name} '${claudeEntry.replace(/'/g, "'\\''")}'`,
-  ].join("; ");
+    `claude mcp add-json --scope user ${name} ${shellQuote(claudeEntry)}`,
+  ]);
   // Said before either choice, as both remove the entry first
   const claudeReplaces =
     removable.length > 0
@@ -305,7 +305,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   const choices = [
     {
       label: "Claude Code",
-      description: `CLI or VS Code extension · ${claude ? "adds the server for you" : "copies a command to run in a terminal"}${status("claude")}`,
+      description: `CLI or VS Code extension · ${claude ? "adds the server for you" : `copies a command to run in ${terminal}`}${status("claude")}`,
       agent: "claude" as const,
     },
     {
@@ -340,7 +340,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   const configs = {
     claude: {
       text: claudeCommand,
-      steps: `Copy a command that adds the kdb MCP server to Claude Code for all projects, and run it in a terminal where claude is installed.${claudeReplaces} ${claudeTokenNote} Then restart Claude Code or run /mcp.${claudeLeft}`,
+      steps: `Copy a command that adds the kdb MCP server to Claude Code for all projects, and run it in ${terminal} where claude is installed.${claudeReplaces} ${claudeTokenNote} Then restart Claude Code or run /mcp.${claudeLeft}`,
       copied: "Copied the claude mcp add-json command",
     },
     desktop: {
@@ -394,7 +394,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
   if (agent.agent === "claude" && claude) {
     const add = "Add to Claude Code";
     const action = await notify(
-      `Add the kdb MCP server to Claude Code for all projects? This works for the CLI and the VS Code extension.${claudeReplaces} ${claudeTokenNote} Alternatively, copy a command to run in a terminal where claude is installed.`,
+      `Add the kdb MCP server to Claude Code for all projects? This works for the CLI and the VS Code extension.${claudeReplaces} ${claudeTokenNote} Alternatively, copy a command to run in ${terminal} where claude is installed.`,
       MessageKind.INFO,
       {},
       add,
@@ -429,7 +429,7 @@ async function copyMcpConfig(port: number, token: string): Promise<void> {
         ? ` The existing ${removable.map((old) => `'${old}'`).join(" and ")} ${removable.length > 1 ? "entries were" : "entry was"} removed, so Claude Code has no kdb MCP server until the server is added again.`
         : "";
     const retry = await notify(
-      `Couldn't add the kdb MCP server to Claude Code: ${reason}.${removed} Copy the command to run it in a terminal instead.`,
+      `Couldn't add the kdb MCP server to Claude Code: ${reason}.${removed} Copy the command to run it in ${terminal} instead.`,
       MessageKind.ERROR,
       { logger },
       copy,
@@ -488,9 +488,11 @@ function findClaude(): string | undefined {
       return path;
     }
   }
-  // Only a native binary: claude.cmd can't be run without a shell. Under WSL,
-  // Windows folders on PATH are skipped, as their claude would set up the
-  // Windows side rather than this one.
+  // Only a native binary: claude.cmd can't be run without a shell. npm on
+  // Windows puts a claude.cmd on PATH that runs the package's claude.exe, so
+  // that is looked for beside it. Under WSL, Windows folders on PATH are
+  // skipped, as their claude would set up the Windows side rather than this
+  // one.
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir || (process.platform === "linux" && dir.startsWith("/mnt/"))) {
       continue;
@@ -499,8 +501,53 @@ function findClaude(): string | undefined {
     if (isFile(path)) {
       return path;
     }
+    if (process.platform === "win32" && isFile(join(dir, "claude.cmd"))) {
+      const npm = join(
+        dir,
+        "node_modules",
+        "@anthropic-ai",
+        "claude-code",
+        "bin",
+        exe,
+      );
+      if (isFile(npm)) {
+        return npm;
+      }
+    }
   }
   return undefined;
+}
+
+// The copied Claude Code command: for PowerShell on Windows, its terminal by
+// default, and for POSIX shells elsewhere. ; rather than && so it runs in
+// both, and the add still runs when the remove finds no entry. PowerShell
+// passes arguments to programs one way before 7.3 and another after, so the
+// command sets the older, Legacy, way for itself alone, in a script block, and
+// shellQuote quotes for that.
+function claudeShellCommand(commands: string[]): string {
+  return process.platform === "win32"
+    ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${commands.join("; ")} }`
+    : commands.join("; ");
+}
+
+// One argument for claudeShellCommand. POSIX: single-quoted, with any ' in it
+// closed and escaped. PowerShell, Legacy way: an argument reaches the program
+// as it is, so its " would be read as quoting by the program's own parsing of
+// its command line, and its whitespace would split it. Each " goes as \", with
+// any \ before it doubled, and JSON whitespace, only ever inside a string, as
+// its \u escape, so there's none for PowerShell to put quotes around. Inside
+// PowerShell's single quotes only ' is special, written ''.
+function shellQuote(json: string): string {
+  if (process.platform !== "win32") {
+    return `'${json.replace(/'/g, "'\\''")}'`;
+  }
+  const arg = json
+    .replace(
+      /\s/g,
+      (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    )
+    .replace(/(\\*)"/g, '$1$1\\"');
+  return `'${arg.replace(/'/g, "''")}'`;
 }
 
 function isFile(path: string): boolean {

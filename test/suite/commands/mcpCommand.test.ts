@@ -45,10 +45,16 @@ import * as notifications from "../../../src/utils/notifications";
 import { fakeContext, TEST_STORAGE } from "../services/mcp/fakeContext";
 import { kdbNode, LOCAL_NODE_LABEL } from "../services/mcp/mcpTestHelpers";
 
-// The JSON entry the copied Claude Code command passes to claude
+// The JSON entry the copied Claude Code command passes to claude: the last
+// single-quoted argument, undone as PowerShell (Legacy) and the program's own
+// command line parsing would on Windows, or as a POSIX shell would elsewhere
 function entryIn(command: string): unknown {
+  const end = command.lastIndexOf("'");
+  const quoted = command.slice(command.lastIndexOf(" '", end - 1) + 2, end);
   return JSON.parse(
-    command.slice(command.indexOf("'") + 1, command.lastIndexOf("'")),
+    process.platform === "win32"
+      ? quoted.replace(/''/g, "'").replace(/(\\*)\1\\"/g, '$1"')
+      : quoted.replace(/'\\''/g, "'"),
   );
 }
 
@@ -369,9 +375,13 @@ describe("MCP commands", () => {
       await generateMcpConfig();
 
       const copied = await vscode.env.clipboard.readText();
+      const commands =
+        "claude mcp remove --scope user kdb-vscode; claude mcp add-json --scope user kdb-vscode '";
       assert.ok(
         copied.startsWith(
-          "claude mcp remove --scope user kdb-vscode; claude mcp add-json --scope user kdb-vscode '",
+          process.platform === "win32"
+            ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${commands}`
+            : commands,
         ),
       );
       // Nothing secret goes on the clipboard or into the shell history: the
