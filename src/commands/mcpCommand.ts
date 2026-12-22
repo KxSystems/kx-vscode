@@ -26,7 +26,6 @@ import {
   MCP_SERVER_NAME,
 } from "../services/mcp/agentConfigs";
 import {
-  claudeHeadersFile,
   claudeHeadersHelper,
   writeClaudeHeaders,
 } from "../services/mcp/claudeHeaders";
@@ -51,7 +50,9 @@ const logger = "mcpCommand";
 // The old token stops working at once, in every window, so configs made with it
 // are refused until they're generated again
 export async function regenerateMcpToken(): Promise<void> {
-  await kdbMcpServer.regenerateToken();
+  // Whether the server wrote the new token to the file Claude Code reads,
+  // which it does only for an entry on a port one of the user's windows serves
+  const claudeUpdated = await kdbMcpServer.regenerateToken();
   // Only the window serving the server knows its port is in use, so only it
   // can say which agents now have an old token
   const port = kdbMcpServer.running ? kdbMcpServer.currentPort : undefined;
@@ -60,8 +61,7 @@ export async function regenerateMcpToken(): Promise<void> {
     port === undefined
       ? []
       : await findAgentConfigs(port, await kdbMcpServer.getToken());
-  // The server has rewritten the file Claude Code reads, if it was set up
-  const claudeKeeps = existsSync(claudeHeadersFile())
+  const claudeKeeps = claudeUpdated
     ? " Claude Code reads the new token by itself."
     : "";
   const generate =

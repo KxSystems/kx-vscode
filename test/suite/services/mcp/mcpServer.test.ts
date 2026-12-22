@@ -92,6 +92,29 @@ describe("kdb MCP server", () => {
       assert.ok(!reply.body.includes("file:"));
     });
 
+    it("proves itself on /health with the window key, not the token", async () => {
+      const challenge = "ab".repeat(32);
+      const reply = await httpRequest(
+        port,
+        "GET",
+        `/health?challenge=${challenge}`,
+      );
+      const body = JSON.parse(reply.body);
+      const key = await kdbMcpServer.getWindowKey();
+      const token = await kdbMcpServer.getToken();
+
+      assert.strictEqual(
+        body.proof,
+        mcpPorts.healthProof(key, port, challenge),
+      );
+      assert.notStrictEqual(
+        body.proof,
+        mcpPorts.healthProof(token, port, challenge),
+      );
+      assert.ok(!reply.body.includes(key));
+      assert.ok(!reply.body.includes(token));
+    });
+
     it("refuses /mcp without a token", async () => {
       const reply = await httpRequest(port, "GET", "/mcp");
 
@@ -227,6 +250,42 @@ describe("kdb MCP server", () => {
       await kdbMcpServer.reloadToken();
 
       assert.strictEqual(await kdbMcpServer.getToken(), "from-another-window");
+    });
+
+    it("keeps a window key apart from the token, in secret storage", async () => {
+      // The server outlives each test's secret storage, so drop the key it
+      // holds from an earlier one and make a new one here
+      await kdbMcpServer.reloadWindowKey();
+      const key = await kdbMcpServer.getWindowKey();
+
+      assert.notStrictEqual(key, await kdbMcpServer.getToken());
+      assert.strictEqual(
+        await ext.context.secrets.get("kdb.mcp.windowKey"),
+        key,
+      );
+    });
+
+    it("keeps the window key when the token is regenerated", async () => {
+      const key = await kdbMcpServer.getWindowKey();
+
+      await kdbMcpServer.regenerateToken();
+
+      assert.strictEqual(await kdbMcpServer.getWindowKey(), key);
+    });
+
+    it("picks up a window key another window stored", async () => {
+      await kdbMcpServer.getWindowKey();
+      await ext.context.secrets.store(
+        "kdb.mcp.windowKey",
+        "from-another-window",
+      );
+
+      await kdbMcpServer.reloadWindowKey();
+
+      assert.strictEqual(
+        await kdbMcpServer.getWindowKey(),
+        "from-another-window",
+      );
     });
   });
 
@@ -365,7 +424,7 @@ describe("kdb MCP server", () => {
     });
 
     it("stays off and says multiple windows aren't supported when another window holds the port", async () => {
-      const token = await kdbMcpServer.getToken();
+      const key = await kdbMcpServer.getWindowKey();
       const other = await serveHttp((req, res) => {
         const challenge = new URL(req.url ?? "/", "http://x").searchParams.get(
           "challenge",
@@ -376,7 +435,7 @@ describe("kdb MCP server", () => {
             server: "kdb-mcp",
             workspace: "sales",
             pid: 1,
-            proof: mcpPorts.healthProof(token, port, challenge),
+            proof: mcpPorts.healthProof(key, port, challenge),
           }),
         );
       }, port);
@@ -397,7 +456,7 @@ describe("kdb MCP server", () => {
     // Another window serving on the port, which says whether it has an
     // allowed connection connected
     async function otherWindow(connected: boolean) {
-      const token = await kdbMcpServer.getToken();
+      const key = await kdbMcpServer.getWindowKey();
       return serveHttp((req, res) => {
         const challenge = new URL(req.url ?? "/", "http://x").searchParams.get(
           "challenge",
@@ -410,7 +469,7 @@ describe("kdb MCP server", () => {
             pid: 1,
             instance: "a".repeat(32),
             connected,
-            proof: mcpPorts.healthProof(token, port, challenge),
+            proof: mcpPorts.healthProof(key, port, challenge),
           }),
         );
       }, port);
@@ -554,6 +613,138 @@ describe("kdb MCP server", () => {
         assert.strictEqual(kdbMcpServer.running, false);
       } finally {
         await other.close();
+      }
+    });
+
+    // portOwner then finds the test's own listeners run by another OS user.
+    // Off Linux the owner is unknown whatever this does.
+    function asAnotherUser() {
+      const uid = process.getuid?.();
+      if (uid !== undefined) {
+        sinon.stub(process, "getuid").returns(uid + 1);
+      }
+    }
+
+    // A program that isn't a kdb MCP server, holding the port
+    function notMcp(on: number) {
+      return serveHttp((_req, res) => res.writeHead(404).end(), on);
+    }
+
+    it("replaces the token before offering another port when another user's program holds this one", async () => {
+      asAnotherUser();
+      const before = await kdbMcpServer.getToken();
+      const other = await notMcp(port);
+      const next = await freePort();
+      const ask = sinon.stub(mcpPorts, "askForAnotherPort").resolves(next);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), true);
+
+        const after = await kdbMcpServer.getToken();
+        assert.notStrictEqual(after, before);
+        assert.strictEqual(await ext.context.secrets.get(TOKEN_KEY), after);
+        assert.strictEqual(kdbMcpServer.currentPort, next);
+        assert.match(ask.firstCall.args[1], /token was replaced/);
+        if (process.platform === "linux") {
+          assert.match(ask.firstCall.args[1], /another user's program/);
+        }
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("replaces the token even when the user picks Don't start", async () => {
+      asAnotherUser();
+      const before = await kdbMcpServer.getToken();
+      const other = await notMcp(port);
+      sinon.stub(mcpPorts, "askForAnotherPort").resolves(undefined);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), false);
+
+        assert.notStrictEqual(await kdbMcpServer.getToken(), before);
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("keeps the token when the user's own program holds the port", async function () {
+      // Only Linux can tell the program is the user's own
+      if (process.platform !== "linux") {
+        this.skip();
+      }
+      const before = await kdbMcpServer.getToken();
+      const other = await notMcp(port);
+      const next = await freePort();
+      const ask = sinon.stub(mcpPorts, "askForAnotherPort").resolves(next);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), true);
+
+        assert.strictEqual(await kdbMcpServer.getToken(), before);
+        assert.strictEqual(
+          ask.firstCall.args[1],
+          "is in use by another program",
+        );
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("doesn't take a program that agents sent the token to for another window", async () => {
+      asAnotherUser();
+      const token = await kdbMcpServer.getToken();
+      // It answers the challenge with the token it was sent
+      const other = await serveHttp((req, res) => {
+        const challenge = new URL(req.url ?? "/", "http://x").searchParams.get(
+          "challenge",
+        )!;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            server: "kdb-mcp",
+            workspace: "sales",
+            pid: 1,
+            connected: true,
+            proof: mcpPorts.healthProof(token, port, challenge),
+          }),
+        );
+      }, port);
+      const next = await freePort();
+      const ask = sinon.stub(mcpPorts, "askForAnotherPort").resolves(next);
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), true);
+
+        assert.ok(!said(/already running in another VS Code window/));
+        assert.ok(ask.calledOnce);
+        assert.match(ask.firstCall.args[1], /claims to be the kdb MCP server/);
+        assert.notStrictEqual(await kdbMcpServer.getToken(), token);
+      } finally {
+        await other.close();
+      }
+    });
+
+    it("replaces the token once when the port picked is taken too", async () => {
+      asAnotherUser();
+      const first = await notMcp(port);
+      const taken = await freePort();
+      const second = await notMcp(taken);
+      const next = await freePort();
+      const ask = sinon.stub(mcpPorts, "askForAnotherPort");
+      ask.onFirstCall().resolves(taken);
+      ask.onSecondCall().resolves(next);
+      const regenerate = sinon.spy(kdbMcpServer, "regenerateToken");
+
+      try {
+        assert.strictEqual(await kdbMcpServer.start(true), true);
+
+        assert.strictEqual(kdbMcpServer.currentPort, next);
+        assert.ok(ask.calledTwice);
+        assert.ok(regenerate.calledOnce);
+      } finally {
+        await first.close();
+        await second.close();
       }
     });
 

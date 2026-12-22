@@ -81,16 +81,39 @@ async function tellOldToken(port: number): Promise<void> {
 }
 
 const TOKEN_KEY = "kdb.mcp.token";
+// Proves on /health that a server is one of the user's windows (see
+// healthProof). Unlike the token, no agent is given it, so a program agents
+// have sent their token to still can't pose as a window.
+const WINDOW_KEY = "kdb.mcp.windowKey";
 
-// Completes "Port N …" in the one notice that offers another port. A program
-// that claims to be the kdb MCP server may have been sent agents' tokens.
-function portTakenReason(probe: HealthProbe): string {
-  if (probe.kind !== "unproven") {
+// Whether what holds the port may have been sent agents' tokens. Agents set up
+// for the port send theirs to whatever listens there, whether or not it
+// answers /health as kdb-mcp, so anything but a proven kdb window may have it,
+// unless it runs as this OS user, who is trusted anyway.
+function mayHaveToken(probe: HealthProbe): boolean {
+  return (
+    probe.kind === "unproven" ||
+    (probe.kind === "other" && probe.owner !== "me")
+  );
+}
+
+// Completes "Port N …" in the one notice that offers another port. replaced:
+// the token was regenerated because the holder may have it.
+function portTakenReason(probe: HealthProbe, replaced: boolean): string {
+  const leaked = replaced
+    ? "The kdb MCP token was replaced, so generate their configs again"
+    : "Once the server is running, run 'KX: Regenerate MCP token' and generate their configs again";
+  if (probe.kind === "unproven") {
+    return probe.otherUser
+      ? `is held by another user's program that claims to be the kdb MCP server. Agents set up for this port send it their token and queries, so stop them. ${leaked}`
+      : `is held by a program that claims to be the kdb MCP server but can't prove it. If it's a VS Code window running an older kdb extension, reload that window. Otherwise agents set up for this port may have sent it their token. ${leaked}`;
+  }
+  if (!mayHaveToken(probe)) {
     return "is in use by another program";
   }
-  return probe.otherUser
-    ? "is held by another user's program that claims to be the kdb MCP server. Agents set up for this port send it their token and queries: stop them, and once the server is running run 'KX: Regenerate MCP token' and generate their configs again"
-    : "is held by a program that claims to be the kdb MCP server but can't prove it. If it's a VS Code window running an older kdb extension, reload that window. Otherwise it may be another user's program that agents set up for this port have sent their token to: once the server is running, run 'KX: Regenerate MCP token'";
+  return probe.kind === "other" && probe.owner === "other user"
+    ? `is held by another user's program. Agents set up for this port send it their token and queries, so stop them. ${leaked}`
+    : `is in use by another program. Agents set up for this port may have sent it their token. ${leaked}`;
 }
 
 // A window asking the serving window to stop so it can serve. SecretStorage is
@@ -142,6 +165,7 @@ class KdbMcpServer implements Disposable {
   private takingOver = false;
   private port?: number;
   private token?: string;
+  private windowKey?: string;
   private readonly changed = new EventEmitter<void>();
 
   // Fired on start, stop, port change and token change, for the provider
@@ -161,8 +185,9 @@ class KdbMcpServer implements Disposable {
       this.token = await ext.context.secrets.get(TOKEN_KEY);
     }
     if (!this.token) {
-      this.token = randomBytes(32).toString("base64url");
-      await ext.context.secrets.store(TOKEN_KEY, this.token);
+      const token = randomBytes(32).toString("base64url");
+      await ext.context.secrets.store(TOKEN_KEY, token);
+      this.token = token;
       await this.refreshHeaders();
     }
     return this.token;
@@ -170,13 +195,22 @@ class KdbMcpServer implements Disposable {
 
   // Claude Code reads the token from a file at each connect, so a new one
   // reaches it without setting it up again, and a file that has gone is made
-  // again (see syncClaudeHeaders)
-  private async refreshHeaders(): Promise<void> {
+  // again, but only for an entry on a port one of the user's windows serves:
+  // this one's, or one whose holder proves it is one of them (see
+  // syncClaudeHeaders). Not kdb.mcp.port: when saving a new port failed, it
+  // still names the port another program holds.
+  // Returns whether the file was written.
+  private async refreshHeaders(): Promise<boolean> {
     if (!this.token) {
-      return;
+      return false;
     }
     try {
-      await syncClaudeHeaders(this.token);
+      return await syncClaudeHeaders(
+        this.token,
+        async (port) =>
+          (this.running && port === this.port) ||
+          (await this.probe(port)).kind === "kdb",
+      );
     } catch (error) {
       notify(
         "Couldn't update the token file Claude Code reads",
@@ -186,21 +220,45 @@ class KdbMcpServer implements Disposable {
           params: error,
         },
       );
+      return false;
     }
   }
 
-  // Probes with the token as stored now, so a token another window has just
-  // replaced still proves that window is serving
-  private async probe(port: number) {
-    const token = (await ext.context.secrets.get(TOKEN_KEY)) ?? this.token;
-    return probeHealth(port, token ?? (await this.getToken()));
+  // The window key is shared by every window through SecretStorage. Two
+  // windows that make one at once each keep their own until the store's
+  // change event brings the one that was kept (see reloadWindowKey).
+  async getWindowKey(): Promise<string> {
+    if (!this.windowKey) {
+      this.windowKey = await ext.context.secrets.get(WINDOW_KEY);
+    }
+    if (!this.windowKey) {
+      this.windowKey = randomBytes(32).toString("base64url");
+      await ext.context.secrets.store(WINDOW_KEY, this.windowKey);
+    }
+    return this.windowKey;
   }
 
-  async regenerateToken(): Promise<void> {
-    this.token = randomBytes(32).toString("base64url");
-    await ext.context.secrets.store(TOKEN_KEY, this.token);
-    await this.refreshHeaders();
+  async reloadWindowKey(): Promise<void> {
+    this.windowKey = await ext.context.secrets.get(WINDOW_KEY);
+  }
+
+  // Probes with the window key as stored now, so a key another window has
+  // just stored still proves that window is serving
+  private async probe(port: number) {
+    const key = (await ext.context.secrets.get(WINDOW_KEY)) ?? this.windowKey;
+    return probeHealth(port, key ?? (await this.getWindowKey()));
+  }
+
+  // Kept only once stored, so a failed store leaves this window on the token
+  // every other window, file and agent still has. Returns whether the file
+  // Claude Code reads now holds the new token.
+  async regenerateToken(): Promise<boolean> {
+    const token = randomBytes(32).toString("base64url");
+    await ext.context.secrets.store(TOKEN_KEY, token);
+    this.token = token;
+    const headers = await this.refreshHeaders();
     this.changed.fire();
+    return headers;
   }
 
   // Another window replaced the token. That window already rewrote the file
@@ -302,10 +360,17 @@ class KdbMcpServer implements Disposable {
       return false;
     }
     // Load the token before serving: until it is, definition() offers Copilot
-    // nothing and every request is refused as unauthorized
+    // nothing and every request is refused as unauthorized. The window key
+    // too, so other windows can tell this one serves.
     await this.getToken();
+    await this.getWindowKey();
     const configured = configuredPort();
     let port = configured;
+    // Whether this start replaced the token, so a second taken port doesn't
+    // replace it again
+    let replaced = false;
+    // Binds tried again because the port was found free after a failed bind
+    let rebinds = 0;
 
     for (;;) {
       if (cancelled()) {
@@ -331,6 +396,14 @@ class KdbMcpServer implements Disposable {
       }
 
       const probe = await this.probe(port);
+      // The holder let the port go between the bind and the probe (say, a
+      // window handing over or closing), so bind again rather than offer
+      // another port. A port that keeps refusing is treated as in use by a
+      // program agents can't reach here, which can't have the token.
+      if (probe.kind === "free" && rebinds < 3) {
+        rebinds++;
+        continue;
+      }
       // Another VS Code window already serves. Only one window's connections
       // can be served, so leave it running; the next connect or focus here
       // tries again, and takes over once that window closes.
@@ -370,7 +443,30 @@ class KdbMcpServer implements Disposable {
             probe.kind === "unproven" ? "MCP.UnprovenServer" : undefined,
         },
       );
-      const next = await askForAnotherPort(port, portTakenReason(probe));
+      // A token the holder may have works on any port, and on this one once
+      // the holder lets it go, so replace it whatever port the user picks.
+      // A holder that lets the port go before this window binds can't be
+      // told apart from the port being free.
+      if (mayHaveToken(probe) && !replaced) {
+        try {
+          await this.regenerateToken();
+          replaced = true;
+          notify(
+            `Replaced the MCP token: port ${port} is held by a program that may have been sent it`,
+            MessageKind.DEBUG,
+            { logger, telemetry: "MCP.TokenReplaced" },
+          );
+        } catch (error) {
+          notify(`Couldn't replace the MCP token`, MessageKind.DEBUG, {
+            logger,
+            params: error,
+          });
+        }
+      }
+      const next = await askForAnotherPort(
+        port,
+        portTakenReason(probe, replaced),
+      );
       if (next === undefined) {
         this.declined = true;
         this.notStarted = `port ${port} is used by another program`;
@@ -664,7 +760,7 @@ class KdbMcpServer implements Disposable {
       // Unauthenticated so a port probe never sends the token. It reveals the
       // window's folder name, the pid, a random id and whether it has an
       // allowed connection connected, not the path. A probe's challenge gets
-      // the proof that this server holds the token (see probeHealth).
+      // the proof that this server is one of the user's windows (see probeHealth).
       if (path === "/health") {
         if (req.method !== "GET") {
           res.setHeader("Allow", "GET");
@@ -677,8 +773,8 @@ class KdbMcpServer implements Disposable {
           pid: process.pid,
           instance: INSTANCE,
           connected: hasUsableConnection(),
-          ...(isHealthChallenge(challenge) && this.token
-            ? { proof: healthProof(this.token, port, challenge) }
+          ...(isHealthChallenge(challenge) && this.windowKey
+            ? { proof: healthProof(this.windowKey, port, challenge) }
             : {}),
         });
       }
@@ -850,6 +946,8 @@ export function registerMcpServer(context: ExtensionContext): void {
     context.secrets.onDidChange((event) => {
       if (event.key === TOKEN_KEY) {
         void kdbMcpServer.reloadToken();
+      } else if (event.key === WINDOW_KEY) {
+        void kdbMcpServer.reloadWindowKey();
       } else if (event.key === HANDOVER_KEY) {
         void kdbMcpServer.handOver();
       }

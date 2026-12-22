@@ -175,12 +175,29 @@ themselves.
 - Every user on a machine shares `127.0.0.1`, so on a shared Linux server or
   SSH host another account's program could hold the port. A window only treats
   the port as served by another of your windows when that server proves it
-  holds your MCP token (without sending it), or, on Linux, when it runs as your
-  OS user (so a window still on an older kdb extension counts). If a program
-  claims to be the kdb MCP server and can't prove it, the port notification
-  says so: agents set up for that port may already have sent it the token. Stop
-  them, and once the server is running run **KX: Regenerate MCP token** and
-  generate their configs again.
+  holds a key kept in VS Code's secret storage (without sending it), or, on
+  Linux, when it runs as your OS user (so a window still on an older kdb
+  extension counts). Every one of your windows shares that key, WSL and SSH
+  ones included, and no agent is given it, so a program that agents have sent
+  their token to still can't pass as one of your windows. Agents set up for the
+  port send their token to whatever listens on it, so when anything else holds
+  the port (on Linux, anything not run as your OS user), the extension replaces
+  the token before offering another port, and the port notification says so.
+  Claude Code reads its token from a file the extension keeps, so the
+  extension writes the new token there only while Claude Code's entry points at
+  a port one of your windows serves. An entry still on the held port finds the
+  file gone and can't connect until you generate its config again, rather than
+  sending that program the new token. Generate the agents' configs again, and
+  if the holder is another user's program or claims to be the kdb MCP server,
+  stop those agents until you have.
+- On a shared machine (a multi-user Linux server, an SSH host, a Windows
+  terminal server, or WSL with mirrored networking, where Windows programs share
+  the port), the token can be collected while VS Code is closed: another
+  account's program can hold the port, receive the token from an agent that
+  connects then, and let the port go before VS Code starts. Nothing can detect
+  that afterwards. On such a machine, don't leave agents connecting while VS
+  Code is closed, and if the token may have been collected, run **KX:
+  Regenerate MCP token** and generate the agents' configs again.
 - When you allow access and the server starts, a notification says which port
   it's running on and whether an agent is already set up for it. The extension
   reads the Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`) and

@@ -46,14 +46,14 @@ describe("the token file Claude Code reads", () => {
 
   const header = () => JSON.parse(readFileSync(claudeHeadersFile(), "utf8"));
   // A ~/.claude.json with one user-scope kdb-vscode entry
-  const claudeEntry = (headersHelper: string) =>
+  const claudeEntry = (headersHelper: string, port = 7464) =>
     writeFileSync(
       join(claudeDir, ".claude.json"),
       JSON.stringify({
         mcpServers: {
           "kdb-vscode": {
             type: "http",
-            url: "http://127.0.0.1:7464/mcp",
+            url: `http://127.0.0.1:${port}/mcp`,
             headersHelper,
           },
         },
@@ -98,8 +98,10 @@ describe("the token file Claude Code reads", () => {
     }
   });
 
+  const anyPort = async () => true;
+
   it("isn't created by a token change when Claude Code wasn't set up", async () => {
-    assert.strictEqual(await syncClaudeHeaders("new-token"), false);
+    assert.strictEqual(await syncClaudeHeaders("new-token", anyPort), false);
 
     assert.ok(!existsSync(claudeHeadersFile()));
   });
@@ -107,7 +109,7 @@ describe("the token file Claude Code reads", () => {
   it("isn't created for a Claude Code entry that reads another file", async () => {
     claudeEntry("cat /somewhere/else/mcp-headers.json");
 
-    assert.strictEqual(await syncClaudeHeaders("new-token"), false);
+    assert.strictEqual(await syncClaudeHeaders("new-token", anyPort), false);
 
     assert.ok(!existsSync(claudeHeadersFile()));
   });
@@ -117,14 +119,14 @@ describe("the token file Claude Code reads", () => {
   it("is made again, folders and all, while Claude Code's entry reads it", async () => {
     claudeEntry(claudeHeadersHelper());
 
-    assert.strictEqual(await syncClaudeHeaders("new-token"), true);
+    assert.strictEqual(await syncClaudeHeaders("new-token", anyPort), true);
 
     assert.deepStrictEqual(header(), { Authorization: "Bearer new-token" });
   });
 
   it("is made again when the server starts", async () => {
-    claudeEntry(claudeHeadersHelper());
     const port = await freePort();
+    claudeEntry(claudeHeadersHelper(), port);
     sinon.stub(mcpPorts, "configuredPort").returns(port);
     sinon.stub(mcpPorts, "saveConfiguredPort").resolves();
     sinon.stub(agentConfigs, "findAgentConfigs").resolves([]);
@@ -144,13 +146,22 @@ describe("the token file Claude Code reads", () => {
 
   it("takes the new token when it is regenerated", async () => {
     await writeClaudeHeaders("old-token");
-
-    await kdbMcpServer.regenerateToken();
-
-    assert.deepStrictEqual(header(), {
-      Authorization: `Bearer ${await kdbMcpServer.getToken()}`,
+    claudeEntry(claudeHeadersHelper());
+    // One of the user's windows serves the entry's port
+    sinon.stub(mcpPorts, "probeHealth").resolves({
+      kind: "kdb",
+      health: { server: "kdb-mcp", workspace: "other" },
     });
-    assert.notStrictEqual(await kdbMcpServer.getToken(), "old-token");
+    try {
+      assert.strictEqual(await kdbMcpServer.regenerateToken(), true);
+
+      assert.deepStrictEqual(header(), {
+        Authorization: `Bearer ${await kdbMcpServer.getToken()}`,
+      });
+      assert.notStrictEqual(await kdbMcpServer.getToken(), "old-token");
+    } finally {
+      sinon.restore();
+    }
   });
 
   // Claude Code runs the helper in Node's default shell (shell: true), cmd.exe

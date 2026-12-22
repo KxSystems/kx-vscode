@@ -40,6 +40,7 @@ import {
   claudeHeadersHelper,
 } from "../../../src/services/mcp/claudeHeaders";
 import * as mcpAccess from "../../../src/services/mcp/mcpAccess";
+import * as mcpPorts from "../../../src/services/mcp/mcpPorts";
 import { kdbMcpServer } from "../../../src/services/mcp/mcpServer";
 import * as notifications from "../../../src/utils/notifications";
 import { fakeContext, TEST_STORAGE } from "../services/mcp/fakeContext";
@@ -223,6 +224,23 @@ describe("MCP commands", () => {
     it("says Claude Code reads the new token by itself once it was set up", async () => {
       rmSync(TEST_STORAGE, { recursive: true, force: true });
       await claudeHeaders.writeClaudeHeaders("old-token");
+      // Claude Code's entry is on a port one of the user's windows serves
+      writeFileSync(
+        join(isolated, ".claude.json"),
+        JSON.stringify({
+          mcpServers: {
+            "kdb-vscode": {
+              type: "http",
+              url: "http://127.0.0.1:7464/mcp",
+              headersHelper: claudeHeadersHelper(),
+            },
+          },
+        }),
+      );
+      sinon.stub(mcpPorts, "probeHealth").resolves({
+        kind: "kdb",
+        health: { server: "kdb-mcp", workspace: "other" },
+      });
       try {
         await regenerateMcpToken();
 
