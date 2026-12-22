@@ -30,7 +30,6 @@ import {
   ExplorerViewState,
   SortDirection,
 } from "../../models/dataExplorer";
-import { quoteField } from "../../utils/delimited";
 
 // What the pager hides, in turn, to fit a narrower window
 const PAGER_HIDES = ["", "range", "range page", "range page labels"];
@@ -877,12 +876,18 @@ export class KdbDataExplorerView extends LitElement {
     return grid;
   }
 
-  // The selection as tab-separated rows, for plain text
+  // The selection as tab-separated rows, for plain text. One cell copies as
+  // its value exactly, to paste back as it was. In a block, only a value
+  // holding a tab or line break is quoted, which would otherwise split it
+  // across columns or rows: a quote alone is left as it is, so a q string
+  // such as "a\"b" pastes as itself, not as """a\""b""".
   private copyText(table: ExplorerTable) {
-    return this.copyGrid(table)
-      .map((line) =>
-        line.map((value) => quoteField(value ?? "", "\t")).join("\t"),
-      )
+    const grid = this.copyGrid(table);
+    if (grid.length === 1 && grid[0].length === 1) {
+      return grid[0][0] ?? "";
+    }
+    return grid
+      .map((line) => line.map((value) => gridField(value ?? "")).join("\t"))
       .join("\n");
   }
 
@@ -1715,6 +1720,12 @@ function icon(path: string) {
 interface Cell {
   row: number;
   field: string;
+}
+
+// A value in a copied block of tab-separated rows: quoted, with its own
+// quotes doubled, only when it holds a tab or line break.
+function gridField(value: string) {
+  return /[\t\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
 // A copied block as an HTML table, every value a plain cell, a blank one

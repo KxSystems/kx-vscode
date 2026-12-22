@@ -720,7 +720,14 @@ describe("KdbDataExplorerView", () => {
       it("leaves a cell in the block that is not selected blank", () => {
         view.cellDown(mouse(), 0, col("a"));
         view.cellDown(mouse(TOGGLE), 1, col("b"));
-        assert.strictEqual(view.copyText(TABLE), '3\t\n\t"say ""hi"""');
+        assert.strictEqual(view.copyText(TABLE), '3\t\n\tsay "hi"');
+      });
+
+      it("copies one cell as its value, quotes and tabs unquoted", () => {
+        view.cellDown(mouse(), 1, col("b"));
+        assert.strictEqual(view.copyText(TABLE), 'say "hi"');
+        view.cellDown(mouse(), 2, col("b"));
+        assert.strictEqual(view.copyText(TABLE), "z\tw");
       });
 
       it("puts the selection on the clipboard on a copy event", () => {
@@ -798,10 +805,7 @@ describe("KdbDataExplorerView", () => {
         view.cellEnter(mouse(), 1, col("b"));
         assert.deepStrictEqual(headers(), ["a", "b"]);
         assert.deepStrictEqual(selected(), ["0\ta", "0\tb", "1\ta", "1\tb"]);
-        assert.strictEqual(
-          view.copyText(TABLE),
-          'a\tb\n3\tx\n10\t"say ""hi"""',
-        );
+        assert.strictEqual(view.copyText(TABLE), 'a\tb\n3\tx\n10\tsay "hi"');
       });
 
       it("selects headers and cells with a drag from a cell up into the headers", () => {
