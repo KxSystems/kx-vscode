@@ -60,10 +60,10 @@ You don't call these yourself: the agent picks them when your question needs
 your data. If you want to be sure it uses them, mention it, for example "use
 `run_q` on my `tick` connection".
 
-On an allowed connection, agents can also read a Data Explorer tab you opened
-yourself with `ctrl`+`alt`+`d`, including its query and the cells you selected.
-Keep credentials out of queries you open there, as you would out of the agent's
-chat.
+The last three work with the [Data Explorer](data-explorer.md). On an allowed
+connection, agents can also read a Data Explorer tab you opened yourself with
+`ctrl`+`alt`+`d`, including its query and the cells you selected. Keep
+credentials out of queries you open there, as you would out of the agent's chat.
 
 ## What the agent can't do
 

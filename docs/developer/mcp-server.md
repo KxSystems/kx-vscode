@@ -51,12 +51,13 @@ connections are supported; Insights and REPL connections aren't yet.
 - A query still running after `kdb.mcp.queryTimeoutSeconds` (default 60) is
   reported as timed out. The extension can't cancel it, so it may still be
   running in q, and later queries on that connection wait behind it.
-- The Data Explorer tools act on the open Data Explorer tab, in the window that
-  serves MCP. `get_data_explorer_state` and `update_data_explorer` refuse when
-  the tab shows a query on a connection that isn't allowed for MCP. An agent's
-  query runs once, through the same checks and timeout as `run_q`, and its
-  result is kept in q, as one you run yourself is: sorting, paging and drilling
-  into it don't run it again.
+- The Data Explorer tools (see
+  [Data Explorer Internals](data-explorer.md#agents-mcp)) act on the open Data
+  Explorer tab, in the window that serves MCP. `get_data_explorer_state` and
+  `update_data_explorer` refuse when the tab shows a query on a connection that
+  isn't allowed for MCP. An agent's query runs once, through the same checks and
+  timeout as `run_q`, and its result is kept in q, as one you run yourself is:
+  sorting, paging and drilling into it don't run it again.
 - On an allowed connection, agents can use the Data Explorer even when you
   opened it yourself with `ctrl`+`alt`+`d`. They can read the query text and the
   cells you selected with their values (up to 100), read the whole result kept

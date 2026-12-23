@@ -5,7 +5,7 @@ description:
   Command palette entries, keybindings, settings, execution matrix and telemetry
   events for the kdb VS Code extension.
 tags: [kdb, vscode, reference, keybindings, settings, telemetry]
-timestamp: 2026-12-03
+timestamp: 2026-12-23
 ---
 
 ## Command Palette
@@ -43,57 +43,11 @@ already assigned `REPL` keeps running on the REPL last started or focused. The
 status bar names the REPL a file runs on.
 
 **Open in Data Explorer** runs the selection, or the current line when nothing
-is selected, on the file's connection and shows it in the Data Explorer tab
-beside the editor: the code in its q expression bar, the result in a table with
-the same columns as the KDB Results view. Running it again reuses the tab. A
-blank line shows an empty table. A file that runs on the REPL is not supported
-yet. Clicking a column header sorts by it, cycling descending, ascending and
-unsorted; clicking a cell selects it, Shift+click or a drag selects a block, and
-Ctrl+click (⌘+click on macOS) adds or removes a cell. Ctrl+C (⌘C) or the context
-menu's Copy copies the selection as tab-separated rows, ready to paste into a
-spreadsheet; Escape clears it. Click a cell holding a nested value (underlined
-in blue under the mouse), or right-click it for **Drill Into Value**, to open that value as a
-table (Ctrl+click or Shift+click selects such a cell instead); the breadcrumb
-goes back up. q files only for now. Values are cut off at 40 characters (column
-names never are): drag a header's right edge to widen or narrow its column
-(double-click the edge to fit it), or right-click a column for **Fit Column to
-Data**, **Fit All Columns to Data** (up to 1000 characters) and **Reset Column
-Widths**. Drag across headers (or Ctrl+click, ⌘+click on macOS, and
-Shift+click) to select them, then Ctrl+C or right-click **Copy** to copy their
-names, tab-separated; a plain click still sorts. A drag or Shift+click can run
-from the headers into the cells, and Copy then puts the names above the values,
-as a spreadsheet copies them. Clicking away from the table clears the
-selection. The table's right-click menu
-has **Copy** for the selected cells or headers, but not Cut or Paste, which do
-nothing on a table.
-
-On a kdb connection the result stays on the q process, kept by the extension's
-`kxda` module, so paging, sorting and drilling read it there without running the
-query again; the tab's bar says how long the query took and when it ran. The
-first time on a process the extension loads `kxda` into `.kxda`. When none is
-installed on its module search path (`.Q.m.SP`), it asks before installing a
-copy in `~/.kx/mod`, or in the search path's first folder when `~/.kx/mod` isn't
-on it, so any q session on that host can then load it with ``.kxda:use`kxda``.
-The copy it installs is stamped with the extension's version on its first line,
-and replaced when a new version of the extension ships a changed module; a
-process still running an older copy gets a notice offering to reload it (which
-clears the results kept there) or to restart q. Choosing **Install and load** is
-remembered for that connection, updates included; `kdb.dataExplorer.loadBackend` set to
-`always` or `never` skips the question, and **KX: Reset Data Explorer Backend
-Permissions** forgets every answer. The tab holds one page of 250 rows at a
-time, so selecting, copying and fitting columns cover the page shown. Closing
-the tab frees the result on q; a result unused for 30 minutes expires (open tabs
-keep theirs), and the tab then offers to run the query again. On Insights the
-tab holds every row, and each drill runs the query again.
-
-In the Data Explorer, Ctrl+D (⌘D on macOS) runs the q in the expression bar, and
-Enter adds a new line. It runs on the tab's connection, as you, even in a tab an
-agent opened; a tab opened from a blank line runs it on the connection of the
-file it was opened from. `` `col xasc <shown query> `` or
-`` `col xdesc <shown query> `` sorts the table already shown without running the
-query: on q from the kept result, or in the tab on Insights; anything else runs
-in q. A descending sort, there or from a header, keeps equal values in their
-original order, as q's `xdesc` does.
+is selected, on the file's connection and shows the result as a table in the
+Data Explorer tab beside the editor, where it can be sorted, paged, copied and
+drilled into without running the query again. In the Data Explorer, `ctrl`+`d`
+(`⌘`+`d` on macOS) runs the q in its expression bar. See
+[Data Explorer](data-explorer.md).
 
 In a KX notebook cell, **Execute Current Selection** runs the selection, or the
 current line when nothing is selected, and shows its result in the cell's
