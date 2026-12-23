@@ -14,10 +14,9 @@ The detailed reference for the MCP server: every rule and edge case. For the
 short user guide, see [MCP Server](../user/mcp-server.md).
 
 The extension includes a
-[Model Context Protocol](https://modelcontextprotocol.io) server, so AI agents
-(GitHub Copilot, Codex, Claude Code, Claude Desktop) can query the q processes
-you have connected to and allowed. An agent can run q on those connections, and
-the q it runs can change data and files on that process.
+[Model Context Protocol](https://modelcontextprotocol.io) server, so AI agents can query 
+the q processes you have connected to and allowed. An agent can run q on those connections, 
+and the q it runs can change data and files on that process.
 
 ## What an agent can use
 
