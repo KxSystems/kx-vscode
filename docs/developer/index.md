@@ -22,6 +22,8 @@ Architecture and contributor notes for the kdb VS Code extension. See also the
   `test:e2e` asserts, and what it cannot reach.
 - [Log, Telemetry and User Notifications](log-telemetry-and-user-notifications.md)
   — the single notification entry point.
+- [MCP Server Internals](mcp-server.md) — every rule and edge case of the MCP
+  server: access, timeouts, windows, ports, tokens and agent configs.
 - [Progress Notifications](progress-notifications.md) — creating progress
   notifications.
 - [Query Execution Call Hierarchy](query-execution-call-hierarchy.md) — file
