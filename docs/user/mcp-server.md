@@ -42,8 +42,7 @@ To stop an agent using a connection, right-click it and choose **Remove MCP
 access**. This takes effect at once and leaves your own connection open. **KX:
 Remove MCP access from all connections** turns it off everywhere.
 
-Access is remembered across restarts. Insights and REPL connections aren't
-supported yet.
+Access is remembered across restarts.
 
 ## What the agent can do
 
@@ -57,6 +56,24 @@ The server gives agents two tools:
 You don't call these yourself: the agent picks them when your question needs
 your data. If you want to be sure it uses them, mention it, for example "use
 `run_q` on my `tick` connection".
+
+## What the agent can't do
+
+- **Use kdb Insights Enterprise or REPL connections.** Only kdb+ and KDB-X
+  connections are supported for now.
+- **Work across several VS Code windows.** The MCP server runs in one window at
+  a time, so agents only reach the connections in that window. To move it,
+  choose **Serve from this window** in the window you want.
+- **Run Python or SQL.** `run_q` takes q only.
+- **Run your files in the extension.** It can't run your q files, workbooks,
+  notebooks or `.kxquery` files the way you do, and its results don't appear in
+  the KDB Results panel. An agent that can read your workspace, such as Claude
+  Code, can still copy q from a file and send it through `run_q`.
+- **Connect for you.** It can't start a q process, connect to one or log in.
+- **Cancel a query.** A query that runs too long keeps running in q unless the
+  process has a timeout set (see [below](#stop-long-running-queries)).
+- **Return unlimited output.** Results longer than `kdb.mcp.maxOutputChars` are
+  cut short, and the agent is told to narrow its query.
 
 ## Set up your agent
 
@@ -111,12 +128,11 @@ it.
 ## Troubleshooting
 
 - **The agent can't see any connections.** Check that you are connected to the
-  connection in the KX sidebar and that it shows **MCP**.
+  connection in the KX sidebar and that it shows **MCP**. With several windows
+  open, choose **Serve from this window** in the window where your connections
+  are.
 - **The agent can't reach the server after restarting VS Code.** Open the KX
   sidebar to load the extension. In Claude Code, run `/mcp` to reconnect.
-- **You have several VS Code windows open.** Only one window serves agents at a
-  time. If you are asked, choose **Serve from this window** in the window where
-  your connections are.
 - **The port is in use.** If another program holds port `7464`, the extension
   offers another one. Run **KX: Generate MCP config** again afterwards.
 

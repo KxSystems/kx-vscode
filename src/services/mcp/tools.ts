@@ -262,7 +262,9 @@ export function registerTools(server: McpServer, workspaceLabel: string): void {
           .describe("The exact connection name from list_connections"),
         code: z.string().describe("The q code to run"),
       },
-      annotations: { openWorldHint: false },
+      // The q it runs can reach other hosts (hopen, .Q.hg, system), so the
+      // world it touches is not closed
+      annotations: { openWorldHint: true },
     },
     async ({ connection, code }) => runQ(connection, code),
   );
