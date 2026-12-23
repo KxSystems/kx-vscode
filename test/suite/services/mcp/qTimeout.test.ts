@@ -163,7 +163,7 @@ describe("MCP q timeout", () => {
       assert.strictEqual(stop.timedOut, true);
       assert.match(
         stop.message,
-        /stopped the query after its 60-second execution limit\. It is no longer running\./,
+        /stopped the query after its 60-second timeout\. It is no longer running\./,
       );
       assert.match(stop.message, /keeping them aligned/);
     });
@@ -175,7 +175,7 @@ describe("MCP q timeout", () => {
 
       assert.strictEqual(stop.timedOut, false);
       assert.match(stop.message, /after 3 seconds/);
-      assert.match(stop.message, /not necessarily by a timeout/);
+      assert.match(stop.message, /not necessarily by the timeout/);
       assert.match(stop.message, /It is no longer running/);
     });
 
@@ -193,7 +193,7 @@ describe("MCP q timeout", () => {
       const stop = await explainProcessStop(conn, 5_000);
 
       assert.strictEqual(stop.timedOut, false);
-      assert.doesNotMatch(stop.message, /execution limit/);
+      assert.doesNotMatch(stop.message, /timeout/);
     });
 
     it("reports a plain stop when \\T can't be read", async () => {

@@ -16,3 +16,4 @@ import "./components/kdbWelcomeView";
 import "./components/kdbNewConnectionView";
 import "./components/kdbChartView";
 import "./components/kdbResultsView";
+import "./components/kdbDataExplorerView";

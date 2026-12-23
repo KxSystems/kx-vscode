@@ -99,6 +99,14 @@ describe("MCP access", () => {
 
       assert.strictEqual(isMcpAllowed(OLD), true);
     });
+
+    it("clears access when the address changes under the same label", async () => {
+      await setMcpAccess(OLD, true);
+
+      await updateMcpAccessOnEdit(OLD, OLD, false);
+
+      assert.strictEqual(isMcpAllowed(OLD), false);
+    });
   });
 
   describe("isMcpEnabled", () => {

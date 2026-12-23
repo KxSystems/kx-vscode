@@ -14,9 +14,10 @@ The detailed reference for the MCP server: every rule and edge case. For the
 short user guide, see [MCP Server](../user/mcp-server.md).
 
 The extension includes a
-[Model Context Protocol](https://modelcontextprotocol.io) server, so AI agents can query 
-the q processes you have connected to and allowed. An agent can run q on those connections, 
-and the q it runs can change data and files on that process.
+[Model Context Protocol](https://modelcontextprotocol.io) server, so AI agents
+can query the q processes you have connected to and allowed. An agent can run q
+on those connections, and the q it runs can change data and files on that
+process.
 
 ## What an agent can use
 
@@ -32,10 +33,13 @@ connections are supported; Insights and REPL connections aren't yet.
 
 ## Tools
 
-| Tool               | What it does                                                          |
-| :----------------- | :-------------------------------------------------------------------- |
-| `list_connections` | Lists the connections that are allowed and connected.                 |
-| `run_q`            | Runs q on a connection and returns console-style text or the q error. |
+| Tool                      | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_connections`        | Lists the connections that are allowed and connected.                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `run_q`                   | Runs q on a connection and returns console-style text or the q error.                                                                                                                                                                                                                                                                                                                                                                                          |
+| `show_in_data_explorer`   | Runs q on a connection and shows the result to you as a table in the Data Explorer, keeping it in q. The agent gets the tab's id, how long the query took, the row count, the page and the columns, not the values.                                                                                                                                                                                                                                            |
+| `get_data_explorer_state` | What a Data Explorer tab shows: query, connection, when it ran, drill path, sort, page, columns, and the cells you selected, with their values (up to 100). In place of the data, q expressions the agent can run with `run_q` for the whole value shown and for the page you see.                                                                                                                                                                             |
+| `update_data_explorer`    | Changes what a Data Explorer tab shows: runs a new query in it, goes back up the drill path, drills into a cell, sorts by a column (descending, ascending or none), or shows another page. Agents are told to call it whenever you ask them to sort, rather than running the query again. The result is kept in q, so sorting, drilling and paging don't run the query again or change the data in q. A new query runs as `run_q` does, so it can change data. |
 
 - When no connection is both allowed and connected, `list_connections` returns
   an empty list with a hint, so the agent asks you to start the q process and
@@ -47,6 +51,19 @@ connections are supported; Insights and REPL connections aren't yet.
 - A query still running after `kdb.mcp.queryTimeoutSeconds` (default 60) is
   reported as timed out. The extension can't cancel it, so it may still be
   running in q, and later queries on that connection wait behind it.
+- The Data Explorer tools (see
+  [Data Explorer Internals](data-explorer.md#agents-mcp)) act on the open Data
+  Explorer tab, in the window that serves MCP. `get_data_explorer_state` and
+  `update_data_explorer` refuse when the tab shows a query on a connection that
+  isn't allowed for MCP. An agent's query runs once, through the same checks and
+  timeout as `run_q`, and its result is kept in q, as one you run yourself is:
+  sorting, paging and drilling into it don't run it again.
+- On an allowed connection, agents can use the Data Explorer even when you
+  opened it yourself with `ctrl`+`alt`+`d`. They can read the query text and the
+  cells you selected with their values (up to 100), read the whole result kept
+  in q, and run a new query in the tab, drill into it, sort it or change its
+  page. Keep credentials out of queries you open there, as you would out of the
+  agent's chat.
 
 Every call is logged to the **kdb** output channel.
 
@@ -61,13 +78,12 @@ shorter, q stops the query first.
 The agent is told which of two things happened:
 
 - **q confirmed the stop.** q returned `'stop` at its `\T` limit: "The q process
-  stopped the query after its 60-second execution limit." The query is no longer
+  stopped the query after its 60-second timeout." The query is no longer
   running. q also returns `'stop` for an interrupt or from application code, so
   a `'stop` that doesn't arrive at about the `\T` limit is reported as stopped,
   not timed out.
 - **q didn't answer.** The extra 2 seconds ran out with no response: "The query
-  exceeded its configured 60-second execution budget, and q did not respond
-  within the additional 2-second grace period. q did not confirm that execution
+  exceeded its configured 60-second timeout. q did not confirm that execution
   stopped, so the query may still be running." Later queries on that connection
   wait behind it.
 

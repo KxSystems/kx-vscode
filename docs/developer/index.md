@@ -20,6 +20,9 @@ Architecture and contributor notes for the kdb VS Code extension. See also the
   debugging, releasing.
 - [What the End to End Suite Covers](end-to-end-coverage.md) — the map of what
   `test:e2e` asserts, and what it cannot reach.
+- [Data Explorer Internals](data-explorer.md) — every rule and edge case of the
+  Data Explorer: the table, drilling, the `kxda` result cache, limits and
+  agents.
 - [Log, Telemetry and User Notifications](log-telemetry-and-user-notifications.md)
   — the single notification entry point.
 - [MCP Server Internals](mcp-server.md) — every rule and edge case of the MCP

@@ -76,9 +76,11 @@ describe("Commands", () => {
         "kdb.notebook.rowLimit",
         "kdb.notebook.rowLimitFrom.first",
         "kdb.debugFile",
+        "kdb.dataExplorer.open",
         "kdb.mcp.removeAllAccess",
         "kdb.mcp.generateConfig",
         "kdb.mcp.regenerateToken",
+        "kdb.dataExplorer.resetBackendPermissions",
       ];
       const shown = palette.filter(
         (cmd: any) => cmd.when !== "true" && cmd.when !== "false",
@@ -98,6 +100,7 @@ describe("Commands", () => {
     });
     it("should exist for certain commands", () => {
       const bindings = [
+        "kdb.dataExplorer.open",
         "kdb.execute.selectedQuery",
         "kdb.execute.selectedQuery",
         "kdb.execute.fileQuery",

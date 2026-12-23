@@ -549,7 +549,7 @@ function renderTable(table: any, rowLimit: RowLimit, total?: number): string {
 // string result
 const TEXT_TYPES = new Set(["chars", "str", "CharVector"]);
 
-function isTextResult(results: any): boolean {
+export function isTextResult(results: any): boolean {
   const columns = results.columns;
   return (
     Array.isArray(columns) &&

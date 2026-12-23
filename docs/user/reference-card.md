@@ -5,22 +5,22 @@ description:
   Command palette entries, keybindings, settings, execution matrix and telemetry
   events for the kdb VS Code extension.
 tags: [kdb, vscode, reference, keybindings, settings, telemetry]
-timestamp: 2026-11-26
+timestamp: 2026-12-23
 ---
 
 ## Command Palette
 
-| Command                                           | Command                                            | Command                             |
-| :------------------------------------------------ | :------------------------------------------------- | :---------------------------------- |
-| KX: Welcome to KDB-X                              | KX: New Connection                                 | KX: Focus on Connections view       |
-| KX: Install KDB-X                                 | KX: New Notebook                                   | KX: Focus on Queries view           |
-| KX: Start REPL                                    | KX: New Workbook (q)                               | KX: Focus on Workbooks view         |
-| KX: Import Connections                            | KX: New Workbook (Python)                          | KX: Focus on Query History view     |
-| KX: Export Connections                            | KX: New Workbook (SQL)                             | KX: Focus on Help and Feedback view |
-| KX: Debug File                                    | KX: New Query                                      | KX: Focus on KDB Results view       |
-| KX: Regenerate MCP token                          | KX: Convert datasources to queries                 |                                     |
-| KX: Remove MCP access from all connections        | KX: Generate MCP config                            |                                     |
-| KX: Set Notebook Row Limit (not used by the REPL) | KX: Show First or Last Rows (not used by the REPL) |                                     |
+| Command                                           | Command                                            | Command                                     |
+| :------------------------------------------------ | :------------------------------------------------- | :------------------------------------------ |
+| KX: Welcome to KDB-X                              | KX: New Connection                                 | KX: Focus on Connections view               |
+| KX: Install KDB-X                                 | KX: New Notebook                                   | KX: Focus on Queries view                   |
+| KX: Start REPL                                    | KX: New Workbook (q)                               | KX: Focus on Workbooks view                 |
+| KX: Import Connections                            | KX: New Workbook (Python)                          | KX: Focus on Query History view             |
+| KX: Export Connections                            | KX: New Workbook (SQL)                             | KX: Focus on Help and Feedback view         |
+| KX: Debug File                                    | KX: New Query                                      | KX: Focus on KDB Results view               |
+| KX: Regenerate MCP token                          | KX: Convert datasources to queries                 | KX: Open in Data Explorer                   |
+| KX: Remove MCP access from all connections        | KX: Generate MCP config                            |                                             |
+| KX: Set Notebook Row Limit (not used by the REPL) | KX: Show First or Last Rows (not used by the REPL) | KX: Reset Data Explorer Backend Permissions |
 
 ## Keybindings
 
@@ -34,12 +34,20 @@ timestamp: 2026-11-26
 | KX: Choose Connection         | `q` `py` `sql` `kxnb` |                          |                  |
 | KX: Choose Execution Target   | `q` `py` `sql`        | `ctrl`+`alt`+`t`         | `⌘`+`⌥`+`t`      |
 | KX: Toggle Parameter Cache    | `q`                   | `ctrl`+`shift`+`y`       | `⌘`+`⇧`+`y`      |
+| KX: Open in Data Explorer     | `q`                   | `ctrl`+`alt`+`d`         | `⌘`+`⌥`+`d`      |
 
 **Choose Connection** offers `(active)`, which runs on the connection or REPL
 last used, and each open REPL by name, such as `REPL (folderA)`, which always
 runs on that REPL, starting it in its folder if it is not running. A file
 already assigned `REPL` keeps running on the REPL last started or focused. The
 status bar names the REPL a file runs on.
+
+**Open in Data Explorer** runs the selection, or the current line when nothing
+is selected, on the file's connection and shows the result as a table in the
+Data Explorer tab beside the editor, where it can be sorted, paged, copied and
+drilled into without running the query again. In the Data Explorer, `ctrl`+`d`
+(`⌘`+`d` on macOS) runs the q in its expression bar. See
+[Data Explorer](data-explorer.md).
 
 In a KX notebook cell, **Execute Current Selection** runs the selection, or the
 current line when nothing is selected, and shows its result in the cell's
@@ -120,6 +128,7 @@ run.
 | [kdb.mcp.maxOutputChars](mcp-server.md)            | application         | `number`  | `20000`       |
 | [kdb.mcp.queryTimeoutSeconds](mcp-server.md)       | application         | `number`  | `60`          |
 | [kdb.mcp.port](mcp-server.md)                      | machine             | `number`  | `7464`        |
+| kdb.dataExplorer.loadBackend                       | application         | `string`  | `"ask"`       |
 | kdb.notebookRowLimit                               | machine-overridable | `number`  | `100`         |
 | kdb.notebookRowLimitFrom                           | machine-overridable | `string`  | `"first"`     |
 | [kdb.qHomeDirectoryWorkspace](q-home-directory.md) | resource            | `string`  | `""`          |

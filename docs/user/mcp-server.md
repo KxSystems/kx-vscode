@@ -46,16 +46,24 @@ Access is remembered across restarts.
 
 ## What the agent can do
 
-The server gives agents two tools:
+The server gives agents these tools:
 
-| Tool               | What it does                                                                  |
-| :----------------- | :---------------------------------------------------------------------------- |
-| `list_connections` | Lists the connections that are allowed and connected.                         |
-| `run_q`            | Runs q on one of those connections and returns the console output or q error. |
+| Tool                      | What it does                                                                                  |
+| :------------------------ | :-------------------------------------------------------------------------------------------- |
+| `list_connections`        | Lists the connections that are allowed and connected.                                         |
+| `run_q`                   | Runs q on one of those connections and returns the console output or q error.                 |
+| `show_in_data_explorer`   | Runs q and shows you the result as a table in the Data Explorer.                              |
+| `get_data_explorer_state` | Reads what a Data Explorer tab shows, including the cells you selected.                       |
+| `update_data_explorer`    | Changes what a Data Explorer tab shows: a new query, drill in or back, sort, or another page. |
 
 You don't call these yourself: the agent picks them when your question needs
 your data. If you want to be sure it uses them, mention it, for example "use
 `run_q` on my `tick` connection".
+
+The last three work with the [Data Explorer](data-explorer.md). On an allowed
+connection, agents can also read a Data Explorer tab you opened yourself with
+`ctrl`+`alt`+`d`, including its query and the cells you selected. Keep
+credentials out of queries you open there, as you would out of the agent's chat.
 
 ## What the agent can't do
 
