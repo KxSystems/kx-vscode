@@ -39,7 +39,10 @@ import {
   KdbTreeProvider,
   MetaObjectPayloadNode,
 } from "../../../src/services/kdbTreeProvider";
+import * as mcpAccess from "../../../src/services/mcp/mcpAccess";
+import { kdbMcpServer } from "../../../src/services/mcp/mcpServer";
 import { KdbResultsViewProvider } from "../../../src/services/resultsPanelProvider";
+import * as connLabel from "../../../src/utils/connLabel";
 import * as coreUtils from "../../../src/utils/core";
 import { ExecutionConsole } from "../../../src/utils/executionConsole";
 import * as loggers from "../../../src/utils/loggers";
@@ -48,6 +51,7 @@ import * as plotUtils from "../../../src/utils/plotUtils";
 import * as queryUtils from "../../../src/utils/queryUtils";
 import * as kdbValidators from "../../../src/validators/kdbValidator";
 import { createMockDatasource } from "../../fixtures/config/datasource";
+import { fakeContext } from "../services/mcp/fakeContext";
 
 describe("serverCommand", () => {
   const servers = {
@@ -1344,6 +1348,74 @@ describe("serverCommand", () => {
       await serverCommand.disconnect("testLabel");
 
       assert.ok(disconnectStub.calledWith("testLabel"));
+    });
+  });
+
+  describe("editKdbConnection MCP server", () => {
+    const oldServer: ServerDetails = {
+      serverAlias: "mcpAlias",
+      serverName: "localhost",
+      serverPort: "5001",
+      tls: false,
+      auth: false,
+    };
+    const oldLabel = coreUtils.getServerName(oldServer);
+    let stopStub: sinon.SinonStub;
+    let previousContext: vscode.ExtensionContext;
+
+    beforeEach(async () => {
+      previousContext = ext.context;
+      ext.context = fakeContext();
+      // Keyed by its alias, so the edit doesn't move auth data
+      sinon.stub(coreUtils, "getServers").returns({ mcpAlias: oldServer });
+      sinon.stub(coreUtils, "getKeyForServerName").returns("mcpAlias");
+      sinon.stub(coreUtils, "updateServers").resolves();
+      sinon.stub(connLabel, "removeConnFromLabels");
+      sinon.stub(ext.serverProvider, "refresh");
+      sinon.stub(ext.serverProvider, "reload");
+      sinon.stub(NewConnectionPannel, "close");
+      sinon.stub(notifications, "notify");
+      stopStub = sinon.stub(kdbMcpServer, "stop").resolves();
+      await mcpAccess.setMcpAccess(oldLabel, true);
+    });
+
+    afterEach(() => {
+      sinon.restore();
+      ext.context = previousContext;
+    });
+
+    it("stops the server when a new port clears the last allowed connection", async () => {
+      await serverCommand.editKdbConnection(
+        { ...oldServer, serverPort: "5002" },
+        "mcpAlias",
+        false,
+      );
+
+      assert.deepStrictEqual(mcpAccess.getMcpAllowedLabels(), []);
+      sinon.assert.calledOnce(stopStub);
+    });
+
+    it("keeps the server when another connection is still allowed", async () => {
+      await mcpAccess.setMcpAccess("other [otherhost:5001]", true);
+
+      await serverCommand.editKdbConnection(
+        { ...oldServer, serverPort: "5002" },
+        "mcpAlias",
+        false,
+      );
+
+      sinon.assert.notCalled(stopStub);
+    });
+
+    it("keeps the server when the host and port stay the same", async () => {
+      await serverCommand.editKdbConnection(
+        { ...oldServer, tls: true },
+        "mcpAlias",
+        false,
+      );
+
+      assert.deepStrictEqual(mcpAccess.getMcpAllowedLabels(), [oldLabel]);
+      sinon.assert.notCalled(stopStub);
     });
   });
 
