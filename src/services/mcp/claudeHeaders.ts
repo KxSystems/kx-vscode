@@ -11,10 +11,11 @@
  * specific language governing permissions and limitations under the License.
  */
 
-import { mkdir, rename, rm, writeFile } from "fs/promises";
+import { existsSync } from "fs";
+import { mkdir, rename, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 
-import { claudeCodePortsFor } from "./agentConfigs";
+import { claudeCodeHelpers } from "./agentConfigs";
 import { ext } from "../../extensionVariables";
 
 // Claude Code's entry has no token: its headersHelper prints this file each
@@ -52,33 +53,18 @@ export async function writeClaudeHeaders(token: string): Promise<void> {
   await rename(temp, file);
 }
 
-// Keeps the file in step with the token. Claude Code sends what the file
-// holds to the port in its entry, whatever listens there, so the token is
-// written only while an entry that reads the file is on a port where serves
-// finds one of the user's windows. It is also made again when it has gone
-// (the extension reinstalled, its storage cleared).
-//
-// An entry on any other port gets no token: the file is removed, so Claude
-// Code can't connect until its config is generated again. That port may be
-// held by the program the token was just replaced for, which would otherwise
-// be sent the new one. When no entry reads the file, or ~/.claude.json can't
-// be read, nothing is written, so the token isn't put on disk for users who
-// don't use Claude Code, and a file made for a command not yet run is left as
-// it is. Returns whether the file was written.
-export async function syncClaudeHeaders(
-  token: string,
-  serves: (port: number) => Promise<boolean>,
-): Promise<boolean> {
-  const ports = await claudeCodePortsFor(claudeHeadersHelper());
-  if (!ports?.length) {
+// Keeps the file in step with the token: rewritten when it exists, and made
+// again when it has gone (the extension reinstalled, its storage cleared) while
+// a Claude Code entry still reads it. Otherwise nothing is written, so the
+// token isn't put on disk for users who don't use Claude Code. Returns whether
+// the file was written.
+export async function syncClaudeHeaders(token: string): Promise<boolean> {
+  if (
+    !existsSync(claudeHeadersFile()) &&
+    !(await claudeCodeHelpers()).includes(claudeHeadersHelper())
+  ) {
     return false;
   }
-  for (const port of new Set(ports)) {
-    if (port !== undefined && (await serves(port))) {
-      await writeClaudeHeaders(token);
-      return true;
-    }
-  }
-  await rm(claudeHeadersFile(), { force: true });
-  return false;
+  await writeClaudeHeaders(token);
+  return true;
 }

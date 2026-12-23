@@ -126,20 +126,12 @@ async function claudeCodeEntries(): Promise<Entry[]> {
   });
 }
 
-// The ports of Claude Code's user-scope entries whose headersHelper is this
-// command, undefined for an entry whose URL isn't a local /mcp one. Undefined
-// when ~/.claude.json can't be read, so a file Claude Code is part way through
-// writing isn't taken as having no entries.
-export async function claudeCodePortsFor(
-  helper: string,
-): Promise<(number | undefined)[] | undefined> {
-  const config = await readJson(claudeCodeFile());
-  if (config === undefined) {
-    return undefined;
-  }
-  return servers(config)
-    .filter(([, server]) => server?.headersHelper === helper)
-    .map(([, server]) => localMcpPort(server?.url));
+// The headersHelper commands of Claude Code's user-scope entries, so a token
+// file an entry reads can be made again when it has gone
+export async function claudeCodeHelpers(): Promise<string[]> {
+  return servers(await readJson(claudeCodeFile()))
+    .map(([, server]) => server?.headersHelper)
+    .filter((helper): helper is string => typeof helper === "string");
 }
 
 // The mcp-remote bridge: the URL is one of the args, and the header is an
@@ -227,26 +219,18 @@ async function codexEntries(): Promise<Entry[]> {
   return text === undefined ? [] : parseCodexEntries(text);
 }
 
-// The port of a local http://…/mcp URL, else undefined
-function localMcpPort(url: unknown): number | undefined {
-  if (typeof url !== "string") {
-    return undefined;
-  }
+function servesPort(url: string, port: number): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "http:" &&
+    return (
+      parsed.protocol === "http:" &&
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
-      parsed.port !== "" &&
+      parsed.port === String(port) &&
       parsed.pathname.replace(/\/$/, "") === "/mcp"
-      ? Number(parsed.port)
-      : undefined;
+    );
   } catch {
-    return undefined;
+    return false;
   }
-}
-
-function servesPort(url: string, port: number): boolean {
-  return localMcpPort(url) === port;
 }
 
 const READERS: { [agent in AgentId]: () => Promise<Entry[]> } = {

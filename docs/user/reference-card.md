@@ -180,7 +180,6 @@ whole file run.
 | MCP.TakeOver                      |              | src/services/mcp/mcpServer.ts            |
 | MCP.AutoTakeOver                  |              | src/services/mcp/mcpServer.ts            |
 | MCP.UnprovenServer                |              | src/services/mcp/mcpServer.ts            |
-| MCP.TokenReplaced                 |              | src/services/mcp/mcpServer.ts            |
 | ¦                                 |              |                                          |
 | Connection.Create.kdb             |              | src/commands/serverCommand.ts            |
 | Connection.Edit.kdb               |              | src/commands/serverCommand.ts            |

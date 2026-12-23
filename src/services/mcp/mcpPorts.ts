@@ -113,21 +113,16 @@ type McpHealth = {
   connected?: boolean;
 };
 
-export type PortOwner = "me" | "other user" | "unknown";
-
-// What a probe found on the port: one of the user's windows, proved by the
-// window key (or run as this OS user), a program that says it's a kdb MCP
-// server but couldn't prove it, or neither. otherUser: the port is known to
-// belong to another OS user, rather than its owner being unknown. owner: which
-// OS user runs the other program, since one that doesn't answer as kdb-mcp may
-// still have been sent agents' tokens.
+// What a probe found on the port: a kdb MCP server that proved it holds the
+// token (or runs as this OS user), a program that says it's one but couldn't
+// prove it, or neither. otherUser: the port is known to belong to another OS
+// user, rather than its owner being unknown.
 export type HealthProbe =
   | { kind: "kdb"; health: McpHealth }
   | { kind: "unproven"; otherUser: boolean }
-  | { kind: "other"; owner: PortOwner }
-  // Nothing listened by the time the probe connected: the holder let the
-  // port go after the bind failed
-  | { kind: "free" };
+  | { kind: "other" };
+
+type PortOwner = "me" | "other user" | "unknown";
 
 // Which OS user listens on the port, from /proc/net/tcp and tcp6 on Linux
 // (shared servers, SSH hosts and WSL). Elsewhere it's unknown.
@@ -166,25 +161,20 @@ export function isHealthChallenge(challenge: unknown): challenge is string {
   return typeof challenge === "string" && CHALLENGE.test(challenge);
 }
 
-// The answer to a /health challenge. Only a window holding the window key can
-// work it out, and the key itself never leaves. That key is kept in
-// SecretStorage, which every one of the user's windows shares and no agent
-// is given, unlike the token, which agents send to whatever holds their port.
-// The port is part of it, so a program on this port can't pass the challenge
-// on to a kdb server on another port and return its answer.
-export function healthProof(key: string, port: number, challenge: string) {
-  return createHmac("sha256", key)
+// The answer to a /health challenge. Only a server holding the token can work
+// it out, and the token itself never leaves. The port is part of it, so a
+// program on this port can't pass the challenge on to a kdb server on another
+// port and return its answer.
+export function healthProof(token: string, port: number, challenge: string) {
+  return createHmac("sha256", token)
     .update(`kdb-mcp-health:${port}:${challenge}`)
     .digest("hex");
 }
 
-// "refused" when nothing listens on the port; undefined when the holder
-// doesn't answer in time or drops the connection
 function call(
   port: number,
   path: string,
-  timeout: number,
-): Promise<{ status: number; body: string } | "refused" | undefined> {
+): Promise<{ status: number; body: string } | undefined> {
   return new Promise((resolve) => {
     const req = request(
       {
@@ -192,7 +182,7 @@ function call(
         port,
         path,
         method: "GET",
-        timeout,
+        timeout: 1000,
       },
       (res) => {
         let text = "";
@@ -204,9 +194,7 @@ function call(
       },
     );
     req.on("timeout", () => req.destroy());
-    req.on("error", (error: NodeJS.ErrnoException) =>
-      resolve(error.code === "ECONNREFUSED" ? "refused" : undefined),
-    );
+    req.on("error", () => resolve(undefined));
     req.end();
   });
 }
@@ -214,53 +202,38 @@ function call(
 // Every OS user shares 127.0.0.1, so on a shared machine another account's
 // program can hold the port and claim to be a kdb MCP server. The probe sends
 // a fresh random challenge and accepts the answer with the right proof for
-// the window key (see healthProof), so the key is never sent and a recorded
-// answer can't be replayed. Without the proof it accepts a server this OS user
-// runs (see portOwner).
+// the token, so the token is never sent and a recorded answer can't be
+// replayed. Without the proof it accepts a server this OS user runs (see
+// portOwner).
 export async function probeHealth(
   port: number,
-  key: string,
+  token: string,
 ): Promise<HealthProbe> {
   const challenge = randomBytes(32).toString("hex");
-  const other = async (): Promise<HealthProbe> => ({
-    kind: "other",
-    owner: await portOwner(port),
-  });
-  const path = `/health?challenge=${challenge}`;
-  // A window whose extension host is busy (say, with a large result) can
-  // take more than a second to answer, so one that doesn't is asked again
-  // and given longer before it counts as another program
-  let res = await call(port, path, 1000);
-  if (res === undefined) {
-    res = await call(port, path, 5000);
-  }
-  if (res === "refused") {
-    return { kind: "free" };
-  }
+  const res = await call(port, `/health?challenge=${challenge}`);
   if (res?.status !== 200) {
-    return other();
+    return { kind: "other" };
   }
   let health: (McpHealth & { proof?: unknown }) | undefined;
   try {
     health = JSON.parse(res.body);
   } catch {
-    return other();
+    return { kind: "other" };
   }
   if (health?.server !== "kdb-mcp") {
-    return other();
+    return { kind: "other" };
   }
   if (typeof health.workspace !== "string") {
     return { kind: "unproven", otherUser: false };
   }
-  const expected = Buffer.from(healthProof(key, port, challenge));
+  const expected = Buffer.from(healthProof(token, port, challenge));
   const given = Buffer.from(
     typeof health.proof === "string" ? health.proof : "",
   );
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
     // A program run as this OS user is trusted as much as the user, so a
-    // window running an older kdb extension (no proof), or one whose key
-    // another window has just replaced, still counts as one of the user's
-    // windows
+    // window running an older kdb extension (no proof), or one whose token
+    // just changed, still counts as one of the user's windows
     const owner = await portOwner(port);
     if (owner !== "me") {
       return { kind: "unproven", otherUser: owner === "other user" };
