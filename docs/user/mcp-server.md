@@ -65,15 +65,6 @@ your data. If you want to be sure it uses them, mention it, for example "use
   a time, so agents only reach the connections in that window. To move it,
   choose **Serve from this window** in the window you want.
 - **Run Python or SQL.** `run_q` takes q only.
-- **Run your files in the extension.** It can't run your q files, workbooks,
-  notebooks or `.kxquery` files the way you do, and its results don't appear in
-  the KDB Results panel. An agent that can read your workspace, such as Claude
-  Code, can still copy q from a file and send it through `run_q`.
-- **Connect for you.** It can't start a q process, connect to one or log in.
-- **Cancel a query.** A query that runs too long keeps running in q unless the
-  process has a timeout set (see [below](#stop-long-running-queries)).
-- **Return unlimited output.** Results longer than `kdb.mcp.maxOutputChars` are
-  cut short, and the agent is told to narrow its query.
 
 ## Set up your agent
 
