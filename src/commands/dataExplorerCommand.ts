@@ -11,8 +11,15 @@
  * specific language governing permissions and limitations under the License.
  */
 
-import { randomUUID } from "crypto";
-import { Position, Range, TextEditor, Uri, window } from "vscode";
+import { createHash, randomUUID } from "crypto";
+import {
+  ColorThemeKind,
+  Position,
+  Range,
+  TextEditor,
+  Uri,
+  window,
+} from "vscode";
 
 import { contextAbove } from "./serverCommand";
 import { getServerForUri, resolveRunTarget } from "./workspaceCommand";
@@ -23,11 +30,14 @@ import {
 import { LocalConnection } from "../classes/localConnection";
 import { ext } from "../extensionVariables";
 import {
+  DrillRange,
   ColumnAttribute,
   DrillStep,
   EXPLORER_PAGE_SIZE as PAGE_SIZE,
   isDrillPath,
   isDrillStep,
+  isPath,
+  PathStep,
   ExplorerColumn,
   ExplorerColumnContext,
   ExplorerLanguage,
@@ -35,6 +45,19 @@ import {
   ExplorerRun,
   ExplorerState,
   ExplorerTable,
+  ExplorerPlot,
+  DrawnSettings,
+  DrawnType,
+  isDrawnType,
+  isPlotType,
+  PLOT_TYPES,
+  PlotData,
+  plotLabel,
+  PlotLayout,
+  PlotResult,
+  PlotSize,
+  PlotType,
+  plotTypeOf,
   SortDirection,
 } from "../models/dataExplorer";
 import { isErrorResult, queryConstants } from "../models/queryResult";
@@ -53,10 +76,18 @@ import {
   isKxdaNotLoaded,
   KxdaCrumb,
   KxdaInfo,
+  kxdaPlottedCall,
   KxdaLoaded,
   isKxdaMiss,
 } from "../utils/kxda";
 import { MessageKind, notify } from "../utils/notifications";
+import { PlotColumns, plotKind } from "../utils/plotKinds";
+import {
+  isBinnable,
+  plotErrorHint,
+  plotLayout,
+  pngLayout,
+} from "../utils/plots";
 import {
   formatScratchpadError,
   needsScratchpad,
@@ -195,6 +226,8 @@ export interface AgentShown {
   ran?: ExplorerRun;
   /** The agent's id for the query the tab shows, when it is kept on q */
   id?: string;
+  /** What the plot drew, when the update drew it */
+  plot?: PlotResult;
 }
 
 /**
@@ -235,7 +268,7 @@ export async function showAgentQuery(
 // this again with a new path, and runs its query bar's q with runFromBar.
 async function showInExplorer(
   source: ExplorerSource,
-  path: DrillStep[],
+  path: PathStep[],
 ): Promise<ExplorerResult | undefined> {
   const kept: Kept = { trail: [] };
   if (!source.query.trim()) {
@@ -245,7 +278,7 @@ async function showInExplorer(
     return empty;
   }
   const setResult = openTab(source, path, kept);
-  const shown = await runInto(kept, source, path);
+  const shown = await runInto(kept, source, drillsOf(path));
   return settle(shown, setResult) ? shown.result : undefined;
 }
 
@@ -254,7 +287,7 @@ async function showInExplorer(
 // knows of its result kept on q, and a run it has already.
 function openTab(
   source: ExplorerSource,
-  path: DrillStep[],
+  path: PathStep[],
   kept: Kept,
   result: ExplorerResult = { kind: "running" },
 ): ResultSetter {
@@ -267,6 +300,7 @@ function openTab(
       path,
       result,
       ...(kept.ran && { ran: kept.ran }),
+      ...(plots.has(source) && { plot: plots.get(source) }),
     },
     tabHandlers(source, kept, () => setResult),
   );
@@ -325,6 +359,17 @@ export interface AgentUpdate {
   sort?: { field: string; direction?: SortDirection };
   /** The page to show, from 0 */
   page?: number;
+  /**
+   * Shows the value as a plot type, and changes the settings of the plot
+   * type it then shows
+   */
+  plot?: { type?: PlotType; settings?: unknown };
+  /**
+   * Drills into the plot's rows at x, y, as it's drawn before this: a
+   * heatmap's cell, or a band or block of its cells when either is a run of
+   * bins or left out
+   */
+  plotDrill?: { x?: DrillRange; y?: DrillRange };
 }
 
 /** What the tab keeps on q, for an agent's get info */
@@ -335,12 +380,16 @@ export interface AgentTab {
   key: string;
   query: string;
   connLabel: string;
-  path: DrillStep[];
+  path: PathStep[];
   /** The step of the trail the tab shows, and what q said of it */
   step: number;
   info: KxdaInfo;
   sort?: { field: string; direction: SortDirection };
   ran?: ExplorerRun;
+  /** How the tab shows the value */
+  plotType: PlotType;
+  /** Each plot type's settings and what was last drawn, once there are some */
+  plot?: ExplorerPlot;
 }
 
 /** The tab, if its result is kept on q */
@@ -360,16 +409,43 @@ export function agentTab(): AgentTab | undefined {
     info: cached.info,
     sort: cached.sort,
     ran: tab.kept.ran,
+    plotType: plotTypeOf(pathOf(tab.kept.trail)),
+    plot: plots.get(tab.source),
   };
 }
 
 // The drills of a trail, as the tab's path shows them
-function pathOf(trail: KxdaCrumb[]): DrillStep[] {
-  return trail.flatMap((crumb) =>
-    "drill" in crumb
-      ? [{ row: crumb.drill.row, field: crumb.drill.column }]
-      : [],
-  );
+function pathOf(trail: KxdaCrumb[]): PathStep[] {
+  return trail.flatMap((crumb) => {
+    const step = stepOf(crumb);
+    return step ? [step] : [];
+  });
+}
+
+// A crumb as a step of the tab's path; a sort is none, as it belongs to the
+// level it sorts
+function stepOf(crumb: KxdaCrumb): PathStep | undefined {
+  if ("drill" in crumb) {
+    return { row: crumb.drill.row, field: crumb.drill.column };
+  }
+  if ("plotType" in crumb) {
+    return { plotType: crumb.plotType as PlotType };
+  }
+  if ("bounds" in crumb) return { bounds: crumb.bounds };
+  return undefined;
+}
+
+// A step of the tab's path as the crumb kxda takes for it
+function crumbOf(step: PathStep): KxdaCrumb {
+  if ("plotType" in step) return { plotType: step.plotType };
+  if ("bounds" in step) return { bounds: step.bounds };
+  return { drill: { row: step.row, column: step.field } };
+}
+
+// The drills into cells along a path, for a query run again in place of a
+// result kept on q, which has no plot types or bounds
+function drillsOf(path: PathStep[]): DrillStep[] {
+  return path.filter(isDrillStep);
 }
 
 /**
@@ -406,6 +482,51 @@ export async function updateAgentTab(
     }
     path = [...path, update.drill];
   }
+  const unchanged = (message: string): AgentShown => ({
+    result: {
+      kind: "error",
+      message: `${message}\n${ran ? "The query ran, and the tab shows its result." : "The tab is unchanged."}`,
+    },
+  });
+  if (update.plot?.type !== undefined) {
+    if (!isPlotType(update.plot.type)) {
+      return unchanged(
+        `A plot type is one of ${PLOT_TYPES.map((plot) => `"${plot.type}"`).join(", ")}.`,
+      );
+    }
+    if (plotTypeOf(path) !== update.plot.type) {
+      path = [...path, { plotType: update.plot.type }];
+    }
+  }
+  // Drawn as the agent gave them, so a column that can't be binned is
+  // reported rather than fitted away
+  let asked: DrawnSettings | undefined;
+  if (update.plot?.settings !== undefined) {
+    const type = plotTypeOf(path);
+    if (!isDrawnType(type)) {
+      return unchanged(
+        'Plot settings are for a plot, and the tab shows a table: give the plot type too, such as "heatmap".',
+      );
+    }
+    const settings = plotKind(type).apply(
+      settingsFor(source, type, cached.info),
+      update.plot.settings,
+    );
+    if (typeof settings === "string") return unchanged(settings);
+    plots.set(source, withSettings(source, type, settings));
+    asked = settings;
+  }
+  if (update.plotDrill) {
+    const drilled = plotDrillPath(
+      source,
+      update.plotDrill.x,
+      update.plotDrill.y,
+      path,
+    );
+    if (typeof drilled === "string") return unchanged(drilled);
+    path = drilled;
+  }
+  const plotAsked = !!update.plot || !!update.plotDrill;
   let trail = trailTo(kept.trail, path);
   if (update.sort) {
     trail = withSort(trail, update.sort.field, update.sort.direction);
@@ -413,8 +534,16 @@ export async function updateAgentTab(
   const moved = JSON.stringify(trail) !== JSON.stringify(kept.trail);
   const page = update.page ?? 0;
   if (!moved && update.page === undefined) {
-    // Nothing more to change: what the tab shows already
-    return ran ?? { result: tab.result, ran: kept.ran, id: queryIdOf(source) };
+    // Nothing more to change: what the tab shows already, but a plot asked
+    // for is drawn
+    const shown = ran ?? {
+      result: tab.result,
+      ran: kept.ran,
+      id: queryIdOf(source),
+    };
+    return plotAsked
+      ? { ...shown, plot: await redrawPlot(agent.bound, asked) }
+      : shown;
   }
   const pathMoved = JSON.stringify(path) !== JSON.stringify(pathOf(kept.trail));
   const next: Kept = pathMoved ? { ...kept } : kept;
@@ -444,7 +573,44 @@ export async function updateAgentTab(
     result = await readPage(at, page * PAGE_SIZE);
   }
   if (!setResult(result, next.ran)) return undefined;
-  return { result, ran: next.ran, id: queryIdOf(source) };
+  // The plot follows the value shown, and draws what was asked of it
+  const plot =
+    plotAsked || pathMoved ? await redrawPlot(agent.bound, asked) : undefined;
+  return { result, ran: next.ran, id: queryIdOf(source), plot };
+}
+
+/**
+ * The plot the tab shows, as a PNG data URL, or a message saying why there's
+ * none
+ */
+export function agentPlotImage(): { image: string } | { message: string } {
+  const tab = shownTab;
+  if (!tab || !DataExplorerPanel.tabId()) {
+    return { message: "No Data Explorer tab is open." };
+  }
+  const path = DataExplorerPanel.snapshot()?.state.path ?? [];
+  if (plotTypeOf(path) === "table") {
+    return {
+      message:
+        "The tab shows a table, not a plot. Read its data with the data expression get_data_explorer_state gives, through run_q.",
+    };
+  }
+  const type = plotTypeOf(path);
+  const label = plotLabel(type).toLowerCase();
+  const result = plots.get(tab.source)?.result;
+  switch (result?.kind) {
+    case "image":
+      if (result.data.type === type) return { image: result.image };
+      return { message: `The ${label} hasn't been drawn yet.` };
+    case "running":
+      return {
+        message: `The ${label} is still being drawn. Call get_data_explorer_state, then try again.`,
+      };
+    case "error":
+      return { message: `The ${label} couldn't be drawn:\n${result.message}` };
+    default:
+      return { message: `The ${label} hasn't been drawn yet.` };
+  }
 }
 
 // Runs the source's query, drilled down `path`, for the tab: `kept` takes
@@ -591,6 +757,12 @@ function tabHandlers(
       void (kept.cached
         ? drillKept(source, kept, path)
         : showInExplorer(source, path)),
+    plotType: (type) => void changePlotType(source, kept, type),
+    plotSettings: (type, settings) =>
+      void changePlotSettings(source, type, settings),
+    plot: (type, settings) => void plotFromForm(source, type, settings),
+    plotDrill: (x, y) => void drillPlot(source, kept, x, y),
+    plotSize: setPlotSize,
     run: (query) => void runFromBar(source, query, kept, setter),
     page: (page) => {
       const { cached, ran } = kept;
@@ -607,16 +779,388 @@ function tabHandlers(
   };
 }
 
+// --- Plots ------------------------------------------------------------------
+
+// Each query's plots: each plot type's settings, and what was last drawn.
+// Drilling and going back keep them; a new query starts without.
+const plots = new WeakMap<ExplorerSource, ExplorerPlot>();
+
+// Counts the draws begun, so one that finishes after a later one began, or
+// after the tab moved on, is dropped
+let draws = 0;
+
+// The plots last drawn, oldest first, so going back up a drill shows the one
+// drawn before without matplotlib. Each is found by what the picture is
+// drawn from: q's data (which is made again each time, for .kxda.plotted),
+// the settings, the theme and the size. Any of them changed, as when the
+// data on q has, and it is drawn again.
+const DRAWN_KEPT = 10;
+const pictures = new Map<string, { image: string; layout: PlotLayout }>();
+
+function drawnKey(
+  data: PlotData,
+  settings: DrawnSettings,
+  dark: boolean,
+  layout: PlotLayout,
+): string {
+  const size = [layout.cssWidth, layout.cssHeight, layout.scale];
+  return createHash("sha256")
+    .update(JSON.stringify({ data, settings, dark, size }))
+    .digest("base64");
+}
+
+// The plot drawn for `key`, now the latest used
+function drawnBefore(key: string) {
+  const found = pictures.get(key);
+  if (found) {
+    pictures.delete(key);
+    pictures.set(key, found);
+  }
+  return found;
+}
+
+function keepDrawn(
+  key: string,
+  picture: { image: string; layout: PlotLayout },
+) {
+  pictures.set(key, picture);
+  for (const old of pictures.keys()) {
+    if (pictures.size <= DRAWN_KEPT) break;
+    pictures.delete(old);
+  }
+}
+
+// The space the webview last said it has for a plot, which the next one is
+// drawn to fill
+let plotSize: PlotSize | undefined;
+
+function setPlotSize(size: unknown) {
+  const { width, height, scale } = (size ?? {}) as Partial<PlotSize>;
+  if ([width, height, scale].every((n) => typeof n === "number" && n > 0)) {
+    plotSize = { width: width!, height: height!, scale: scale! };
+    clearTimeout(growTimer);
+    growTimer = setTimeout(growPlot, GROW_MS);
+  }
+}
+
+// How long the space must stay as it is, as while a window is dragged
+// larger, before the plot is drawn again to fill it
+const GROW_MS = 400;
+let growTimer: NodeJS.Timeout | undefined;
+
+// Draws the plot shown again, with the settings it was drawn with, when its
+// space has grown past the size it was drawn at, as when the window is
+// restored: a smaller space only shrinks the image to fit. The image stays
+// while it is drawn.
+function growPlot() {
+  const tab = shownTab;
+  const result = tab && plots.get(tab.source)?.result;
+  if (!tab || result?.kind !== "image") return;
+  const type = plotTypeOf(DataExplorerPanel.snapshot()?.state.path ?? []);
+  if (type !== result.data.type) return;
+  const want = plotLayout(plotSize);
+  const drawn = result.layout;
+  if (
+    want.cssWidth <= drawn.cssWidth + GROW_SLACK &&
+    want.cssHeight <= drawn.cssHeight + GROW_SLACK &&
+    want.scale <= drawn.scale
+  ) {
+    return;
+  }
+  void drawPlot(tab, type, result.settings, undefined, true);
+}
+
+// Pixels the space can grow by before the plot is drawn again
+const GROW_SLACK = 16;
+
+/** The columns of the value a tab shows that a plot can bin */
+function plotColumns(info?: KxdaInfo): PlotColumns {
+  if (!info || info.kind !== "table") return { binnable: [] };
+  const names = (keep: (type: number) => boolean) =>
+    info.columns.filter((column) => keep(column.type)).map((c) => c.name);
+  return { binnable: names(isBinnable) };
+}
+
+// The query's settings for plot type `type`, any column the value shown
+// hasn't, as after going back up a drill, replaced
+function settingsFor(
+  source: ExplorerSource,
+  type: DrawnType,
+  info?: KxdaInfo,
+): DrawnSettings {
+  const kind = plotKind(type);
+  const columns = plotColumns(info);
+  const settings = plots.get(source)?.settings[type];
+  return settings ? kind.fit(settings, columns) : kind.defaults(columns);
+}
+
+// The query's plots with `type`'s settings replaced, and what was drawn
+// replaced when `result` is given
+function withSettings(
+  source: ExplorerSource,
+  type: DrawnType,
+  settings: DrawnSettings,
+  result?: PlotResult,
+): ExplorerPlot {
+  const plot = plots.get(source);
+  return {
+    settings: { ...plot?.settings, [type]: settings },
+    result: result ?? plot?.result ?? { kind: "idle" },
+  };
+}
+
+function setPlot(source: ExplorerSource, plot: ExplorerPlot) {
+  plots.set(source, plot);
+  if (shownTab?.source === source) DataExplorerPanel.setPlot(plot);
+}
+
+function isDark() {
+  const kind = window.activeColorTheme.kind;
+  return kind === ColorThemeKind.Dark || kind === ColorThemeKind.HighContrast;
+}
+
+/**
+ * Draws the tab's plot of type `type` with `settings` over the value it
+ * shows: q reduces the rows it keeps (.kxda.bins for a heatmap), and
+ * matplotlib, through PyKX, draws what q made. `bound`
+ * bounds each call, by an agent's timeout. `quiet` draws it again to fill a
+ * larger space: the image shown stays meanwhile, and if the draw fails. Resolves
+ * with what it drew, or undefined when the tab moved on, or another draw
+ * began, first.
+ */
+async function drawPlot(
+  tab: ShownTab,
+  type: DrawnType,
+  settings: DrawnSettings,
+  bound: <T>(run: Promise<T>) => Promise<T> = (run) => run,
+  quiet = false,
+): Promise<PlotResult | undefined> {
+  const draw = ++draws;
+  const { source, kept } = tab;
+  const cached = kept.cached;
+  const kind = plotKind(type);
+  const stale = () => draw !== draws || shownTab !== tab;
+  const finish = (result: PlotResult) => {
+    if (stale() || (quiet && result.kind === "error")) return undefined;
+    // Once drawing, the form's settings may have changed: only the result
+    // is new. Drawn again to fill the space, the form keeps what it has.
+    const plot = plots.get(source);
+    setPlot(
+      source,
+      plot &&
+        (quiet || (result.kind !== "running" && plot.result.kind === "running"))
+        ? { ...plot, result }
+        : withSettings(source, type, settings, result),
+    );
+    return result;
+  };
+  if (!cached) {
+    return finish({
+      kind: "error",
+      message: `A ${plotLabel(type).toLowerCase()} is drawn from the result the Data Explorer keeps on q, and this tab's result isn't kept there. Run the query from a q editor on a kdb+ connection with Ctrl+Alt+D.`,
+    });
+  }
+  const why = kind.unplottable(settings, plotColumns(cached.info));
+  if (why) return finish({ kind: "error", message: why });
+  // Drawn again to fill the space, the image shown stays until the new one
+  if (!quiet) finish({ kind: "running" });
+
+  const { conn, tabId, info } = cached;
+  let result: PlotResult;
+  try {
+    const data = kind.parse(
+      await bound(conn.kxdaCall(kind.call(tabId, info.step, settings))),
+    );
+    // A later draw's bins may have replaced what Python would read
+    if (stale()) return undefined;
+    if (!data) {
+      result = {
+        kind: "error",
+        message:
+          "The kxda module gave plot data the Data Explorer could not read.",
+      };
+    } else {
+      const layout = plotLayout(plotSize);
+      const dark = isDark();
+      const key = drawnKey(data, settings, dark, layout);
+      const seen = drawnBefore(key);
+      const drawn = seen
+        ? undefined
+        : await bound(
+            conn.executeQuery(
+              kind.python(kxdaPlottedCall(tabId), settings, dark, layout),
+              ".",
+              false,
+              true,
+            ),
+          );
+      const image =
+        seen?.image ??
+        (drawn === undefined || isErrorResult(drawn)
+          ? undefined
+          : resultToBase64(drawn));
+      if (image) {
+        // Where constrained layout put the axes, around their labels
+        const placed = seen?.layout ?? { ...layout, ...pngLayout(image) };
+        // A draw begun since may have changed what Python read
+        if (!seen && draw === draws) {
+          keepDrawn(key, { image, layout: placed });
+        }
+        result = { kind: "image", image, data, settings, layout: placed };
+      } else {
+        const error = isErrorResult(drawn)
+          ? drawn
+          : "matplotlib didn't return an image.";
+        // The Python reads the plot's data with a .kxda call, whose q error
+        // PyKX raises: a .kxda without it is explained as a call's would be
+        const missing = /QError: (\.kxda\.(\w+))\s*$/m.exec(error);
+        const failed = missing
+          ? cacheError(conn, `'${missing[1]}`, missing[2])
+          : undefined;
+        const hint = plotErrorHint(error);
+        result = {
+          kind: "error",
+          message:
+            failed?.kind === "error"
+              ? failed.message
+              : hint
+                ? `${hint}\n\n${error}`
+                : error,
+        };
+      }
+    }
+  } catch (error) {
+    const failed = cacheError(conn, errorMessage(error), kind.fn);
+    result = {
+      kind: "error",
+      message:
+        failed.kind === "error" || failed.kind === "expired"
+          ? failed.message
+          : errorMessage(error),
+    };
+  }
+  return finish(result);
+}
+
+/**
+ * Draws the plot of what the tab shows when its plot type is one drawn, as
+ * after the plot type changed, a drill or going back: with `settings` when
+ * given, as they are, or else the query's, fitted to the value shown.
+ * Resolves as drawPlot does, or with undefined when the tab shows a table.
+ */
+async function redrawPlot(
+  bound?: <T>(run: Promise<T>) => Promise<T>,
+  settings?: DrawnSettings,
+): Promise<PlotResult | undefined> {
+  const tab = shownTab;
+  if (!tab) return undefined;
+  const type = plotTypeOf(DataExplorerPanel.snapshot()?.state.path ?? []);
+  if (!isDrawnType(type)) return undefined;
+  return drawPlot(
+    tab,
+    type,
+    settings ?? settingsFor(tab.source, type, tab.kept.cached?.info),
+    bound,
+  );
+}
+
+// Shows the value as another plot type, a step on the tab's path that going
+// back takes off: the table of its rows, or a plot of them, drawn at once
+async function changePlotType(
+  source: ExplorerSource,
+  kept: Kept,
+  type: PlotType,
+) {
+  const tab = shownTab;
+  const shown = DataExplorerPanel.snapshot()?.state;
+  if (!isPlotType(type) || tab?.source !== source || !shown) return;
+  if (plotTypeOf(shown.path) === type) return;
+  const path = [...shown.path, { plotType: type }];
+  if (kept.cached) {
+    await drillKept(source, kept, path);
+  } else {
+    openTab(source, path, kept, tab.result);
+    void redrawPlot();
+  }
+}
+
+// Keeps a plot form's settings as the user changes them, so an agent reads
+// what the form shows; nothing is drawn until Plot is clicked
+function changePlotSettings(
+  source: ExplorerSource,
+  type: DrawnType,
+  change: unknown,
+) {
+  const info = shownTab?.kept.cached?.info;
+  const settings = plotKind(type).apply(
+    settingsFor(source, type, info),
+    change,
+  );
+  if (typeof settings === "string") return;
+  const next = withSettings(source, type, settings);
+  plots.set(source, next);
+  if (shownTab?.source === source) DataExplorerPanel.keepPlot(next);
+}
+
+// Plot, clicked: draws the plot with the form's settings
+function plotFromForm(
+  source: ExplorerSource,
+  type: DrawnType,
+  change: unknown,
+) {
+  const tab = shownTab;
+  if (tab?.source !== source) return;
+  const info = tab.kept.cached?.info;
+  const settings = plotKind(type).apply(
+    settingsFor(source, type, info),
+    change,
+  );
+  if (typeof settings === "string") {
+    setPlot(source, {
+      settings: plots.get(source)?.settings ?? {},
+      result: { kind: "error", message: settings },
+    });
+    return;
+  }
+  void drawPlot(tab, type, settings);
+}
+
+// The path drilled into the rows at x, y of the plot shown (a heatmap's
+// cell, band or block): a bounds step on the value shown, or a message saying
+// why there's none
+function plotDrillPath(
+  source: ExplorerSource,
+  x?: DrillRange,
+  y?: DrillRange,
+  base: PathStep[] = DataExplorerPanel.snapshot()?.state.path ?? [],
+): PathStep[] | string {
+  const plot = plots.get(source)?.result;
+  if (plot?.kind !== "image" || plot.data.type !== plotTypeOf(base)) {
+    return "The tab doesn't show a plot to drill into: draw one first.";
+  }
+  const bounds = plotKind(plot.data.type).drill(plot.data, x, y);
+  return typeof bounds === "string" ? bounds : [...base, { bounds }];
+}
+
+// A click on a plot: shows the rows under it, as the plot redrawn over them
+async function drillPlot(
+  source: ExplorerSource,
+  kept: Kept,
+  x: number,
+  y?: number,
+) {
+  if (!kept.cached || shownTab?.source !== source) return;
+  const path = plotDrillPath(source, x, y);
+  if (typeof path === "string") return;
+  await drillKept(source, kept, path);
+}
+
 // Runs the query again when its kept result has gone, then takes the tab
 // back down its trail: the same sorts and drills, on the new result. The
 // user clicks Run again, so it runs as theirs, even on a tab an agent opened.
 async function rerunKept(source: ExplorerSource, kept: Kept) {
   const trail = kept.trail;
-  const path = trail.flatMap((crumb) =>
-    "drill" in crumb
-      ? [{ row: crumb.drill.row, field: crumb.drill.column }]
-      : [],
-  );
+  const path = pathOf(trail);
   const next: Kept = { trail: [] };
   const setResult = openTab(source, path, next);
   const shown = await runInto(next, source, [], true);
@@ -624,7 +1168,7 @@ async function rerunKept(source: ExplorerSource, kept: Kept) {
     shown.result = await applyTrail(next, trail);
     shown.cached = next.cached;
   }
-  settle(shown, setResult);
+  if (settle(shown, setResult)) void redrawPlot();
 }
 
 // Sorts what the tab shows of its kept result, or takes the sort off, and
@@ -650,15 +1194,12 @@ async function sortKept(
 
 // Shows the value at the end of `path` into the tab's kept result, a step
 // down or back up, without running the query again
-async function drillKept(
-  source: ExplorerSource,
-  kept: Kept,
-  path: DrillStep[],
-) {
-  if (!isDrillPath(path)) return;
+async function drillKept(source: ExplorerSource, kept: Kept, path: PathStep[]) {
+  if (!isPath(path)) return;
   const next: Kept = { ...kept };
   const setResult = openTab(source, path, next);
   setResult(await applyTrail(next, trailTo(kept.trail, path)), next.ran);
+  redrawPlot();
 }
 
 /**
@@ -693,40 +1234,51 @@ async function applyTrail(
   return readPage(kept.cached, 0);
 }
 
-// The trail with its last step's sort replaced: a sort applies to the value
-// shown, after the last drill
+// Where in the trail the sort of the value shown is, or -1: the one after the
+// last drill, whatever plot type or bounds steps follow it
+function sortAt(trail: KxdaCrumb[]) {
+  for (let at = trail.length - 1; at >= 0; at--) {
+    if ("drill" in trail[at]) break;
+    if ("sort" in trail[at]) return at;
+  }
+  return -1;
+}
+
+// The trail with the sort of the value shown replaced, where it is, so going
+// back over a later step keeps it
 function withSort(
   trail: KxdaCrumb[],
   field: string,
   direction: SortDirection | undefined,
 ): KxdaCrumb[] {
-  const last = trail[trail.length - 1];
-  const kept = last && "sort" in last ? trail.slice(0, -1) : trail;
-  return direction ? [...kept, { sort: { column: field, direction } }] : kept;
+  const at = sortAt(trail);
+  const next = [...trail];
+  next.splice(
+    at < 0 ? next.length : at,
+    at < 0 ? 0 : 1,
+    ...(direction ? [{ sort: { column: field, direction } }] : []),
+  );
+  return next;
 }
 
 // The sort of the value the trail ends at, if any
 function sortOf(trail: KxdaCrumb[]) {
-  const last = trail[trail.length - 1];
-  return last && "sort" in last
-    ? { field: last.sort.column, direction: last.sort.direction }
+  const crumb = trail[sortAt(trail)];
+  return crumb && "sort" in crumb
+    ? { field: crumb.sort.column, direction: crumb.sort.direction }
     : undefined;
 }
 
 // The trail to the value at the end of `path`: the crumbs the trail shares
 // with it, each level keeping the sort it had, then the drills it doesn't
 // have yet. Going back up keeps the sort of the level gone back to.
-function trailTo(trail: KxdaCrumb[], path: DrillStep[]): KxdaCrumb[] {
+function trailTo(trail: KxdaCrumb[], path: PathStep[]): KxdaCrumb[] {
   const next: KxdaCrumb[] = [];
   let depth = 0;
   for (const crumb of trail) {
-    if ("drill" in crumb) {
+    if (!("sort" in crumb)) {
       const step = path[depth];
-      if (
-        !step ||
-        step.row !== crumb.drill.row ||
-        step.field !== crumb.drill.column
-      ) {
+      if (!step || JSON.stringify(crumbOf(step)) !== JSON.stringify(crumb)) {
         break;
       }
       depth++;
@@ -735,9 +1287,7 @@ function trailTo(trail: KxdaCrumb[], path: DrillStep[]): KxdaCrumb[] {
   }
   // A drill's row is a position in its level's object, which a sort of that
   // level doesn't move, so every level's sort can stay
-  for (const step of path.slice(depth)) {
-    next.push({ drill: { row: step.row, column: step.field } });
-  }
+  for (const step of path.slice(depth)) next.push(crumbOf(step));
   return next;
 }
 
@@ -1027,30 +1577,45 @@ async function runOnCache(
   }
 }
 
+/**
+ * On connecting, offers to reload kxda when the process already runs an
+ * older copy of the extension's, as the Data Explorer's first query there
+ * would. Reads only: a process without kxda is left alone until it's used.
+ */
+export async function checkKxdaOnConnect(conn: LocalConnection) {
+  const loaded = await conn.peekKxda();
+  if (loaded?.how === "stale") void offerKxdaReload(conn);
+}
+
 const RELOAD_KXDA = "Reload kxda";
 const KEEP_KXDA = "Keep Using It";
 
 // The connections told this session that they run an older kxda, so the
-// notice isn't shown again on every query
+// notice isn't shown again on every query, and those whose notice is open
 const staleNoticed = new Set<string>();
+const staleShowing = new Set<string>();
 
 /**
  * Tells the user that the process runs an older copy of the extension's kxda,
- * once per connection a session, and offers to reload it, which drops every
- * result kept there. Never reloads by itself: other windows and agents may be
- * using the same process. With kdb.dataExplorer.loadBackend never, a reload,
- * which may write the new copy, isn't offered.
+ * once per connection a session, or `again` when a call has just failed for
+ * it, and offers to reload it, which drops every result kept there. Never
+ * reloads by itself: other windows and agents may be using the same process.
+ * With kdb.dataExplorer.loadBackend never, a reload, which may write the new
+ * copy, isn't offered.
  */
-async function offerKxdaReload(conn: LocalConnection) {
+async function offerKxdaReload(conn: LocalConnection, again = false) {
   const label = conn.connLabel;
-  if (staleNoticed.has(label)) return;
+  if ((staleNoticed.has(label) && !again) || staleShowing.has(label)) return;
   staleNoticed.add(label);
+  staleShowing.add(label);
   const items = loadBackendSetting() === "never" ? [] : [RELOAD_KXDA];
-  const answer = await window.showWarningMessage(
-    explainKxdaStale(label),
-    ...items,
-    KEEP_KXDA,
-  );
+  const answer = await window
+    .showWarningMessage(explainKxdaStale(label), ...items, KEEP_KXDA)
+    .then(
+      (chosen) => chosen,
+      () => undefined,
+    );
+  staleShowing.delete(label);
   if (answer !== RELOAD_KXDA) return;
   try {
     const reloaded = await conn.reloadKxda((path, update) =>
@@ -1128,6 +1693,17 @@ function cacheError(
     ? error.slice(queryConstants.error.length)
     : error;
   if (isKxdaNotLoaded(message, fn)) {
+    // An older copy of the extension's kxda, still loaded: loading it again
+    // finds the same copy, so the reload is offered again instead, now that
+    // a call needs it
+    const loaded = found ?? conn.loadedKxda();
+    if (loaded?.how === "stale") {
+      void offerKxdaReload(conn, true);
+      return {
+        kind: "error",
+        message: explainKxdaNotLoaded(message, fn, loaded),
+      };
+    }
     conn.forgetKxda();
     return { kind: "error", message: explainKxdaNotLoaded(message, fn, found) };
   }
@@ -1158,7 +1734,11 @@ function applyInfo(
     table.rows.forEach((row, at) => (row[numbers.field] = `${rowIds[at]}`));
   }
   for (const column of table.columns) {
-    const letter = info.columns.find((c) => c.name === column.field)?.attribute;
+    const kept = info.columns.find((c) => c.name === column.field);
+    if (info.kind === "table" && kept && isBinnable(kept.type)) {
+      column.binnable = true;
+    }
+    const letter = kept?.attribute;
     const attribute = ATTRIBUTES[letter ?? ""];
     if (!letter || !attribute) continue;
     column.attribute = attribute;

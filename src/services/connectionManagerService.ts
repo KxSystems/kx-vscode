@@ -16,6 +16,7 @@ import { commands } from "vscode";
 import { setActiveTarget } from "../classes/activeTarget";
 import { ConnectionConsole } from "../classes/connectionConsole";
 import { LocalConnection } from "../classes/localConnection";
+import { checkKxdaOnConnect } from "../commands/dataExplorerCommand";
 import { ext } from "../extensionVariables";
 import { InsightsNode, KdbNode } from "./kdbTreeProvider";
 import { setBackendAllowed } from "./kxdaAccess";
@@ -161,6 +162,7 @@ export class ConnectionManagementService {
           );
 
           ext.connectedConnectionList.push(localConnection);
+          void checkKxdaOnConnect(localConnection);
 
           this.connectSuccessBehaviour(connection);
         }

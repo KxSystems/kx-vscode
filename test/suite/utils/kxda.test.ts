@@ -32,7 +32,10 @@ import {
   kxdaOpenLambda,
   isKxdaMiss,
   kxdaDropCall,
+  kxdaBinsCall,
   kxdaPageCall,
+  kxdaPeekCall,
+  kxdaPlottedCall,
   kxdaRowIdsCall,
   kxdaTouchCall,
   kxdaStamp,
@@ -496,6 +499,101 @@ describe("kxda", () => {
         '.kxda.steps["tab";((enlist`sort)!enlist `column`direction!(`$"a b\\"c";`desc);(enlist`drill)!enlist `row`column!(17;`$"n"))]',
       );
     });
+
+    it("sets a plot type as a breadcrumb", () => {
+      assert.strictEqual(
+        kxdaStepsCall("tab", [{ plotType: "heatmap" }]),
+        '.kxda.steps["tab";enlist (enlist`plotType)!enlist `$"heatmap"]',
+      );
+    });
+
+    it("sets one bound as a table of one row, its values as q text", () => {
+      assert.strictEqual(
+        kxdaStepsCall("tab", [
+          {
+            bounds: [
+              {
+                column: "t",
+                minimum: "2026.01.01D00:00:00.000000001",
+                maximum: "2026.01.02D00:00:00.000000000",
+              },
+            ],
+          },
+        ]),
+        '.kxda.steps["tab";enlist (enlist`bounds)!enlist enlist `column`minimum`maximum!(`$"t";"2026.01.01D00:00:00.000000001";"2026.01.02D00:00:00.000000000")]',
+      );
+    });
+
+    it("sets several bounds as a table, numbers as text to keep every digit", () => {
+      assert.strictEqual(
+        kxdaStepsCall("tab", [
+          { plotType: "heatmap" },
+          {
+            bounds: [
+              { column: "a", minimum: 0.1234567890123, maximum: 2 },
+              { column: 'b"c', minimum: -1, maximum: 1e-7 },
+            ],
+          },
+        ]),
+        '.kxda.steps["tab";((enlist`plotType)!enlist `$"heatmap";(enlist`bounds)!enlist (`column`minimum`maximum!(`$"a";"0.1234567890123";"2");`column`minimum`maximum!(`$"b\\"c";"-1";"1e-7")))]',
+      );
+    });
+
+    it("bins a step by each axis's count or width", () => {
+      assert.strictEqual(
+        kxdaBinsCall(
+          "tab",
+          1,
+          { column: "a", scale: "linear", bins: 20 },
+          { column: "t", scale: "log", width: "0D00:05" },
+        ),
+        '.kxda.bins["tab";1;`x`y!(`column`scale`bins!(`$"a";`linear;20);`column`scale`width!(`$"t";`log;"0D00:05"))]',
+      );
+    });
+
+    it("bins by 50 with no count, and by at least one whole bin", () => {
+      const bins = (count?: number) =>
+        kxdaBinsCall(
+          "tab",
+          0,
+          { column: "a", scale: "linear", bins: count },
+          { column: "a", scale: "linear", bins: count },
+        ).match(/`bins!\(`\$"a";`linear;(\d+)\)/)?.[1];
+      assert.strictEqual(bins(), "50");
+      assert.strictEqual(bins(0), "1");
+      assert.strictEqual(bins(-3), "1");
+      assert.strictEqual(bins(7.9), "7");
+    });
+
+    it("sends a width as text, whatever it holds", () => {
+      assert.ok(
+        kxdaBinsCall(
+          "tab",
+          0,
+          { column: "a", scale: "linear", width: '1";exit 0;"' },
+          { column: "a", scale: "linear", bins: 2 },
+        ).includes(`\`width!(\`$"a";\`linear;${qString('1";exit 0;"')})`),
+      );
+    });
+
+    it("asks for the data of the plot last made", () => {
+      assert.strictEqual(kxdaPlottedCall("tab"), '.kxda.plotted["tab"]');
+    });
+  });
+
+  describe("kxdaPeekCall", () => {
+    it("asks the loader to only look, and only where there is a .kxda", () => {
+      assert.strictEqual(
+        kxdaPeekCall("kx-vscode 1.0 abc"),
+        `$[99h=type @[value;\`.kxda;()]; ${KXDA_LOADER}["kx-vscode 1.0 abc";"";0]; "none"]`,
+      );
+    });
+
+    it("sends no module text, so nothing can be written", () => {
+      assert.ok(
+        kxdaPeekCall("s").includes(`[${qString("s")};"";${KxdaMode.Look}]`),
+      );
+    });
   });
 
   describe("parseKxdaInfo", () => {
@@ -581,6 +679,7 @@ describe("kxda", () => {
         explainKxdaError("'refused"),
         explainKxdaNotLoaded(".kxda.open", "open"),
         explainKxdaNotLoaded("open", "open", { how: "found", version: "1" }),
+        explainKxdaNotLoaded("bins", "bins", { how: "stale", version: "1" }),
         KXDA_NOT_LOADED,
       ];
       for (const message of messages) {
@@ -625,13 +724,20 @@ describe("kxda", () => {
       assert.ok(message.endsWith("\nq error: 'open"));
     });
 
-    it("says the same of an older copy of its own the loader just found", () => {
-      const message = explainKxdaNotLoaded("open", "open", {
+    it("says an older copy of its own lacks the function, and how to reload it", () => {
+      const message = explainKxdaNotLoaded("bins", "bins", {
         how: "stale",
         version: "1.0",
       });
       assert.ok(!message.startsWith(KXDA_NOT_LOADED));
-      assert.match(message, /Restart the q process/);
+      assert.match(
+        message,
+        /^The kxda module on this process is an older copy than this extension ships, without \.kxda\.bins, which this needs\./,
+      );
+      assert.match(message, /Restart the q process, or choose Reload kxda/);
+      assert.match(message, /every cached Data Explorer result/);
+      assert.doesNotMatch(message, /\.Q\.m\.reuse|version 1\.0/);
+      assert.ok(message.endsWith("\nq error: 'bins"));
     });
   });
 });

@@ -21,9 +21,12 @@ import { LocalConnection } from "../../../../src/classes/localConnection";
 import * as dataExplorerCommand from "../../../../src/commands/dataExplorerCommand";
 import { ext } from "../../../../src/extensionVariables";
 import {
+  ExplorerResult,
   ExplorerState,
   ExplorerTable,
   ExplorerViewState,
+  HeatmapGrid,
+  HeatmapSettings,
 } from "../../../../src/models/dataExplorer";
 import { queryConstants } from "../../../../src/models/queryResult";
 import { DataExplorerPanel } from "../../../../src/panels/dataExplorer";
@@ -82,6 +85,70 @@ function addLocal(label: string, connected: boolean): LocalConnection {
   conn.connected = connected;
   ext.connectedConnectionList.push(conn);
   return conn;
+}
+
+// A PNG's signature and header, 900 by 560, as a data URL: enough for its size
+function pngUrl(): string {
+  const header = Buffer.alloc(25);
+  header.writeUInt32BE(13, 0);
+  header.write("IHDR", 4, "latin1");
+  header.writeUInt32BE(900, 8);
+  header.writeUInt32BE(560, 12);
+  const bytes = Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    header,
+    Buffer.alloc(4),
+  ]);
+  return `data:image/png;base64,${bytes.toString("base64")}`;
+}
+
+const PNG_URL = pngUrl();
+const TAB_KEY = "8c6b8b64-6815-6084-0a3e-178401251b68";
+
+// A heatmap of price against qty, counts[y][x]: 8 rows shown, 2 left out
+const GRID: HeatmapGrid = {
+  type: "heatmap",
+  x: { column: "price", scale: "linear", low: [0, 10], high: [9, 19] },
+  y: { column: "qty", scale: "log", low: [1, 10], high: [9, 99] },
+  counts: [
+    [1, 0],
+    [3, 4],
+  ],
+  rows: 8,
+  skipped: 2,
+};
+
+const HEATMAP: HeatmapSettings = {
+  x: { column: "price", scale: "linear", bins: 50 },
+  y: { column: "qty", scale: "log", bins: 20, width: "0.5" },
+  gradient: "linear",
+};
+
+// A tab kept on q that shows the heatmap drawn
+function heatmapTab(
+  more: Partial<dataExplorerCommand.AgentTab> = {},
+): dataExplorerCommand.AgentTab {
+  return {
+    id: TAB_KEY,
+    key: TAB_KEY,
+    query: "select from t",
+    connLabel: nodeName("local-q"),
+    path: [{ plotType: "heatmap" }],
+    step: 1,
+    info: <any>{},
+    plotType: "heatmap",
+    plot: {
+      settings: { heatmap: HEATMAP },
+      result: {
+        kind: "image",
+        image: PNG_URL,
+        data: GRID,
+        settings: HEATMAP,
+        layout: <any>{},
+      },
+    },
+    ...more,
+  };
 }
 
 function addInsightsNodeNamed(label: string): void {
@@ -239,6 +306,31 @@ describe("MCP tools", () => {
       assert.strictEqual(execute.firstCall.args[0], "1+1");
       assert.strictEqual(result.isError, false);
       assert.strictEqual(result.content[0].text, "42");
+    });
+
+    it("doesn't return a PNG's bytes, pointing to the Data Explorer instead", async () => {
+      const conn = addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      sinon
+        .stub(conn, "executeQuery")
+        .resolves(`0x89504e470d0a1a0a${"00".repeat(5000)}`);
+
+      const result = await runQ(nodeName("local-q"), "plot[]");
+
+      assert.strictEqual(result.isError, false);
+      assert.match(result.content[0].text, /^The result is a PNG image/);
+      assert.match(result.content[0].text, /show_in_data_explorer/);
+      assert.ok(!result.content[0].text.includes("0x89"));
+    });
+
+    it("returns other byte vectors as they are", async () => {
+      const conn = addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      sinon.stub(conn, "executeQuery").resolves("0x89504e47");
+
+      const result = await runQ(nodeName("local-q"), "4#0x89504e47");
+
+      assert.strictEqual(result.content[0].text, "0x89504e47");
     });
 
     it("reports a q error as an error result", async () => {
@@ -472,6 +564,195 @@ describe("MCP tools", () => {
       }
     });
 
+    it("counts the rows the page says the result holds", async () => {
+      addLocal("local-q", true);
+      await setMcpAccess(nodeName("local-q"), true);
+      sinon.stub(dataExplorerCommand, "showAgentQuery").resolves({
+        id: "tab-1",
+        result: {
+          kind: "table",
+          table: {
+            columns: [],
+            rows: [],
+            total: 9000,
+            truncated: true,
+            warnings: [],
+            page: { offset: 0, count: 600, rowIds: [] },
+          },
+        },
+      });
+
+      const reply = (await show(nodeName("local-q"), "t")).content[0].text;
+
+      assert.match(reply, /^count: 600$/m);
+    });
+
+    describe("with a plot", () => {
+      const TABLE_RESULT: ExplorerResult = {
+        kind: "table",
+        table: {
+          columns: [
+            {
+              field: "px_1",
+              name: "price",
+              type: "floats",
+              isKey: false,
+              numeric: true,
+              drillable: false,
+            },
+          ],
+          rows: [],
+          total: 7,
+          truncated: false,
+          warnings: [],
+        },
+      };
+      let conn: LocalConnection;
+      let update: sinon.SinonStub;
+      let tab: sinon.SinonStub;
+
+      beforeEach(async () => {
+        conn = addLocal("local-q", true);
+        await setMcpAccess(nodeName("local-q"), true);
+        sinon
+          .stub(dataExplorerCommand, "showAgentQuery")
+          .resolves({ id: "tab-1", result: TABLE_RESULT });
+        update = sinon.stub(dataExplorerCommand, "updateAgentTab").resolves({
+          id: "tab-1",
+          result: TABLE_RESULT,
+          plot: heatmapTab().plot!.result,
+        });
+        tab = sinon.stub(dataExplorerCommand, "agentTab").returns(heatmapTab());
+      });
+
+      function showPlot(args: Record<string, unknown>): Promise<ToolResult> {
+        return tools.get("show_in_data_explorer")!({
+          connection: nodeName("local-q"),
+          code: "t",
+          ...args,
+        });
+      }
+
+      it("draws the plot over the result, its columns named by field", async () => {
+        const result = await showPlot({
+          plot: "heatmap",
+          settings: {
+            x: { column: "price", bins: 10 },
+            y: { column: "qty", scale: "log" },
+            gradient: "log",
+          },
+        });
+
+        assert.strictEqual(result.isError, false);
+        assert.deepStrictEqual(update.firstCall.args[0], {
+          plot: {
+            type: "heatmap",
+            settings: {
+              x: { column: "px_1", bins: 10 },
+              y: { column: "qty", scale: "log" },
+              gradient: "log",
+            },
+          },
+        });
+        const reply = result.content[0].text;
+        assert.match(reply, /^plot:\n {2}type: heatmap$/m);
+        assert.match(reply, /^ {2}status: drawn$/m);
+      });
+
+      it("draws with the defaults when given no settings", async () => {
+        await showPlot({ plot: "heatmap" });
+        assert.deepStrictEqual(update.firstCall.args[0], {
+          plot: { type: "heatmap", settings: undefined },
+        });
+      });
+
+      it("shows only the table when no plot is asked for", async () => {
+        tab.returns(undefined);
+        const reply = (await showPlot({})).content[0].text;
+        sinon.assert.notCalled(update);
+        assert.match(reply, /^plot: table$/m);
+      });
+
+      it("draws nothing over a result that isn't a table", async () => {
+        (<sinon.SinonStub>dataExplorerCommand.showAgentQuery).resolves({
+          id: "tab-1",
+          result: { kind: "text", text: "42" },
+        });
+        await showPlot({ plot: "heatmap" });
+        sinon.assert.notCalled(update);
+      });
+
+      it("says the table is shown when the plot couldn't be drawn, and why", async () => {
+        update.resolves({
+          id: "tab-1",
+          result: TABLE_RESULT,
+          plot: { kind: "error", message: "no module 'matplotlib'" },
+        });
+
+        const result = await showPlot({ plot: "heatmap" });
+
+        assert.strictEqual(result.isError, true);
+        assert.strictEqual(
+          result.content[0].text,
+          "The query's result is shown in the Data Explorer as a table, but the heatmap couldn't be drawn:\n\nno module 'matplotlib'",
+        );
+      });
+
+      it("says why when the update itself failed", async () => {
+        update.resolves({ result: { kind: "error", message: "type" } });
+        const result = await showPlot({ plot: "heatmap" });
+        assert.strictEqual(result.isError, true);
+        assert.match(result.content[0].text, /couldn't be drawn:\n\ntype$/);
+      });
+
+      it("tells the agent the kxda module is out of date, so it can tell the user", async () => {
+        sinon
+          .stub(conn, "loadedKxda")
+          .returns({ how: "stale", version: "1.0" });
+
+        const drawn = (await showPlot({ plot: "heatmap" })).content[0].text;
+        assert.match(
+          drawn,
+          /^kxda: The q process runs an older copy of the kxda module/m,
+        );
+        assert.match(drawn, /Reload kxda/);
+
+        update.resolves({
+          id: "tab-1",
+          result: TABLE_RESULT,
+          plot: { kind: "error", message: "'.kxda.bins" },
+        });
+        const failed = (await showPlot({ plot: "heatmap" })).content[0].text;
+        assert.match(
+          failed,
+          /'\.kxda\.bins\n\nThe q process runs an older copy/,
+        );
+      });
+
+      it("says nothing of kxda that's up to date", async () => {
+        sinon.stub(conn, "loadedKxda").returns({ how: "found", version: "1" });
+        const reply = (await showPlot({ plot: "heatmap" })).content[0].text;
+        assert.doesNotMatch(reply, /^kxda:/m);
+      });
+
+      it("says when the plot wasn't drawn in time, the table still shown", async () => {
+        update.returns(new Promise(() => undefined));
+        const clock = sinon.useFakeTimers();
+        try {
+          const pending = showPlot({ plot: "heatmap" });
+          await clock.tickAsync(62_000);
+          const result = await pending;
+          assert.strictEqual(result.isError, true);
+          assert.match(
+            result.content[0].text,
+            /^The table is shown, but the heatmap wasn't drawn within the \d+-second limit/,
+          );
+        } finally {
+          clock.restore();
+        }
+      });
+    });
+
     it("refuses the connection once access is taken away", async () => {
       addLocal("local-q", true);
       await setMcpAccess(nodeName("local-q"), true);
@@ -634,6 +915,7 @@ describe("MCP tools", () => {
             "columns[2]{name,type}:",
             "  #,",
             "  price,floats",
+            "plot: table",
             "focusedRow: 1",
             "selectedCells: 1",
             "selected[1]{row,column,value}:",
@@ -682,6 +964,105 @@ describe("MCP tools", () => {
         assert.ok(!reply.includes("2.5"));
       });
 
+      describe("showing a heatmap", () => {
+        beforeEach(() => {
+          sinon.stub(DataExplorerPanel, "snapshot").returns({
+            state: explorer({
+              path: [
+                { plotType: "heatmap" },
+                { bounds: [{ column: "px_1", minimum: 1, maximum: 2 }] },
+              ],
+            }),
+            view: VIEW,
+          });
+          (<sinon.SinonStub>dataExplorerCommand.shownTabId).returns(TAB_KEY);
+          agentTab.returns(heatmapTab());
+        });
+
+        it("gives the path's plot types and bounds, by column name", async () => {
+          const reply = (await getState()).content[0].text;
+          assert.match(
+            reply,
+            /^path\[2\]:\n {2}\{"plotType":"heatmap"\}\n {2}\{"bounds":\[\{"column":"price","minimum":1,"maximum":2\}\]\}$/m,
+          );
+        });
+
+        it("gives the settings, what was drawn, and q for its counts", async () => {
+          const reply = (await getState()).content[0].text;
+          assert.match(reply, /^plot:\n {2}type: heatmap$/m);
+          assert.match(
+            reply,
+            /^ {2}y:\n {4}column: qty\n {4}scale: log\n {4}width: "0\.5"$/m,
+          );
+          assert.match(reply, /^ {2}gradient: linear$/m);
+          assert.match(reply, /^ {2}bins:\n {4}x: 2\n {4}y: 2$/m);
+          assert.match(reply, /^ {2}status: drawn$/m);
+          assert.match(reply, /^ {2}rows: 8$/m);
+          assert.match(reply, /^ {2}leftOut: 2$/m);
+          assert.match(
+            reply,
+            /^ {2}image:\n {4}width: 900\n {4}height: 560\n/m,
+          );
+          assert.match(
+            reply,
+            new RegExp(
+              `^ {2}counts: \\.kxda\\.plotted\\["G"\\$"${TAB_KEY}"\\]$`,
+              "m",
+            ),
+          );
+          assert.match(reply, /^ {2}note: The user sees the heatmap\./m);
+          // Not the image itself
+          assert.ok(!reply.includes(PNG_URL.split(",")[1]));
+        });
+
+        it("sums up the heatmap's bins and its fullest cells", async () => {
+          const reply = (await getState()).content[0].text;
+          assert.match(
+            reply,
+            /^summary:\n {2}x\[2\]:\n {4}\[0,9,4\]\n {4}\[10,19,4\]\n {2}y\[2\]:\n {4}\[1,9,1\]\n {4}\[10,99,7\]\n {2}cellsWithRows: 3\n {2}fullestCells\[3\]:\n {4}\{"x":\[10,19\],"y":\[10,99\],"rows":4\}$/m,
+          );
+        });
+
+        it("says when the heatmap isn't drawn yet, or why it couldn't be", async () => {
+          const tab = heatmapTab();
+          agentTab.returns({
+            ...tab,
+            plot: { ...tab.plot!, result: { kind: "running" } },
+          });
+          let reply = (await getState()).content[0].text;
+          assert.match(reply, /^ {2}status: running$/m);
+          assert.doesNotMatch(reply, /^summary:/m);
+          assert.doesNotMatch(reply, /^ {2}counts:/m);
+
+          agentTab.returns({
+            ...tab,
+            plot: { ...tab.plot!, result: { kind: "error", message: "nope" } },
+          });
+          reply = (await getState()).content[0].text;
+          assert.match(reply, /^ {2}status: error\n {2}error: nope$/m);
+        });
+
+        it("calls a picture of another plot type idle", async () => {
+          const tab = heatmapTab();
+          agentTab.returns({
+            ...tab,
+            plot: {
+              ...tab.plot!,
+              result: <any>{ ...tab.plot!.result, data: { type: "scatter" } },
+            },
+          });
+          const reply = (await getState()).content[0].text;
+          assert.match(reply, /^ {2}status: idle$/m);
+        });
+
+        it("says a table is shown as a table", async () => {
+          agentTab.returns({ ...heatmapTab(), plotType: "table" });
+          const reply = (await getState()).content[0].text;
+          assert.match(reply, /^plot: table$/m);
+          assert.doesNotMatch(reply, /^summary:/m);
+        });
+      });
+
       it("refuses a tab that is closed or replaced", async () => {
         sinon
           .stub(DataExplorerPanel, "snapshot")
@@ -716,6 +1097,84 @@ describe("MCP tools", () => {
         assert.match(reply, /^kind: running$/m);
         assert.match(reply, /^sort: none$/m);
         assert.doesNotMatch(reply, /selected/);
+      });
+    });
+
+    describe("get_plot_image", () => {
+      let image: sinon.SinonStub;
+
+      function getImage(id?: string): Promise<ToolResult> {
+        return tools.get("get_plot_image")!({ id });
+      }
+
+      beforeEach(() => {
+        image = sinon.stub(dataExplorerCommand, "agentPlotImage");
+      });
+
+      it("returns the plot shown as a PNG", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        image.returns({ image: PNG_URL });
+
+        const result = <any>await getImage();
+
+        assert.strictEqual(result.isError, undefined);
+        assert.deepStrictEqual(result.content, [
+          {
+            type: "image",
+            data: PNG_URL.split(",")[1],
+            mimeType: "image/png",
+          },
+        ]);
+      });
+
+      it("says why there's no image", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        image.returns({ message: "The heatmap hasn't been drawn yet." });
+
+        const result = await getImage("focused");
+
+        assert.strictEqual(result.isError, true);
+        assert.strictEqual(
+          result.content[0].text,
+          "The heatmap hasn't been drawn yet.",
+        );
+      });
+
+      it("refuses a tab that is closed or replaced", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+
+        const result = await getImage("tab-0");
+
+        assert.strictEqual(result.isError, true);
+        assert.match(result.content[0].text, /No Data Explorer tab has id/);
+        sinon.assert.notCalled(image);
+      });
+
+      it("says when no tab is open", async () => {
+        sinon.stub(DataExplorerPanel, "snapshot").returns(undefined);
+
+        const result = await getImage();
+
+        assert.strictEqual(result.isError, true);
+        sinon.assert.notCalled(image);
+      });
+
+      it("refuses a tab showing a connection that isn't allowed", async () => {
+        await setMcpAccess(nodeName("local-q"), false);
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+
+        const result = await getImage();
+
+        assert.strictEqual(result.isError, true);
+        sinon.assert.notCalled(image);
       });
     });
 
@@ -872,6 +1331,7 @@ describe("MCP tools", () => {
           query: "select from t",
           connLabel: nodeName("local-q"),
           path: [],
+          plotType: "table",
           step: 0,
           info: <any>{},
         };
@@ -928,6 +1388,8 @@ describe("MCP tools", () => {
             drill: { row: 3, field: "px_1" },
             sort: undefined,
             page: 2,
+            plot: undefined,
+            plotDrill: undefined,
           });
           // The agent's runs are checked through MCP, on the tab's connection
           const agent = update.firstCall.args[1];
@@ -979,6 +1441,76 @@ describe("MCP tools", () => {
           assert.match(reply, /^sort: none$/m);
         });
 
+        it("passes a plot's type and settings on, its columns by field, and a plot drill", async () => {
+          await updateWith({
+            plot: {
+              type: "heatmap",
+              x: { column: "price", bins: 10 },
+              gradient: "log",
+            },
+            plot_drill: { x: [0, 1], y: { from: 1, to: "2" } },
+          });
+
+          assert.deepStrictEqual(update.firstCall.args[0].plot, {
+            type: "heatmap",
+            settings: {
+              x: { column: "px_1", bins: 10 },
+              y: undefined,
+              gradient: "log",
+            },
+          });
+          assert.deepStrictEqual(update.firstCall.args[0].plotDrill, {
+            x: [0, 1],
+            y: { from: 1, to: "2" },
+          });
+        });
+
+        it("passes a plot type alone with no settings", async () => {
+          await updateWith({ plot: { type: "table" } });
+          assert.deepStrictEqual(update.firstCall.args[0].plot, {
+            type: "table",
+            settings: undefined,
+          });
+        });
+
+        it("says what the plot drew", async () => {
+          agentTab.onSecondCall().returns(heatmapTab());
+          const reply = (await updateWith({ plot: { type: "heatmap" } }))
+            .content[0].text;
+          assert.match(reply, /^plot:\n {2}type: heatmap$/m);
+          assert.match(reply, /^ {2}status: drawn$/m);
+          assert.match(reply, /^path\[1\]\{plotType\}:\n {2}heatmap$/m);
+        });
+
+        it("says the tab changed but the plot couldn't be drawn", async () => {
+          update.resolves({
+            id: "tab-1",
+            result: { kind: "table", table: TABLE },
+            plot: { kind: "error", message: "no pykx" },
+          });
+
+          const result = await updateWith({ plot: { type: "heatmap" } });
+
+          assert.strictEqual(result.isError, true);
+          assert.ok(
+            result.content[0].text.startsWith(
+              "The tab changed, but the plot couldn't be drawn:\n\nno pykx\n\nid: tab-1\n",
+            ),
+            result.content[0].text,
+          );
+        });
+
+        it("tells the agent the kxda module is out of date", async () => {
+          const conn = addLocal("local-q", true);
+          sinon
+            .stub(conn, "loadedKxda")
+            .returns({ how: "stale", version: "1" });
+
+          const reply = (await updateWith({ page: 0 })).content[0].text;
+
+          assert.match(reply, /^kxda: The q process runs an older copy/m);
+        });
+
         it("reports q's error, and a tab taken meanwhile", async () => {
           update.resolves({ result: { kind: "error", message: "type" } });
           const failed = await updateWith({ page: 0 });
@@ -990,6 +1522,23 @@ describe("MCP tools", () => {
           assert.strictEqual(taken.isError, true);
           assert.match(taken.content[0].text, /didn't change/);
         });
+      });
+
+      it("doesn't plot a tab that doesn't keep its result in q", async () => {
+        sinon
+          .stub(DataExplorerPanel, "snapshot")
+          .returns({ state: explorer() });
+        const update = sinon.stub(dataExplorerCommand, "updateAgentTab");
+
+        for (const request of [
+          { plot: { type: "heatmap" } },
+          { plot_drill: { x: 0, y: 0 } },
+        ]) {
+          const result = await tools.get("update_data_explorer")!(request);
+          assert.strictEqual(result.isError, true);
+          assert.match(result.content[0].text, /can only be sorted/);
+        }
+        sinon.assert.notCalled(update);
       });
 
       it("only sorts a tab that doesn't keep its result in q", async () => {

@@ -39,6 +39,7 @@ import {
   KxdaLoaded,
   kxdaLoaderCall,
   KxdaMode,
+  kxdaPeekCall,
   kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
@@ -71,6 +72,8 @@ export class LocalConnection {
   private connection?: nodeq.Connection;
   // kxda, the Data Explorer's cache, loaded at most once per connection
   private kxda?: Promise<KxdaLoaded>;
+  // What the last load of kxda found, once it has finished
+  private kxdaFound?: KxdaLoaded;
 
   constructor(
     connectionString: string,
@@ -169,7 +172,7 @@ export class LocalConnection {
       this.connection = undefined;
       this.connected = false;
     }
-    this.kxda = undefined;
+    this.forgetKxda();
   }
 
   // Loads kxda into the process as .kxda, the first time the Data Explorer is
@@ -261,6 +264,7 @@ export class LocalConnection {
       MessageKind.DEBUG,
       { logger },
     );
+    this.kxdaFound = loaded;
     return loaded;
   }
 
@@ -280,6 +284,25 @@ export class LocalConnection {
     }
   }
 
+  // Which copy of kxda the process has loaded, when it has one: as on
+  // connecting, before the Data Explorer is used. Reads only; resolves with
+  // undefined where there is none, or q can't say. What it finds stands for
+  // the load the Data Explorer would make, which would find the same copy.
+  public async peekKxda(): Promise<KxdaLoaded | undefined> {
+    if (this.kxda) return this.kxda.catch(() => undefined);
+    try {
+      const { stamp } = this.kxdaModule();
+      const loaded = parseKxdaLoaded(await this.kxdaCall(kxdaPeekCall(stamp)));
+      if (loaded && !this.kxda) {
+        this.kxdaFound = loaded;
+        this.kxda = Promise.resolve(loaded);
+      }
+      return loaded;
+    } catch {
+      return undefined;
+    }
+  }
+
   // Whether kxda has been loaded, or is loading, on this connection
   public hasKxda(): boolean {
     return this.kxda !== undefined;
@@ -289,6 +312,13 @@ export class LocalConnection {
   // call finds .kxda missing, as after a process restart.
   public forgetKxda() {
     this.kxda = undefined;
+    this.kxdaFound = undefined;
+  }
+
+  // What the load of kxda on this connection found, once it has finished:
+  // stale when the process runs an older copy of the extension's
+  public loadedKxda(): KxdaLoaded | undefined {
+    return this.kxda && this.kxdaFound;
   }
 
   // Runs `code` in `ctx` through .kxda.open, keeping its result for the Data

@@ -200,6 +200,94 @@ infoAt:{[g;s]
         e`total;
         e`cut)}
 
+/ --- binning -----------------------------------------------------------------
+
+/ the types a plot axis bins: numbers and temporals (datetime is left out)
+binTypes:5 6 7 8 9 12 13 14 16 17 18 19h
+
+/ each bin type's infinity, which no bin can hold
+infinity:binTypes!(0Wh;0Wi;0Wj;0We;0w;0Wp;0Wm;0Wd;0Wn;0Wu;0Wv;0Wt)
+
+/ the most bins an axis has; a smaller width is widened to fit
+maxBins:1000
+
+/ the width and count of bins over lo..hi: n bins, or bins w wide. Integers
+/ (and temporals) on a linear scale get whole widths, and a bin per value at
+/ least, so no bin falls between two values. A float width made from n keeps
+/ n: span%w can round up past it (as 0.001%0.001%1000 gives 1001), and axis
+/ puts the last value in the last bin.
+binWidth:{[lo;hi;whole;n;w]
+    span:$[whole; 1+hi-lo; hi-lo];
+    keep:(null w) and (not whole) and span>0;
+    w:$[null w; span%1|n; w];
+    w:$[whole; 1|ceiling w; w<=0; 1f; w];
+    n:$[keep; 1|n; 1|ceiling span%w];
+    if[n>maxBins; :.z.s[lo;hi;whole;maxBins;0n]];
+    (w;n)}
+
+/ one binned axis of a plot over rows ii of table o. a: column, scale (linear or
+/ log), and bins (a count) or width (a number or q text: in the column's units,
+/ such as 0D00:05 for a timestamp, or in decades on a log scale). Gives each
+/ row's bin (-1 when left out: null, infinite, or not positive on a log scale),
+/ and each bin's lowest and highest value, which bounds takes back.
+axis:{[o;ii;a]
+    c:toSym a`column;
+    v:colOf[o;c] ii;
+    t:abs type v;
+    if[not t in binTypes;
+        '"kxda: ",string[c]," isn't a numeric or temporal column, so it can't be binned"];
+    whole:not t in 8 9h;
+    lg:`log~toSym a`scale;
+    if[lg and t>9h; '"kxda: a log scale needs a numeric column; ",string[c]," is temporal"];
+    / whole numbers stay longs: a timestamp's nanoseconds are past a float's
+    / precision
+    r:$[whole; "j"$v; "f"$v];
+    ok:(not null r) and not v in (infinity t; neg infinity t);
+    if[lg; ok&:r>0];
+    f:$[lg; 10 xlog "f"$r; r];
+    p:f where ok;
+    lo:$[count p; min p; 0f];
+    hi:$[count p; max p; 0f];
+    w:$[`width in key a;
+        [x:a`width;
+         x:$[10h=abs type x; value x; x];
+         / in the column's own units: 00:05 on a time column is 300000 ms,
+         / not the 5 a minute is as a long
+         if[t>9h; x:t$x];
+         $[whole and not lg; "j"$x; "f"$x]];
+        0n];
+    wn:binWidth[lo;hi;whole and not lg;$[`bins in key a; "j"$a`bins; 50];w];
+    w:wn 0;
+    n:wn 1;
+    e:lo+w*til n+1;
+    edge:$[lg; 10 xexp e; e];
+    / a bin's values: from its low edge to below its high one, or, in whole
+    / numbers, to one less
+    low:n#edge;
+    high:1_edge;
+    if[whole; low:ceiling low; high:-1+ceiling high];
+    if[count p; low[0]:min r where ok; high[n-1]:max r where ok];
+    k:(n-1)&floor (p-lo)%w;
+    / bounds includes both ends, and a float or log edge can round either way of
+    / its value: such a bin's ends are the values in it, so a drill keeps exactly
+    / the rows the bin counted. An empty one has both ends at its low edge.
+    if[(lg or not whole) and count p;
+        g:(r where ok) @ group k;
+        high:@[low; key g; :; max each value g];
+        low:@[low; key g; :; min each value g]];
+    / temporals as q text in their type, as IPC or JSON would lose a timestamp's
+    / nanoseconds; numbers as numbers of the column's type
+    back:$[t>9h; {[t;x] string t$"j"$x}[t]; whole; {[t;x] t$"j"$x}[t]; ::];
+    `column`scale`width`low`high`index!(
+        c; $[lg; `log; `linear]; w;
+        back low; back high;
+        @[count[f]#-1; where ok; :; k])}
+
+/ --- plots -------------------------------------------------------------------
+
+/ keeps r, the data of the plot just made, on g's entry for plotted
+keepPlot:{[g;r] E[g]:E[g],enlist[`plot]!enlist r; r}
+
 / the evaluator used when the caller sends none: value the code in its context
 defaultEval:{[a]
     cur:string system "d";
@@ -271,6 +359,35 @@ cache:('[{[a]
         `expression`ctx`data`breadcrumbs`created`lastUsed!e`expression`ctx`data`trail`created`lastUsed;
         [v:viewAt[g;a 1]; rowsOf[v 0; v 1]]]}; enlist])
 
+/ Bin step s of tab id, a table, for a heatmap: spec has x and y, each a
+/ dictionary of column, scale and bins or width (see axis). Returns, and keeps
+/ for plotted, each axis (its bins' low and high, as q text) and counts, a list
+/ per y bin of the rows in each x bin, with how many rows the view has and how
+/ many were left out.
+bins:{[id;s;spec]
+    sweep[];
+    g:gid id;
+    ent g;
+    v:viewAt[g;s];
+    o:v 0;
+    if[not .Q.qt o; '"kxda: a heatmap needs a table"];
+    ii:allRows . v;
+    x:axis[o;ii;spec`x];
+    y:axis[o;ii;spec`y];
+    nx:count x`low;
+    ny:count y`low;
+    ok:where (x[`index]>=0) and y[`index]>=0;
+    c:@[(nx*ny)#0; x[`index][ok]+nx*y[`index] ok; +; 1];
+    r:`type`x`y`counts`rows`skipped!(`heatmap; `index _ x; `index _ y; nx cut c; count ii; count[ii]-count ok);
+    keepPlot[g;r]}
+
+/ the data of the plot last made for tab id: a heatmap's bins
+plotted:{[id]
+    sweep[];
+    e:ent gid id;
+    if[not `plot in key e; '"kxda: no plot has been made for this tab"];
+    e`plot}
+
 / forget tab id's result
 drop:{[id] g:gid id; E::(key[E] except g)#E;}
 
@@ -293,4 +410,4 @@ setLimits:{[d]
     evict 0Ng;
     L}
 
-export:([version;stamp;open;steps;info;page;rowIds;cache;drop;touch;limits;setLimits])
+export:([version;stamp;open;steps;info;page;rowIds;cache;bins;plotted;drop;touch;limits;setLimits])

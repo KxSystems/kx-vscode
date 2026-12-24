@@ -26,6 +26,7 @@ import {
   kxdaModuleText,
   kxdaOpenCall,
   kxdaOpenLambda,
+  kxdaPeekCall,
   kxdaStamp,
 } from "../../../src/utils/kxda";
 import * as loggers from "../../../src/utils/loggers";
@@ -530,6 +531,141 @@ describe("LocalConnection", () => {
     it("rejects a reply that isn't the loader's", async () => {
       raw.resolves("something else");
       await assert.rejects(conn.ensureKxda(), /unexpected reply/);
+    });
+  });
+
+  describe("peekKxda", () => {
+    const root = resolve(__dirname, "..", "..", "..", "..");
+    const source = readFileSync(
+      resolve(root, "resources", "q", "mod", "kxda", "init.q"),
+    )
+      .toString()
+      .replace(/\r\n/g, "\n");
+    const stamp = kxdaStamp("1.2.3", source);
+    let conn: LocalConnection;
+    let raw: sinon.SinonStub;
+    let context: typeof ext.context;
+
+    beforeEach(() => {
+      context = ext.context;
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+        extension: { packageJSON: { version: "1.2.3" } },
+      };
+      conn = new LocalConnection("127.0.0.1:5001", "kxdaLabel", []);
+      conn["connection"] = <any>{};
+      raw = sinon.stub(conn, "executeQueryRaw");
+      sinon.stub(notifications, "notify");
+    });
+
+    afterEach(() => {
+      ext.context = context;
+      sinon.restore();
+    });
+
+    it("only asks which copy is loaded, sending no module", async () => {
+      raw.resolves("found 1.0");
+      const loaded = await conn.peekKxda();
+      assert.deepStrictEqual(loaded, { how: "found", version: "1.0" });
+      sinon.assert.calledOnceWithExactly(raw, kxdaPeekCall(stamp), []);
+    });
+
+    it("stands for the load, which then asks q nothing", async () => {
+      raw.resolves("stale 1.0");
+      await conn.peekKxda();
+      assert.ok(conn.hasKxda());
+      assert.deepStrictEqual(await conn.ensureKxda(), {
+        how: "stale",
+        version: "1.0",
+      });
+      assert.deepStrictEqual(conn.loadedKxda(), {
+        how: "stale",
+        version: "1.0",
+      });
+      sinon.assert.calledOnce(raw);
+    });
+
+    it("finds none on a process without kxda, and leaves the load to come", async () => {
+      raw.onFirstCall().resolves("none");
+      raw.onSecondCall().resolves("written 1.0");
+      assert.strictEqual(await conn.peekKxda(), undefined);
+      assert.ok(!conn.hasKxda());
+      assert.strictEqual(conn.loadedKxda(), undefined);
+      await conn.ensureKxda();
+      sinon.assert.calledTwice(raw);
+    });
+
+    it("finds none when q can't say", async () => {
+      raw.rejects(new Error("'access"));
+      assert.strictEqual(await conn.peekKxda(), undefined);
+      assert.ok(!conn.hasKxda());
+    });
+
+    it("gives what a load found, without asking q again", async () => {
+      raw.resolves("found 1.0");
+      await conn.ensureKxda();
+      assert.deepStrictEqual(await conn.peekKxda(), {
+        how: "found",
+        version: "1.0",
+      });
+      sinon.assert.calledOnce(raw);
+    });
+
+    it("finds none when the load failed", async () => {
+      raw.rejects(new Error("kxda.load: could not write /t/kxda/init.q: no"));
+      await assert.rejects(conn.ensureKxda());
+      raw.resetHistory();
+      // A failed load is forgotten, so this asks q again
+      raw.rejects(new Error("'access"));
+      assert.strictEqual(await conn.peekKxda(), undefined);
+    });
+  });
+
+  describe("loadedKxda", () => {
+    let conn: LocalConnection;
+    let raw: sinon.SinonStub;
+    let context: typeof ext.context;
+
+    beforeEach(() => {
+      context = ext.context;
+      const root = resolve(__dirname, "..", "..", "..", "..");
+      ext.context = <any>{
+        asAbsolutePath: (path: string) => resolve(root, path),
+        extension: { packageJSON: { version: "1.2.3" } },
+      };
+      conn = new LocalConnection("127.0.0.1:5001", "kxdaLabel", []);
+      conn["connection"] = <any>{};
+      raw = sinon.stub(conn, "executeQueryRaw");
+      sinon.stub(notifications, "notify");
+    });
+
+    afterEach(() => {
+      ext.context = context;
+      sinon.restore();
+    });
+
+    it("is undefined until a load has finished", async () => {
+      assert.strictEqual(conn.loadedKxda(), undefined);
+      let answer: (reply: string) => void = () => undefined;
+      raw.returns(new Promise((done) => (answer = done)));
+      const loading = conn.ensureKxda();
+      assert.strictEqual(conn.loadedKxda(), undefined);
+      answer("found 1.0");
+      await loading;
+      assert.deepStrictEqual(conn.loadedKxda(), {
+        how: "found",
+        version: "1.0",
+      });
+    });
+
+    it("is forgotten with kxda, and on a disconnect", async () => {
+      raw.resolves("stale 1.0");
+      await conn.ensureKxda();
+      conn.forgetKxda();
+      assert.strictEqual(conn.loadedKxda(), undefined);
+      await conn.ensureKxda();
+      conn.disconnect();
+      assert.strictEqual(conn.loadedKxda(), undefined);
     });
   });
 

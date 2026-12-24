@@ -638,6 +638,12 @@ feature python toStructuredText
             .qu.compare[.test.evaluatePy["structuredText"; "kx.q('0x89504e470d0a1a0a01020304050607080910')"] `data; 0x89504e470d0a1a0a01020304050607080910];
         expect PNG byte strings to be returned serialized if the return format is text
             .qu.compare[.test.evaluatePy["text"; "kx.q('0x89504e470d0a1a0aaabbccddeeff')"] `data; 0x89504e470d0a1a0aaabbccddeeff];
+        expect Python bytes with the PNG signature, as matplotlib's savefig writes, to be returned as a byte vector
+            .qu.compare[.test.evaluatePy["text"; "bytes.fromhex('89504e470d0a1a0a0102')"] `data; 0x89504e470d0a1a0a0102];
+        expect a Python bytearray with the PNG signature to be returned as a byte vector
+            .qu.compare[.test.evaluatePy["structuredText"; "bytearray.fromhex('89504e470d0a1a0aff')"] `data; 0x89504e470d0a1a0aff];
+        expect Python bytes without the PNG signature not to be returned as a byte vector
+            not 4h=type .test.evaluatePy["text"; "b'abc'"] `data
 
 feature python toStructuredText rowLimit
     before

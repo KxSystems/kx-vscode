@@ -27,11 +27,18 @@ import {
   ExplorerResult,
   ExplorerState,
   ExplorerTable,
+  PlotResult,
 } from "../../../src/models/dataExplorer";
 import { DataExplorerPanel } from "../../../src/panels/dataExplorer";
 import { ConnectionManagementService } from "../../../src/services/connectionManagerService";
 import * as kxdaAccess from "../../../src/services/kxdaAccess";
-import { KXDA_NOT_LOADED, KXDA_TTL_CALL } from "../../../src/utils/kxda";
+import {
+  explainKxdaNotLoaded,
+  KXDA_NOT_LOADED,
+  KXDA_TTL_CALL,
+  kxdaBinsCall,
+  kxdaPlottedCall,
+} from "../../../src/utils/kxda";
 import * as notifications from "../../../src/utils/notifications";
 import * as queryUtils from "../../../src/utils/queryUtils";
 
@@ -82,6 +89,30 @@ function shown(more: Partial<ExplorerState> = {}): ExplorerState {
 // A structured q result, as a kdb connection returns one
 function structured(columns: any[], count?: number) {
   return { columns, count, warnings: [] as unknown[] };
+}
+
+// A PNG, base64, whose text chunk says where its axes are, as the plot's
+// Python writes one
+function pngWithAxes(axes: object): string {
+  const chunk = (type: string, data: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([
+      length,
+      Buffer.from(type, "latin1"),
+      data,
+      Buffer.alloc(4),
+    ]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(900, 0);
+  header.writeUInt32BE(560, 4);
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", header),
+    chunk("tEXt", Buffer.from(`kx-layout\0${JSON.stringify(axes)}`, "latin1")),
+    chunk("IEND", Buffer.alloc(0)),
+  ]).toString("base64");
 }
 
 // Lets the work the tab's handlers start, without awaiting it, finish
@@ -1822,6 +1853,658 @@ describe("dataExplorerCommand", () => {
             });
           });
 
+          describe("plots", () => {
+            // Two columns a plot can bin, and a symbol it can't
+            const plotInfo = {
+              ...info,
+              columns: [
+                { name: "a", type: 7, attribute: null, isKey: false },
+                { name: "b", type: 9, attribute: null, isKey: false },
+                { name: "s", type: 11, attribute: null, isKey: false },
+              ],
+            };
+            const PNG = pngWithAxes({
+              left: 0.1,
+              bottom: 0.2,
+              width: 0.7,
+              height: 0.6,
+            });
+            const IMAGE = `data:image/png;base64,${PNG}`;
+            const HEATMAP = '(enlist`plotType)!enlist `$"heatmap"';
+            const BINS_A_B = kxdaBinsCall(
+              "tab-1",
+              1,
+              { column: "a", scale: "linear", bins: 50 },
+              { column: "b", scale: "linear", bins: 50 },
+            );
+            let agent: ReturnType<typeof agentOn>;
+            let draw: sinon.SinonStub;
+            let setPlot: sinon.SinonStub;
+            let keepPlot: sinon.SinonStub;
+            let grid: any;
+            // Each test bins a grid of its own, so none finds a picture
+            // another drew
+            let grids = 0;
+
+            // q answers .kxda.steps with the info of the step after the
+            // trail's last crumb, and .kxda.bins with the grid
+            function answer() {
+              call.callsFake(async (code: string) => {
+                if (code.startsWith(".kxda.steps")) {
+                  const step = (
+                    code.match(/\(enlist`(sort|drill|plotType|bounds)\)/g) ?? []
+                  ).length;
+                  return { ...plotInfo, step, runtime: undefined };
+                }
+                if (code.startsWith(".kxda.bins")) return grid;
+                return [7, 3];
+              });
+            }
+
+            const update = (change: dataExplorerCommand.AgentUpdate) =>
+              dataExplorerCommand.updateAgentTab(change, agent);
+
+            const image = (plot?: PlotResult) =>
+              <Extract<PlotResult, { kind: "image" }>>plot;
+
+            beforeEach(async () => {
+              // counts[y][x]: 8 rows, none at x 1, y 0
+              grid = {
+                type: "heatmap",
+                x: {
+                  column: "a",
+                  scale: "linear",
+                  low: [0, 10],
+                  high: [9, 19],
+                },
+                y: { column: "b", scale: "linear", low: [0, 5], high: [4, 9] },
+                counts: [
+                  [1, 0],
+                  [3, 4],
+                ],
+                rows: 8,
+                skipped: ++grids,
+              };
+              agent = agentOn(agentConn());
+              open.resolves(plotInfo);
+              fetch.resolves(page);
+              await dataExplorerCommand.showAgentQuery("conn", "t", agent);
+              fetch.resetHistory();
+              sinon
+                .stub(DataExplorerPanel, "snapshot")
+                .callsFake(() => ({ state: shownAt().state }));
+              setPlot = sinon.stub(DataExplorerPanel, "setPlot");
+              keepPlot = sinon.stub(DataExplorerPanel, "keepPlot");
+              draw = sinon
+                .stub(LocalConnection.prototype, "executeQuery")
+                .resolves(PNG);
+              answer();
+            });
+
+            it("marks the columns a plot can bin", () => {
+              const columns = setResult.lastCall.args[0].table.columns;
+              const a = columns.find((c: any) => c.field === "a");
+              assert.strictEqual(a.binnable, true);
+            });
+
+            it("shows the value as a heatmap, binned on q and drawn through PyKX", async () => {
+              const shown = await update({ plot: { type: "heatmap" } });
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";enlist ${HEATMAP}]`,
+              );
+              sinon.assert.calledWith(call, BINS_A_B);
+              sinon.assert.calledOnce(draw);
+              const [python, ctx, stringify, isPython] = draw.firstCall.args;
+              assert.ok(
+                python.includes(JSON.stringify(kxdaPlottedCall("tab-1"))),
+              );
+              assert.deepStrictEqual(
+                [ctx, stringify, isPython],
+                [".", false, true],
+              );
+              // Both bounded by the agent's timeout
+              sinon.assert.calledWith(agent.bound, draw.firstCall.returnValue);
+
+              const plot = image(shown?.plot);
+              assert.strictEqual(plot.kind, "image");
+              assert.strictEqual(plot.image, IMAGE);
+              assert.strictEqual(plot.data.rows, 8);
+              // Where the PNG says its axes went
+              assert.strictEqual(plot.layout.left, 0.1);
+              assert.strictEqual(plot.layout.bottom, 0.2);
+              assert.deepStrictEqual(shownAt().state.path, [
+                { plotType: "heatmap" },
+              ]);
+
+              const tab = dataExplorerCommand.agentTab();
+              assert.strictEqual(tab?.plotType, "heatmap");
+              assert.strictEqual(tab?.plot?.settings.heatmap?.x.column, "a");
+              assert.strictEqual(tab?.plot?.settings.heatmap?.y.column, "b");
+              // The tab says it's drawing, then shows what was drawn
+              assert.strictEqual(
+                setPlot.firstCall.args[0].result.kind,
+                "running",
+              );
+              assert.strictEqual(setPlot.lastCall.args[0].result.image, IMAGE);
+            });
+
+            it("draws with the settings asked for, and keeps them", async () => {
+              await update({
+                plot: {
+                  type: "heatmap",
+                  settings: {
+                    x: { column: "b", bins: 10 },
+                    y: { column: "a", width: "5" },
+                    gradient: "log",
+                  },
+                },
+              });
+              sinon.assert.calledWith(
+                call,
+                kxdaBinsCall(
+                  "tab-1",
+                  1,
+                  { column: "b", scale: "linear", bins: 10 },
+                  { column: "a", scale: "linear", width: "5" },
+                ),
+              );
+              assert.ok(
+                draw.firstCall.args[0].includes('\\"gradient\\":\\"log\\"'),
+              );
+              assert.deepStrictEqual(
+                dataExplorerCommand.agentTab()?.plot?.settings.heatmap,
+                {
+                  x: { column: "b", scale: "linear", bins: 10 },
+                  y: { column: "a", scale: "linear", bins: 50, width: "5" },
+                  gradient: "log",
+                },
+              );
+            });
+
+            it("draws the heatmap shown again with new settings, without moving", async () => {
+              await update({ plot: { type: "heatmap" } });
+              call.resetHistory();
+              const shown = await update({
+                plot: { settings: { gradient: "log" } },
+              });
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+              sinon.assert.calledWith(call, BINS_A_B);
+              sinon.assert.calledTwice(draw);
+              assert.strictEqual(shown?.plot?.kind, "image");
+            });
+
+            it("refuses a plot type it hasn't, leaving the tab as it was", async () => {
+              const shown = await update({ plot: { type: <any>"pie" } });
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  'A plot type is one of "table", "heatmap".\nThe tab is unchanged.',
+              });
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+            });
+
+            it("refuses plot settings for a table", async () => {
+              const shown = await update({
+                plot: { settings: { gradient: "log" } },
+              });
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  'Plot settings are for a plot, and the tab shows a table: give the plot type too, such as "heatmap".\nThe tab is unchanged.',
+              });
+            });
+
+            it("refuses settings a heatmap hasn't, before changing anything", async () => {
+              const shown = await update({
+                plot: { type: "heatmap", settings: { bins: 3 } },
+              });
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  "A heatmap takes x, y and gradient, not bins.\nThe tab is unchanged.",
+              });
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.steps/);
+              sinon.assert.notCalled(draw);
+            });
+
+            it("says why it can't bin a column an agent names, binning nothing", async () => {
+              const shown = await update({
+                plot: { type: "heatmap", settings: { x: { column: "s" } } },
+              });
+              assert.deepStrictEqual(shown?.plot, {
+                kind: "error",
+                message:
+                  "s isn't a numeric or temporal column of this value, so the heatmap can't bin it. Columns it can: a, b.",
+              });
+              sinon.assert.neverCalledWithMatch(call, /^\.kxda\.bins/);
+              sinon.assert.notCalled(draw);
+            });
+
+            it("says why it can't bin a column an agent mistypes", async () => {
+              const shown = await update({
+                plot: { type: "heatmap", settings: { y: { column: "nope" } } },
+              });
+              assert.strictEqual(shown?.plot?.kind, "error");
+              assert.match(
+                (shown?.plot as { message: string }).message,
+                /^nope isn't a numeric or temporal column/,
+              );
+              sinon.assert.notCalled(draw);
+            });
+
+            it("goes back to the table, and to the same heatmap without drawing it again", async () => {
+              await update({ plot: { type: "heatmap" } });
+              const table = await update({ plot: { type: "table" } });
+              assert.strictEqual(table?.plot, undefined);
+              assert.deepStrictEqual(shownAt().state.path, [
+                { plotType: "heatmap" },
+                { plotType: "table" },
+              ]);
+              assert.strictEqual(
+                dataExplorerCommand.agentTab()?.plotType,
+                "table",
+              );
+
+              const back = await update({ back: 1 });
+              // Binned again, as the data on q may have changed, but drawn
+              // from the picture kept
+              sinon.assert.calledOnce(draw);
+              assert.strictEqual(image(back?.plot).image, IMAGE);
+            });
+
+            it("drills into a cell, a bounds step on the path, drawn again over its rows", async () => {
+              await update({ plot: { type: "heatmap" } });
+              const shown = await update({ plotDrill: { x: 0, y: 1 } });
+              const bounds = [
+                { column: "a", minimum: 0, maximum: 9 },
+                { column: "b", minimum: 5, maximum: 9 },
+              ];
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";(${HEATMAP};(enlist\`bounds)!enlist (\`column\`minimum\`maximum!(\`$"a";"0";"9");\`column\`minimum\`maximum!(\`$"b";"5";"9")))]`,
+              );
+              assert.deepStrictEqual(dataExplorerCommand.agentTab()?.path, [
+                { plotType: "heatmap" },
+                { bounds },
+              ]);
+              // Binned over the rows in the cell, the step after the bounds
+              sinon.assert.calledWith(
+                call,
+                kxdaBinsCall(
+                  "tab-1",
+                  2,
+                  { column: "a", scale: "linear", bins: 50 },
+                  { column: "b", scale: "linear", bins: 50 },
+                ),
+              );
+              assert.strictEqual(shown?.plot?.kind, "image");
+
+              await update({ back: 1 });
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";enlist ${HEATMAP}]`,
+              );
+            });
+
+            it("drills into a band of values, without reading its bins", async () => {
+              await update({ plot: { type: "heatmap" } });
+              await update({ plotDrill: { y: { from: 63, to: 75 } } });
+              assert.deepStrictEqual(dataExplorerCommand.agentTab()?.path, [
+                { plotType: "heatmap" },
+                { bounds: [{ column: "b", minimum: 63, maximum: 75 }] },
+              ]);
+            });
+
+            it("won't drill before a heatmap is drawn", async () => {
+              const shown = await update({ plotDrill: { x: 0, y: 0 } });
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  "The tab doesn't show a plot to drill into: draw one first.\nThe tab is unchanged.",
+              });
+            });
+
+            it("won't drill into a cell that holds no rows", async () => {
+              await update({ plot: { type: "heatmap" } });
+              call.resetHistory();
+              const shown = await update({ plotDrill: { x: 1, y: 0 } });
+              assert.deepStrictEqual(shown?.result, {
+                kind: "error",
+                message:
+                  "The bins at x 1, y 0 hold no rows to drill into.\nThe tab is unchanged.",
+              });
+              sinon.assert.notCalled(call);
+            });
+
+            it("keeps the sort of the value shown through a plot type step", async () => {
+              await update({ sort: { field: "a", direction: "descending" } });
+              await update({ plot: { type: "heatmap" } });
+              await update({ sort: { field: "a", direction: "ascending" } });
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";((enlist\`sort)!enlist \`column\`direction!(\`$"a";\`asc);${HEATMAP})]`,
+              );
+              assert.deepStrictEqual(dataExplorerCommand.agentTab()?.sort, {
+                field: "a",
+                direction: "ascending",
+              });
+              await update({ back: 1 });
+              sinon.assert.calledWith(
+                call,
+                `.kxda.steps["tab-1";enlist (enlist\`sort)!enlist \`column\`direction!(\`$"a";\`asc)]`,
+              );
+            });
+
+            describe("a draw that fails", () => {
+              it("says to load PyKX, with q's error", async () => {
+                draw.resolves("Error: .pykx is not defined");
+                const shown = await update({ plot: { type: "heatmap" } });
+                const message =
+                  shown?.plot?.kind === "error" ? shown.plot.message : "";
+                assert.match(message, /^PyKX isn't loaded in this q process/);
+                assert.ok(message.endsWith("\n\nError: .pykx is not defined"));
+              });
+
+              it("names a Python module that's missing", async () => {
+                draw.resolves(
+                  "Error: ModuleNotFoundError: No module named 'matplotlib'",
+                );
+                const shown = await update({ plot: { type: "heatmap" } });
+                assert.match(
+                  shown?.plot?.kind === "error" ? shown.plot.message : "",
+                  /no module 'matplotlib'/,
+                );
+              });
+
+              it("says when matplotlib gave no image", async () => {
+                draw.resolves("not a picture");
+                const shown = await update({ plot: { type: "heatmap" } });
+                assert.deepStrictEqual(shown?.plot, {
+                  kind: "error",
+                  message: "matplotlib didn't return an image.",
+                });
+              });
+
+              it("says when q's plot data can't be read, drawing nothing", async () => {
+                grid = { counts: 3 };
+                const shown = await update({ plot: { type: "heatmap" } });
+                assert.deepStrictEqual(shown?.plot, {
+                  kind: "error",
+                  message:
+                    "The kxda module gave plot data the Data Explorer could not read.",
+                });
+                sinon.assert.notCalled(draw);
+              });
+
+              it("says kxda isn't loaded when q has no .kxda.bins, and loads it next time", async () => {
+                call.callsFake(async (code: string) => {
+                  if (code.startsWith(".kxda.bins")) {
+                    throw new Error(".kxda.bins");
+                  }
+                  return code.startsWith(".kxda.steps")
+                    ? { ...plotInfo, step: 1, runtime: undefined }
+                    : [7, 3];
+                });
+                const shown = await update({ plot: { type: "heatmap" } });
+                const message =
+                  shown?.plot?.kind === "error" ? shown.plot.message : "";
+                assert.ok(message.startsWith(KXDA_NOT_LOADED), message);
+                sinon.assert.called(forget);
+              });
+
+              it("offers the reload again when an older kxda of its own lacks what the Python reads", async () => {
+                const stale = { how: <const>"stale", version: "1.0" };
+                sinon
+                  .stub(LocalConnection.prototype, "loadedKxda")
+                  .returns(stale);
+                sinon.stub(kxdaAccess, "loadBackendSetting").returns("ask");
+                const warn = sinon
+                  .stub(vscode.window, "showWarningMessage")
+                  .resolves(undefined);
+                draw.resolves("Error: QError: .kxda.plotted");
+                const shown = await update({ plot: { type: "heatmap" } });
+                await settle();
+                assert.deepStrictEqual(shown?.plot, {
+                  kind: "error",
+                  message: explainKxdaNotLoaded(
+                    "'.kxda.plotted",
+                    "plotted",
+                    stale,
+                  ),
+                });
+                sinon.assert.calledOnce(warn);
+                assert.deepStrictEqual(warn.firstCall.args.slice(1), [
+                  "Reload kxda",
+                  "Keep Using It",
+                ]);
+                // Kept: loading it again would find the same copy
+                sinon.assert.notCalled(forget);
+
+                // Each call that needs it offers it again
+                await update({ plot: { settings: { gradient: "log" } } });
+                await settle();
+                sinon.assert.calledTwice(warn);
+              });
+            });
+
+            describe("agentPlotImage", () => {
+              it("gives the heatmap drawn", async () => {
+                await update({ plot: { type: "heatmap" } });
+                assert.deepStrictEqual(dataExplorerCommand.agentPlotImage(), {
+                  image: IMAGE,
+                });
+              });
+
+              it("says the tab shows a table", () => {
+                const said = dataExplorerCommand.agentPlotImage();
+                assert.ok(
+                  "message" in said &&
+                    said.message.startsWith(
+                      "The tab shows a table, not a plot.",
+                    ),
+                );
+              });
+
+              it("says why the heatmap couldn't be drawn", async () => {
+                draw.resolves("not a picture");
+                await update({ plot: { type: "heatmap" } });
+                assert.deepStrictEqual(dataExplorerCommand.agentPlotImage(), {
+                  message:
+                    "The heatmap couldn't be drawn:\nmatplotlib didn't return an image.",
+                });
+              });
+
+              it("says the heatmap is still being drawn", async () => {
+                let finish: (png: string) => void = () => undefined;
+                draw.returns(new Promise((done) => (finish = done)));
+                const drawing = update({ plot: { type: "heatmap" } });
+                await settle();
+                assert.deepStrictEqual(dataExplorerCommand.agentPlotImage(), {
+                  message:
+                    "The heatmap is still being drawn. Call get_data_explorer_state, then try again.",
+                });
+                finish(PNG);
+                await drawing;
+              });
+
+              it("says there's no tab", () => {
+                dataExplorerCommand.forgetHeldResult();
+                assert.deepStrictEqual(dataExplorerCommand.agentPlotImage(), {
+                  message: "No Data Explorer tab is open.",
+                });
+              });
+            });
+
+            describe("the tab's own plot controls", () => {
+              it("shows the value as a heatmap, drawn at once", async () => {
+                shownAt().handlers.plotType("heatmap");
+                await settle();
+                sinon.assert.calledWith(
+                  call,
+                  `.kxda.steps["tab-1";enlist ${HEATMAP}]`,
+                );
+                sinon.assert.calledWith(call, BINS_A_B);
+                sinon.assert.calledOnce(draw);
+                // Not bounded by an agent's timeout
+                sinon.assert.neverCalledWith(
+                  agent.bound,
+                  draw.firstCall.returnValue,
+                );
+              });
+
+              it("changes nothing for the plot type shown, or one it hasn't", async () => {
+                call.resetHistory();
+                shownAt().handlers.plotType("table");
+                shownAt().handlers.plotType("pie");
+                await settle();
+                sinon.assert.notCalled(call);
+              });
+
+              it("keeps the form's settings as they change, drawing nothing", async () => {
+                shownAt().handlers.plotType("heatmap");
+                await settle();
+                draw.resetHistory();
+                shownAt().handlers.plotSettings("heatmap", { gradient: "log" });
+                sinon.assert.calledOnce(keepPlot);
+                assert.strictEqual(
+                  keepPlot.firstCall.args[0].settings.heatmap.gradient,
+                  "log",
+                );
+                assert.strictEqual(
+                  dataExplorerCommand.agentTab()?.plot?.settings.heatmap
+                    ?.gradient,
+                  "log",
+                );
+                // A change that isn't a setting is left out
+                shownAt().handlers.plotSettings("heatmap", { bins: 1 });
+                sinon.assert.calledOnce(keepPlot);
+                await settle();
+                sinon.assert.notCalled(draw);
+              });
+
+              it("says on Plot why it can't bin a column, binning nothing", async () => {
+                shownAt().handlers.plotType("heatmap");
+                await settle();
+                call.resetHistory();
+                draw.resetHistory();
+                shownAt().handlers.plot("heatmap", { x: { column: "s" } });
+                await settle();
+                assert.deepStrictEqual(setPlot.lastCall.args[0].result, {
+                  kind: "error",
+                  message:
+                    "s isn't a numeric or temporal column of this value, so the heatmap can't bin it. Columns it can: a, b.",
+                });
+                sinon.assert.notCalled(call);
+                sinon.assert.notCalled(draw);
+              });
+
+              it("draws the form's settings on Plot, or says what's wrong with them", async () => {
+                shownAt().handlers.plotType("heatmap");
+                await settle();
+                shownAt().handlers.plot("heatmap", { x: { column: "b" } });
+                await settle();
+                sinon.assert.calledWith(
+                  call,
+                  kxdaBinsCall(
+                    "tab-1",
+                    1,
+                    { column: "b", scale: "linear", bins: 50 },
+                    { column: "b", scale: "linear", bins: 50 },
+                  ),
+                );
+                sinon.assert.calledTwice(draw);
+
+                shownAt().handlers.plot("heatmap", { bins: 2 });
+                await settle();
+                assert.deepStrictEqual(setPlot.lastCall.args[0].result, {
+                  kind: "error",
+                  message: "A heatmap takes x, y and gradient, not bins.",
+                });
+                sinon.assert.calledTwice(draw);
+              });
+
+              it("drills into the cell clicked", async () => {
+                shownAt().handlers.plotType("heatmap");
+                await settle();
+                shownAt().handlers.plotDrill(1, 1);
+                await settle();
+                assert.deepStrictEqual(shownAt().state.path, [
+                  { plotType: "heatmap" },
+                  {
+                    bounds: [
+                      { column: "a", minimum: 10, maximum: 19 },
+                      { column: "b", minimum: 5, maximum: 9 },
+                    ],
+                  },
+                ]);
+              });
+
+              describe("the space for the plot", () => {
+                let clock: sinon.SinonFakeTimers;
+
+                beforeEach(async () => {
+                  shownAt().handlers.plotType("heatmap");
+                  await settle();
+                  draw.resetHistory();
+                  clock = sinon.useFakeTimers({
+                    toFake: ["setTimeout", "clearTimeout"],
+                  });
+                });
+
+                afterEach(() => clock.restore());
+
+                it("draws the plot again once a larger space has settled", async () => {
+                  setPlot.resetHistory();
+                  const size = { width: 2400, height: 1200, scale: 1 };
+                  shownAt().handlers.plotSize(size);
+                  clock.tick(399);
+                  shownAt().handlers.plotSize({ ...size, width: 2500 });
+                  clock.tick(399);
+                  await settle();
+                  sinon.assert.notCalled(draw);
+                  clock.tick(1);
+                  await settle();
+                  sinon.assert.calledOnce(draw);
+                  assert.ok(
+                    draw.firstCall.args[0].includes('\\"inchesWide\\":25,'),
+                  );
+                  // The image shown stays while it's drawn: no running
+                  sinon.assert.calledOnce(setPlot);
+                  assert.strictEqual(
+                    setPlot.firstCall.args[0].result.kind,
+                    "image",
+                  );
+                });
+
+                it("only shrinks the image to a smaller space", async () => {
+                  shownAt().handlers.plotSize({
+                    width: 430,
+                    height: 310,
+                    scale: 1,
+                  });
+                  clock.tick(400);
+                  await settle();
+                  sinon.assert.notCalled(draw);
+                });
+
+                it("ignores a size that isn't one", async () => {
+                  for (const size of [
+                    undefined,
+                    { width: 0, height: 900, scale: 1 },
+                    { width: 3000, height: 900 },
+                    { width: "3000", height: 900, scale: 1 },
+                  ]) {
+                    shownAt().handlers.plotSize(size);
+                  }
+                  clock.tick(400);
+                  await settle();
+                  sinon.assert.notCalled(draw);
+                });
+              });
+            });
+          });
+
           it("shows the empty table for blank q, without running it", async () => {
             const agent = agentOn(agentConn());
             const shown = await dataExplorerCommand.showAgentQuery(
@@ -1984,6 +2667,55 @@ describe("dataExplorerCommand", () => {
       dataExplorerCommand.resetExplorerColumnWidths();
       sinon.assert.calledWith(send, { command: "resetColumnWidths" });
     });
+  });
+});
+
+describe("checkKxdaOnConnect", () => {
+  let warn: sinon.SinonStub;
+
+  function connection(label: string, found?: { how: string; version: string }) {
+    const conn = Object.create(LocalConnection.prototype);
+    conn.connLabel = label;
+    sinon.stub(conn, "peekKxda").resolves(found);
+    return conn;
+  }
+
+  beforeEach(() => {
+    warn = sinon.stub(vscode.window, "showWarningMessage").resolves(undefined);
+    sinon.stub(kxdaAccess, "loadBackendSetting").returns("ask");
+  });
+
+  afterEach(() => sinon.restore());
+
+  it("offers to reload an older kxda of the extension's the process runs", async () => {
+    await dataExplorerCommand.checkKxdaOnConnect(
+      connection("connect-stale", { how: "stale", version: "1.0" }),
+    );
+    await settle();
+    sinon.assert.calledOnce(warn);
+    assert.ok(
+      warn.firstCall.args[0].startsWith(
+        "The kxda module on connect-stale is out of date: ",
+      ),
+    );
+    assert.deepStrictEqual(warn.firstCall.args.slice(1), [
+      "Reload kxda",
+      "Keep Using It",
+    ]);
+  });
+
+  it("leaves a process with the extension's own kxda, another, or none alone", async () => {
+    for (const found of [
+      { how: "found", version: "1.0" },
+      { how: "reused", version: "1.0" },
+      undefined,
+    ]) {
+      await dataExplorerCommand.checkKxdaOnConnect(
+        connection(`connect-${found?.how}`, found),
+      );
+    }
+    await settle();
+    sinon.assert.notCalled(warn);
   });
 });
 

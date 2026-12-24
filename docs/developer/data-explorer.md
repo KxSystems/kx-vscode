@@ -210,10 +210,15 @@ can tell its own copy, and which build, from any other.
 - An older copy on the host is replaced when the explorer next loads it, under
   the same leave as installing it. A copy from a newer extension is left alone.
 - A process already running an older copy keeps using it. A notice says so, once
-  per connection a session, with **Reload kxda** and **Keep Using It**.
-  Reloading drops every result kept on that process, for every tab, window and
-  agent using it, which the notice says. So the extension never reloads by
-  itself, and doesn't offer it when `loadBackend` is `never`.
+  per connection a session, with **Reload kxda** and **Keep Using It**: on
+  connecting, where the process has kxda loaded already (`peekKxda`, which only
+  reads its stamp, so a process without kxda is still left alone until the
+  explorer is used), or at the explorer's first load. It shows again when a call
+  fails for a function the old copy hasn't, which would otherwise ask to run the
+  query again, to the same copy. An agent's reply carries a `kxda` note saying a
+  reload is waiting. Reloading drops every result kept on that process, for
+  every tab, window and agent using it, which the notice says. So the extension
+  never reloads by itself, and doesn't offer it when `loadBackend` is `never`.
 
 ### Limits and clean-up
 
@@ -241,16 +246,74 @@ can tell its own copy, and which build, from any other.
   version. If it works, it is allowed. If loading or a call fails, the user (or
   an agent) gets q's error and an explanation.
 
+## Plots
+
+- **Plot Type** in the bar (`PLOT_TYPES` in `src/models/dataExplorer.ts`) shows
+  the value as a table or a heatmap. A change is a `plotType` step on the tab's
+  path and kxda's trail, so going back takes it off; kxda leaves the data as it
+  is for it.
+- Each drawn plot type is a `PlotKind` in `src/utils/plotKinds.ts`: its default
+  settings, how a change from the form or an agent is checked, the kxda call
+  that reduces the rows, reading its reply, the Python that draws it, and a
+  drill. Each type's code is in its own file (`heatmap.ts`) on shared pieces in
+  `plots.ts`: binned-axis settings, the inks, the categorical palette, the
+  Python frame (`plotPython`) and the PNG layout chunk.
+- Settings are kept per plot type and belong to the query, not the trail
+  (`plots` in `dataExplorerCommand.ts`): drilling, going back and switching type
+  keep them, and the plot follows the value shown, drawn again after each step.
+  A column the value shown hasn't, as after going back up a drill, is replaced
+  by the first it has (`fit`).
+- Drawing (`drawPlot`) is two calls. A kxda call reduces the rows of the step
+  shown in q and keeps the result on the entry for `.kxda.plotted`: for a
+  heatmap, `.kxda.bins` gives each axis's bins, low and high, and
+  `counts[y][x]`. Whole numbers and temporals bin as longs, so a timestamp keeps
+  its nanoseconds. Temporals come back as q text in the column's type, which IPC
+  would otherwise turn into a JavaScript date without them; numbers come back as
+  numbers. Then Python runs through `evaluatePy.q`, reads `.kxda.plotted`, and
+  draws it with matplotlib as a PNG. Only that small result crosses into Python.
+
+- The last 10 PNGs are kept in the extension, found by a hash of the plot data,
+  the settings, the theme and the size, so going back up a drill shows the one
+  drawn before without Python. The kxda call still runs each time, so
+  `.kxda.plotted` is what the tab shows, and data changed on q draws anew.
+- The webview measures the space it has for a plot and reports it with its pixel
+  ratio (`plotSize`), and the next plot is drawn to fill it, at that ratio, so
+  it is sharp and not scaled. matplotlib's constrained layout places the axes
+  around their labels and writes where, with the Y axis's limits, into the PNG
+  (a `kx-layout` text chunk, read by `pngLayout`), so the webview maps a point
+  to what is under it: a heatmap's cell. A smaller tab shrinks the image, whole,
+  until the next draw. Once a larger one has held its size for 400 ms the plot
+  is drawn again to fill it, with the settings it was drawn with, keeping the
+  image meanwhile. A hidden or minimised window reports no size, so a plot drawn
+  then, as by an agent, keeps the last one.
+- Axis ticks are round values (whole hours, month starts, 2.5, 5, 10 …) placed
+  where they fall in the bins: bin i starts at the first bin's low value plus i
+  widths (in decades on a log scale). A month column, which has no fixed width,
+  keeps ticks at bin edges.
+- A click is a `bounds` step (`within`, both ends included), and kxda keeps the
+  rows in it as indexes, like a sort: a heatmap cell's low and high on both
+  columns. An agent's `plot_drill` can also take a band, bounded on one column
+  only, or a block of cells, from the first bin's low to the last one's high, or
+  give the values themselves (`{from, to}`), which needn't match bin edges. A
+  cell holding every row shown can't be drilled into, as it would show the same
+  rows again.
+- PyKX or matplotlib missing is explained ahead of the error (`plotErrorHint`).
+- A tab whose result isn't kept on q (Insights) can't draw a plot.
+- `evaluatePy.q` takes Python `bytes` that start with the PNG signature as an
+  image, as `savefig` into a `BytesIO` gives, and makes them a byte vector,
+  since PyKX would otherwise make them a q string.
+
 ## Agents (MCP)
 
 Agents reach the explorer through the extension's MCP server, and see and change
 the same tab the user does.
 
-| Tool                      | What it does                                                                                                                                                                                                            |
-| :------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `show_in_data_explorer`   | Runs q and shows the result in the tab, kept in q. The agent gets the tab's id, how long the query took, the row count, the page and the columns, never the values.                                                     |
-| `update_data_explorer`    | Changes what the tab shows: runs a new query, goes back up the drill path, drills into a cell, sorts, or shows another page. Only a new query runs anything. Agents are told to use it whenever they are asked to sort. |
-| `get_data_explorer_state` | What the tab shows: query, connection, when it ran, drill path, sort, page, columns, and the cells selected with their values (up to 100). In place of the data, q expressions the agent can run to read it.            |
+| Tool                      | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| :------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `show_in_data_explorer`   | Runs q and shows the result in the tab, kept in q, as a table or, with `plot: "heatmap"` and optional `settings`, a heatmap. The agent gets the tab's id, how long the query took, the row count, the page, the columns and the plot's settings, never the values or the image.                                                                                                                                                                                                                                                      |
+| `get_plot_image`          | The plot the tab shows, as a PNG image . Refused for a table, whose data the agent reads through the `data` expression instead.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `update_data_explorer`    | Changes what the tab shows: runs a new query, goes back up the drill path, drills into a cell, changes the plot type or the plot's settings (`plot`), drills into a heatmap cell, or a band or block of cells (`plot_drill`: x and y each `{from, to}` values, a bin or `[first, last]`, one left out for the whole axis), sorts, or shows another page. Only a new query runs anything. For a drawn heatmap, `get_data_explorer_state` also gives a `summary` (each axis's bins that hold rows and the fullest cells), so an agent can explain it without `run_q` or the image. Agents are told to use it whenever they are asked to sort, or to drill into a heatmap cell or band, rather than run the query again filtered or change the bins. |
+| `get_data_explorer_state` | What the tab shows: query, connection, when it ran, drill path (with plot type and bounds steps), sort, page, columns, the plot's settings, bins and image size, and the cells selected with their values (up to 100). In place of the data, q expressions the agent can run to read it, and `counts` for the plot's data.                                                                                                                                                                                                           |
 
 - Only connections allowed for MCP. A tab showing a query on any other
   connection is refused, so its query and data never reach the agent.
