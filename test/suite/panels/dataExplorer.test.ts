@@ -18,6 +18,7 @@ import * as sinon from "sinon";
 import * as vscode from "vscode";
 
 import {
+  ExplorerPlot,
   ExplorerState,
   ExplorerViewState,
 } from "../../../src/models/dataExplorer";
@@ -235,6 +236,12 @@ describe("DataExplorerPanel", () => {
       assert.match(html, /<kdb-data-explorer-view>/);
     });
 
+    it("lets a plot in only as a data URL", () => {
+      DataExplorerPanel.show(extensionUri, state());
+      const html: string = panels[0].panel.webview.html;
+      assert.match(html, /img-src data:[;"]/);
+    });
+
     it("waits for the page to be ready before sending the state", () => {
       const shown = state();
       DataExplorerPanel.show(extensionUri, shown);
@@ -320,6 +327,109 @@ describe("DataExplorerPanel", () => {
       sinon.assert.notCalled(drill);
     });
 
+    it("drills down plot types and bounds too", () => {
+      const drill = sinon.stub();
+      const { fake } = openReady(state(), { drill });
+      const path = [
+        { plotType: "heatmap" },
+        { bounds: [{ column: "a", minimum: 0, maximum: "1" }] },
+      ];
+      fake.receive({ command: "drill", path });
+      sinon.assert.calledOnceWithExactly(drill, path);
+    });
+
+    it("ignores a drill into a plot type or bounds it hasn't", () => {
+      const drill = sinon.stub();
+      const { fake } = openReady(state(), { drill });
+      fake.receive({ command: "drill", path: [{ plotType: "pie" }] });
+      fake.receive({ command: "drill", path: [{ bounds: [] }] });
+      fake.receive({
+        command: "drill",
+        path: [{ bounds: [{ column: "a", minimum: {}, maximum: 1 }] }],
+      });
+      fake.receive({ command: "drill", path: ["heatmap", 1] });
+      sinon.assert.notCalled(drill);
+    });
+
+    describe("plots", () => {
+      it("changes the plot type, to one it has", () => {
+        const plotType = sinon.stub();
+        const { fake } = openReady(state(), { plotType });
+        fake.receive({ command: "plotType", plotType: "heatmap" });
+        fake.receive({ command: "plotType", plotType: "table" });
+        fake.receive({ command: "plotType", plotType: "pie" });
+        fake.receive({ command: "plotType" });
+        assert.deepStrictEqual(
+          plotType.getCalls().map((call) => call.args),
+          [["heatmap"], ["table"]],
+        );
+      });
+
+      it("keeps and draws a drawn plot's settings, passed on as they came", () => {
+        const plotSettings = sinon.stub();
+        const plot = sinon.stub();
+        const { fake } = openReady(state(), { plotSettings, plot });
+        const settings = { x: { column: "a" }, anything: 1 };
+        fake.receive({
+          command: "plotSettings",
+          plotType: "heatmap",
+          settings,
+        });
+        fake.receive({ command: "plot", plotType: "heatmap", settings });
+        sinon.assert.calledOnceWithExactly(plotSettings, "heatmap", settings);
+        sinon.assert.calledOnceWithExactly(plot, "heatmap", settings);
+      });
+
+      it("ignores settings for the table, or a plot type it hasn't", () => {
+        const plotSettings = sinon.stub();
+        const plot = sinon.stub();
+        const { fake } = openReady(state(), { plotSettings, plot });
+        for (const plotType of ["table", "pie", undefined]) {
+          fake.receive({ command: "plotSettings", plotType, settings: {} });
+          fake.receive({ command: "plot", plotType, settings: {} });
+        }
+        sinon.assert.notCalled(plotSettings);
+        sinon.assert.notCalled(plot);
+      });
+
+      it("drills into a cell by whole bins, y left out for a whole axis", () => {
+        const plotDrill = sinon.stub();
+        const { fake } = openReady(state(), { plotDrill });
+        fake.receive({ command: "plotDrill", x: 2, y: 3 });
+        fake.receive({ command: "plotDrill", x: 0 });
+        assert.deepStrictEqual(
+          plotDrill.getCalls().map((call) => call.args),
+          [
+            [2, 3],
+            [0, undefined],
+          ],
+        );
+      });
+
+      it("ignores a drill into bins that aren't whole numbers", () => {
+        const plotDrill = sinon.stub();
+        const { fake } = openReady(state(), { plotDrill });
+        for (const [x, y] of [
+          [1.5, 0],
+          [0, 0.5],
+          ["1", 0],
+          [undefined, 0],
+          [0, "1;exit 0"],
+        ]) {
+          fake.receive({ command: "plotDrill", x, y });
+        }
+        sinon.assert.notCalled(plotDrill);
+      });
+
+      it("passes on the space the page has, for the handler to check", () => {
+        const plotSize = sinon.stub();
+        const { fake } = openReady(state(), { plotSize });
+        const size = { width: 800, height: 400, scale: 2 };
+        fake.receive({ command: "plotSize", size });
+        sinon.assert.calledOnceWithExactly(plotSize, size);
+      });
+    });
+
     it("puts the text of the page's Copy on the clipboard", async () => {
       // VS Code's clipboard can't be stubbed: the real one, put back after
       const before = await vscode.env.clipboard.readText();
@@ -399,6 +509,43 @@ describe("DataExplorerPanel", () => {
       assert.deepStrictEqual(DataExplorerPanel.snapshot()?.state.result, {
         kind: "empty",
       });
+    });
+  });
+
+  describe("setPlot and keepPlot", () => {
+    const plot: ExplorerPlot = {
+      settings: {
+        heatmap: {
+          x: { column: "a", scale: "linear", bins: 10 },
+          y: { column: "b", scale: "log", bins: 20 },
+          gradient: "linear",
+        },
+      },
+      result: { kind: "running" },
+    };
+
+    it("sends the plot to the tab with the state, and keeps it", () => {
+      const { fake } = openReady();
+      fake.posted.length = 0;
+      DataExplorerPanel.setPlot(plot);
+      assert.strictEqual(fake.posted.length, 1);
+      assert.strictEqual(fake.posted[0].command, "state");
+      assert.deepStrictEqual(fake.posted[0].state.plot, plot);
+      assert.deepStrictEqual(DataExplorerPanel.snapshot()?.state.plot, plot);
+    });
+
+    it("keeps the form's settings without sending them back", () => {
+      const { fake } = openReady();
+      fake.posted.length = 0;
+      DataExplorerPanel.keepPlot(plot);
+      assert.deepStrictEqual(fake.posted, []);
+      assert.deepStrictEqual(DataExplorerPanel.snapshot()?.state.plot, plot);
+    });
+
+    it("does nothing with no tab open", () => {
+      DataExplorerPanel.setPlot(plot);
+      DataExplorerPanel.keepPlot(plot);
+      assert.strictEqual(DataExplorerPanel.snapshot(), undefined);
     });
   });
 

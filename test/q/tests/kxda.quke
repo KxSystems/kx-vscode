@@ -164,6 +164,110 @@ feature kxda
             .kxda.steps[.test.id; enlist ([sort:([column:`v; direction:`asc])])];
             .qu.compare[.kxda.info[.test.id; 1][`columns; `attribute]; ```]
 
+    should bin a step for a heatmap
+        expect bins and plotted to be exported
+            .test.load[];
+            all `bins`plotted in key .kxda
+
+        expect every row counted once into an x by y grid, a list per y bin
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))];
+            all (`heatmap~r`type; (0 2 1;2 0 0)~r`counts; 5=r`rows; 0=r`skipped)
+
+        expect whole bins of whole numbers, each bin's lowest and highest value of its own type
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            ax: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))]`x;
+            all (`v~ax`column; `linear~ax`scale; 7~ax`width; 10 17 24~ax`low; 16 23 30~ax`high; `column`scale`width`low`high~key ax)
+
+        expect a float bin's ends to be the values it holds, so a drill keeps exactly its rows
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            ay: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))]`y;
+            (0.5 1.5~ay`low) and 1.0000002 2.5~ay`high
+
+        expect a column named by a string
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!("v";"linear";3); `column`scale`bins!("price";"linear";2))];
+            (0 2 1;2 0 0)~r`counts
+
+        expect a temporal width in the column's units, and its bins' ends as q text keeping nanoseconds
+            .test.load[];
+            .kxda.open[.test.id; ".test.ts"; "."; ::];
+            ax: .kxda.bins[.test.id; 0; `x`y!(`column`scale`width!(`t;`linear;"1D00:00:00"); `column`scale`bins!(`x;`linear;1))]`x;
+            all (86400000000000~ax`width; ("2026.01.01D00:00:00.000000000";"2026.01.02D00:00:00.000000000";"2026.01.03D00:00:00.000000000")~ax`low; "2026.01.01D23:59:59.999999999"~first ax`high; "2026.01.03D00:00:00.000000000"~last ax`high)
+
+        expect a log scale to leave out values that aren't positive
+            .test.load[];
+            .test.lg: ([] x:-1 0 1 10 100f; y:5#1);
+            .kxda.open[.test.id; ".test.lg"; "."; ::];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`x;`log;2); `column`scale`bins!(`y;`linear;1))];
+            all (`log~r[`x;`scale]; 5=r`rows; 2=r`skipped; (enlist 1 2)~r`counts; 1 10f~r[`x;`low]; 1 100f~r[`x;`high])
+
+        expect nulls and infinities left out
+            .test.load[];
+            .test.nl: ([] x:1 0N 3 0W 5; y:1 2 3 4 0N);
+            .kxda.open[.test.id; ".test.nl"; "."; ::];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`x;`linear;5); `column`scale`bins!(`y;`linear;3))];
+            (5=r`rows) and (3=r`skipped) and 2=sum raze r`counts
+
+        expect bins of a step of the trail, over its rows only
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.steps[.test.id; enlist ([bounds:([column:`price; minimum:0.6; maximum:2.0])])];
+            r: .kxda.bins[.test.id; 1; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))];
+            (3=r`rows) and 3=sum raze r`counts
+
+        expect a value that isn't a table to signal
+            .test.load[];
+            .kxda.open[.test.id; ".test.d"; "."; ::];
+            .qu.compare[.test.err[.kxda.bins[.test.id; 0;]; `x`y!(`column`scale`bins!(`a;`linear;3); `column`scale`bins!(`b;`linear;3))]; "kxda: a heatmap needs a table"]
+
+        expect a column it can't bin to signal
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.test.err[.kxda.bins[.test.id; 0;]; `x`y!(`column`scale`bins!(`sym;`linear;3); `column`scale`bins!(`v;`linear;3))]; "kxda: sym isn't a numeric or temporal column, so it can't be binned"]
+
+        expect a log scale on a temporal to signal
+            .test.load[];
+            .kxda.open[.test.id; ".test.ts"; "."; ::];
+            .qu.compare[.test.err[.kxda.bins[.test.id; 0;]; `x`y!(`column`scale`bins!(`t;`log;3); `column`scale`bins!(`x;`linear;3))]; "kxda: a log scale needs a numeric column; t is temporal"]
+
+        expect a width too small to be widened to at most maxBins
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`width!(`price;`linear;"0.00001"); `column`scale`bins!(`v;`linear;1))];
+            (.kxda.maxBins>=count r[`x;`low]) and 5=sum raze r`counts
+
+        expect the most bins on a float column of any span, without recursing for ever
+            .test.load[];
+            .test.fl: ([] x:0 0.001; y:1 1);
+            .kxda.open[.test.id; ".test.fl"; "."; ::];
+            r: .test.err[.kxda.bins[.test.id; 0;]; `x`y!(`column`scale`bins!(`x;`linear;1000); `column`scale`bins!(`y;`linear;1))];
+            (99h=type r) and (1000=count r[`x;`low]) and 2=sum raze r`counts
+
+        expect a float column binned into the count asked for, more than maxBins giving maxBins
+            .test.load[];
+            .test.fl: ([] x:0 2.0000001; y:1 1);
+            .kxda.open[.test.id; ".test.fl"; "."; ::];
+            all (7=count .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`x;`linear;7); `column`scale`bins!(`y;`linear;1))][`x;`low]; .kxda.maxBins=count .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`x;`linear;5000); `column`scale`bins!(`y;`linear;1))][`x;`low])
+
+        expect plotted to give the plot last made, and signal before one is
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            e: .test.err[.kxda.plotted; .test.id];
+            r: .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))];
+            ("kxda: no plot has been made for this tab"~e) and r~.kxda.plotted .test.id
+
+        expect a new query to forget the plot
+            .test.load[];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .kxda.bins[.test.id; 0; `x`y!(`column`scale`bins!(`v;`linear;3); `column`scale`bins!(`price;`linear;2))];
+            .kxda.open[.test.id; ".test.t"; "."; ::];
+            .qu.compare[.test.err[.kxda.plotted; .test.id]; "kxda: no plot has been made for this tab"]
+
     should drill into nested values
         expect a drill to return the cell's value
             .test.load[];

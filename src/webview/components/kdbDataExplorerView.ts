@@ -16,9 +16,11 @@
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, query, state } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
+import { live } from "lit/directives/live.js";
 
 import { baseStyles } from "./baseStyles";
 import {
+  AxisScale,
   DrillStep,
   EXPLORER_PAGE_SIZE as PAGE_SIZE,
   ExplorerColumn,
@@ -28,8 +30,26 @@ import {
   ExplorerTable,
   ExplorerViewMessage,
   ExplorerViewState,
+  AxisBins,
+  BinAxis,
+  DrawnSettings,
+  DrawnType,
+  HeatmapSettings,
+  isDrawnType,
+  PathStep,
+  PlotData,
+  plotLabel,
+  PlotLayout,
+  PlotSettings,
+  PlotSettingsByType,
+  PLOT_TYPES,
+  PlotType,
+  plotTypeOf,
   SortDirection,
 } from "../../models/dataExplorer";
+import { heatmapDefaults } from "../../utils/heatmap";
+import { binLabel, rangeLabel } from "../../utils/plots";
+import { bind } from "../directives";
 
 // What the pager hides, in turn, to fit a narrower window
 const PAGER_HIDES = ["", "range", "range page", "range page labels"];
@@ -90,9 +110,10 @@ const styles = css`
     overflow-y: auto;
   }
 
-  /* The pager's buttons: rounded, edged with the theme's button border, the
-     text and its icon centred on one line. */
-  .pager button {
+  /* The pager's buttons, and the plot form's Plot: rounded, edged with the
+     theme's button border, the text and any icon centred on one line. */
+  .pager button,
+  .plot-form button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -121,12 +142,14 @@ const styles = css`
     line-height: 1;
   }
 
-  .pager button:disabled {
+  .pager button:disabled,
+  .plot-form button:disabled {
     opacity: 0.4;
   }
 
   /* A disabled button keeps its colour under the mouse */
-  .pager button:disabled:hover {
+  .pager button:disabled:hover,
+  .plot-form button:disabled:hover {
     background-color: var(
       --vscode-button-secondaryBackground,
       var(--vscode-button-background)
@@ -142,16 +165,29 @@ const styles = css`
     color: var(--vscode-descriptionForeground);
   }
 
+  /* The breadcrumb, and Plot Type at the right of the same row */
+  .crumb-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4em 1em;
+    padding: 0.3em 1em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
   .crumbs {
+    flex: 1 1 auto;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 0.4em;
-    padding: 0.4em 1em;
-    border-bottom: 1px solid var(--vscode-editorGroup-border);
   }
 
   .crumbs .crumb {
+    max-width: 32em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     padding: 0;
     border: none;
     font: inherit;
@@ -255,6 +291,96 @@ const styles = css`
 
   .notice.error {
     color: var(--vscode-errorForeground);
+  }
+
+  .plot-type {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+    white-space: nowrap;
+    color: var(--vscode-descriptionForeground);
+  }
+
+  select {
+    color: var(--vscode-dropdown-foreground);
+    background-color: var(--vscode-dropdown-background);
+    border: 1px solid var(--vscode-dropdown-border, transparent);
+    border-radius: 2px;
+    font-family: inherit;
+    font-size: inherit;
+    padding: 0.2em 0.3em;
+  }
+
+  /* A plot: its settings above, the image below, filling the rest */
+  .plot-pane {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  /* A plot's settings on one line, wrapping in a narrow tab: each
+     group named once, its controls described by their tooltips */
+  .plot-form {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35em 1.25em;
+    padding: 0.35em 1em;
+    border-bottom: 1px solid var(--vscode-editorGroup-border);
+  }
+
+  .plot-form fieldset {
+    display: flex;
+    align-items: center;
+    gap: 0.3em;
+    margin: 0;
+    padding: 0;
+    border: none;
+  }
+
+  .plot-form .axis-name {
+    font-weight: 600;
+  }
+
+  .plot-form input {
+    width: 5.5em;
+    padding: 0.15em 0.3em;
+  }
+
+  /* Its height is the space left, whatever the image's: the plot is
+     drawn to fill it */
+  .plot-view {
+    flex: 1 1 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.4em;
+    min-height: 0;
+    overflow: auto;
+    padding: 0.5em 1em;
+  }
+
+  /* Drawn at the size of the space it has, so not scaled; shrunk to fit,
+     whole, if the tab has since got smaller (never enlarged past its drawn
+     size, which would blur it). cellAt finds the picture inside the box. */
+  .plot-view img {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    object-fit: contain;
+  }
+
+  .plot-view img.drillable {
+    cursor: pointer;
+  }
+
+  .plot-caption {
+    flex: none;
+    color: var(--vscode-descriptionForeground);
   }
 
   .notice.warning {
@@ -509,6 +635,13 @@ export class KdbDataExplorerView extends LitElement {
     result: { kind: "empty" },
   };
   @state() private page = 0;
+  // Each plot type's form as the user edits it, from the extension's settings
+  @state() private plotForms: PlotSettings = {};
+  // Whether each binned axis is binned by a count or a width, as its form
+  // shows it, by type and axis, such as heatmap.x
+  @state() private binBy: Record<string, "bins" | "width"> = {};
+  // What of the plot is under the mouse, described under the image
+  @state() private hoverHit?: PlotHit;
   // The page asked of the extension, for a result kept on q, until it comes
   @state() private loadingPage?: number;
   // A sort asked of q, for a result kept there, until its page comes: then
@@ -540,6 +673,8 @@ export class KdbDataExplorerView extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    window.addEventListener("resize", this.reportPlotSize);
+    document.addEventListener("visibilitychange", this.reportPlotSize);
     window.addEventListener("message", this.message);
     window.addEventListener("mouseup", this.endDrag);
     window.addEventListener("keydown", this.keydown);
@@ -596,6 +731,8 @@ export class KdbDataExplorerView extends LitElement {
     this.barObserver.disconnect();
     this.pagerObserver.disconnect();
     this.watchedPager = undefined;
+    window.removeEventListener("resize", this.reportPlotSize);
+    document.removeEventListener("visibilitychange", this.reportPlotSize);
     window.removeEventListener("message", this.message);
     window.removeEventListener("mouseup", this.endDrag);
     window.removeEventListener("keydown", this.keydown);
@@ -624,6 +761,7 @@ export class KdbDataExplorerView extends LitElement {
       }
       const page = this.nextPage(next);
       this.explorer = next;
+      this.takePlotSettings(next.plot?.settings);
       this.loadingPage = undefined;
       this.clearSelection();
       if (page !== undefined) {
@@ -1089,6 +1227,71 @@ export class KdbDataExplorerView extends LitElement {
     this.fitQueryBar();
     this.watchPager();
     this.reportView();
+    this.reportPlotSize();
+  }
+
+  // The space under the bar, breadcrumb and plot form, less the image's
+  // padding and caption, as last told to the extension
+  private plotSizeSent = "";
+
+  // Tells the extension how much space a plot has, when it changes, so the
+  // next one is drawn to fill it at the screen's pixel ratio
+  private readonly reportPlotSize = () => {
+    // A minimised or hidden window has no space to measure, and a plot drawn
+    // meanwhile, as by an agent, is drawn to the last size it had
+    if (
+      document.hidden ||
+      window.innerWidth < 100 ||
+      window.innerHeight < 100
+    ) {
+      return;
+    }
+    const size = {
+      ...(this.measurePlotView() ?? this.estimatePlotView()),
+      scale: window.devicePixelRatio || 1,
+    };
+    const sent = JSON.stringify(size);
+    if (sent === this.plotSizeSent) return;
+    this.plotSizeSent = sent;
+    this.post({ command: "plotSize", size });
+  };
+
+  // A plot's space, once its view is shown: the view takes what the
+  // bar, breadcrumb, form and any notice leave, whatever the image's size,
+  // so it is measured, less its padding, gap and a line of caption
+  private measurePlotView() {
+    const view = this.renderRoot.querySelector(".plot-view");
+    if (!(view instanceof HTMLElement) || !view.clientHeight) return undefined;
+    const style = getComputedStyle(view);
+    const px = (value: string) => parseFloat(value) || 0;
+    const caption = view.querySelector(".plot-caption");
+    const line = caption ? px(getComputedStyle(caption).lineHeight) || 18 : 0;
+    return {
+      width: Math.floor(
+        view.clientWidth - px(style.paddingLeft) - px(style.paddingRight),
+      ),
+      height: Math.floor(
+        view.clientHeight -
+          px(style.paddingTop) -
+          px(style.paddingBottom) -
+          (caption ? px(style.rowGap) + line : 0),
+      ),
+    };
+  }
+
+  // A plot's space before its view is shown, as in the table view:
+  // the window less the bar, breadcrumb and form, as tall as they are or
+  // will likely be
+  private estimatePlotView() {
+    const height = (selector: string, fallback: number) =>
+      (this.renderRoot.querySelector(selector) as HTMLElement | null)
+        ?.offsetHeight ?? fallback;
+    const above =
+      height(".bar", 52) + height(".crumb-row", 30) + height(".plot-form", 34);
+    return {
+      width: Math.floor(window.innerWidth - 32),
+      height: Math.floor(window.innerHeight - above - 52),
+    };
   }
 
   // The query bar's text wraps at its width, so a narrower or wider window
@@ -1194,7 +1397,7 @@ export class KdbDataExplorerView extends LitElement {
         ${
           table
             ? html`<span class="counts"
-                >${count(table.total, "row")} ·
+                >${count(table.page?.count ?? table.total, "row")} ·
                 ${count(table.columns.length, "column")}</span
               >`
             : nothing
@@ -1356,8 +1559,347 @@ export class KdbDataExplorerView extends LitElement {
 
   // Asks for the value at the end of `path`: a step down into a cell, or back
   // up to a crumb.
-  private drill(path: DrillStep[]) {
+  private drill(path: PathStep[]) {
     this.post({ command: "drill", path });
+  }
+
+  // --- Plots ----------------------------------------------------------------
+
+  private get plotType(): PlotType {
+    return plotTypeOf(this.explorer.path);
+  }
+
+  // The extension's settings replace the forms'; with none, as for a new
+  // query, each form starts again from the columns shown
+  private takePlotSettings(settings?: PlotSettings) {
+    this.plotForms = { ...settings };
+    const by = (axis?: BinAxis) => (axis?.width ? "width" : "bins");
+    this.binBy = {
+      "heatmap.x": by(settings?.heatmap?.x),
+      "heatmap.y": by(settings?.heatmap?.y),
+    };
+  }
+
+  // The columns the table shows that a plot can bin
+  private get binnable(): string[] {
+    return (this.table?.columns ?? [])
+      .filter((column) => column.binnable)
+      .map((column) => column.field);
+  }
+
+  // A form's settings: what the user has changed, or its defaults over the
+  // columns shown
+  private formOf<T extends DrawnType>(type: T): PlotSettingsByType[T] {
+    const form = this.plotForms[type];
+    if (form) return form;
+    return heatmapDefaults(this.binnable) as PlotSettingsByType[T];
+  }
+
+  // A form's settings as the extension takes them: each binned axis with a
+  // width, or a count with the width cleared
+  private formSettings(type: DrawnType): DrawnSettings {
+    const form = this.formOf(type);
+    const axis = (name: "x" | "y", value: BinAxis) =>
+      this.binBy[`${type}.${name}`] === "width"
+        ? value
+        : { ...value, width: "" as string | undefined };
+    return { ...form, x: axis("x", form.x), y: axis("y", form.y) };
+  }
+
+  private editForm(type: DrawnType, change: Partial<DrawnSettings>) {
+    this.plotForms = {
+      ...this.plotForms,
+      [type]: { ...this.formOf(type), ...change },
+    };
+    this.post({
+      command: "plotSettings",
+      plotType: type,
+      settings: this.formSettings(type),
+    });
+  }
+
+  private editAxis(type: DrawnType, name: "x" | "y", change: Partial<BinAxis>) {
+    const form = this.formOf(type) as HeatmapSettings;
+    this.editForm(type, { [name]: { ...form[name], ...change } });
+  }
+
+  private choosePlotType(type: string) {
+    this.post({ command: "plotType", plotType: type as PlotType });
+  }
+
+  private submitPlot(event: Event, type: DrawnType) {
+    event.preventDefault();
+    this.post({
+      command: "plot",
+      plotType: type,
+      settings: this.formSettings(type),
+    });
+  }
+
+  // A point of a plot's image as fractions of its axes from the bottom left
+  private axesPoint(event: MouseEvent, layout: PlotLayout) {
+    const image = event.currentTarget as HTMLImageElement;
+    const box = image.getBoundingClientRect();
+    if (!box.width || !box.height) return undefined;
+    // The picture, kept whole in its box (object-fit: contain), centred in
+    // whichever way the box is too long for it
+    const ratio = layout.cssWidth / layout.cssHeight;
+    const width = Math.min(box.width, box.height * ratio);
+    const height = width / ratio;
+    const left = box.left + (box.width - width) / 2;
+    const top = box.top + (box.height - height) / 2;
+    const across = (event.clientX - left) / width;
+    const up = 1 - (event.clientY - top) / height;
+    return {
+      across: (across - layout.left) / layout.width,
+      up: (up - layout.bottom) / layout.height,
+    };
+  }
+
+  // What of the plot is under a point of its image: a heatmap's cell, from
+  // the bottom left; undefined off its axes
+  private plotHit(
+    event: MouseEvent,
+    data: PlotData,
+    layout: PlotLayout,
+  ): PlotHit | undefined {
+    const point = this.axesPoint(event, layout);
+    if (!point) return undefined;
+    const { across, up } = point;
+    if (across < 0 || across >= 1 || up < 0 || up >= 1) return undefined;
+    return {
+      x: Math.floor(across * data.x.low.length),
+      y: Math.floor(up * data.y.low.length),
+    };
+  }
+
+  // The rows under a hit, to drill into: none, and there is nothing to click
+  private hitRows(data: PlotData, hit: PlotHit): number {
+    return data.counts[hit.y ?? -1]?.[hit.x] ?? 0;
+  }
+
+  // Whether drilling into the plot under the mouse shows fewer rows: a cell
+  // holding every row would show the same rows, drawn the same
+  private drillable(data: PlotData, hit: PlotHit): boolean {
+    const rows = this.hitRows(data, hit);
+    return rows > 0 && rows < data.rows;
+  }
+
+  // What the caption says of the plot under the mouse, or of the whole plot
+  private plotCaption(data: PlotData, hit?: PlotHit): string {
+    const rows = (n: number) =>
+      `${n.toLocaleString()} ${n === 1 ? "row" : "rows"}`;
+    const bin = (axis: AxisBins, at: number) =>
+      `${axis.column} ${binLabel(axis.low[at])} to ${binLabel(axis.high[at])}`;
+    const count = hit && this.hitRows(data, hit);
+    if (
+      hit &&
+      count !== undefined &&
+      data.counts[hit.y ?? -1]?.[hit.x] !== undefined
+    ) {
+      return `${bin(data.x, hit.x)} · ${bin(data.y, hit.y!)} · ${rows(count)}${this.drillable(data, hit) ? ": click to drill in" : ""}`;
+    }
+    return `${rows(data.rows)}${data.skipped ? `, ${data.skipped.toLocaleString()} left out (null, infinite, or not positive on a log scale)` : ""}.${data.counts.some((row) => row.some((n) => n > 0 && n < data.rows)) ? " Click a cell to drill into its rows." : ""}`;
+  }
+
+  private renderPlotType() {
+    if (!this.table && this.plotType === "table") return nothing;
+    const running = this.explorer.result.kind === "running";
+    return html`<label class="plot-type"
+      >Plot Type
+      <select
+        ?disabled=${running}
+        @change=${(event: Event) =>
+          this.choosePlotType((event.target as HTMLSelectElement).value)}>
+        ${PLOT_TYPES.map(
+          (plot) =>
+            html`<option
+              value=${plot.type}
+              .selected=${live(plot.type === this.plotType)}>
+              ${plot.label}
+            </option>`,
+        )}
+      </select></label
+    >`;
+  }
+
+  // A scale to choose: linear or log
+  private renderScale(
+    label: string,
+    title: string,
+    scale: AxisScale,
+    change: (scale: AxisScale) => void,
+  ) {
+    return html`<select
+      aria-label=${label}
+      title=${title}
+      @change=${(event: Event) =>
+        change((event.target as HTMLSelectElement).value as AxisScale)}>
+      <option value="linear" .selected=${live(scale === "linear")}>
+        Linear
+      </option>
+      <option value="log" .selected=${live(scale === "log")}>Log</option>
+    </select>`;
+  }
+
+  // One binned axis's settings: the column, scale, and bins by count or
+  // width, named once, each control described by its tooltip
+  private renderAxis(type: DrawnType, name: "x" | "y", title: string) {
+    const axis = (this.formOf(type) as HeatmapSettings)[name];
+    const binnable = this.binnable;
+    const key = `${type}.${name}`;
+    const by = this.binBy[key] ?? "bins";
+    const choose = (event: Event) => (event.target as HTMLSelectElement).value;
+    return html`<fieldset>
+      <span class="axis-name">${title}</span>
+      <select
+        aria-label=${`${title} column`}
+        title=${`${title} column`}
+        @change=${(event: Event) =>
+          this.editAxis(type, name, { column: choose(event) })}>
+        ${
+          binnable.length === 0
+            ? html`<option value="">No numeric or temporal columns</option>`
+            : binnable.map(
+                (column) =>
+                  html`<option
+                    value=${column}
+                    .selected=${live(column === axis.column)}>
+                    ${column}
+                  </option>`,
+              )
+        }
+      </select>
+      ${this.renderScale(
+        `${title} scale`,
+        `${title} scale`,
+        axis.scale,
+        (scale) => this.editAxis(type, name, { scale }),
+      )}
+      <select
+        aria-label=${`${title} bins by`}
+        title="Bin by a count of bins, or by each bin's width"
+        @change=${(event: Event) => {
+          this.binBy = {
+            ...this.binBy,
+            [key]: choose(event) === "width" ? "width" : "bins",
+          };
+          this.post({
+            command: "plotSettings",
+            plotType: type,
+            settings: this.formSettings(type),
+          });
+        }}>
+        <option value="bins" .selected=${live(by === "bins")}>Bins</option>
+        <option value="width" .selected=${live(by === "width")}>Width</option>
+      </select>
+      ${
+        by === "bins"
+          ? html`<input
+              type="number"
+              min="1"
+              max="1000"
+              aria-label=${`${title} bins`}
+              title="How many bins, up to 1000"
+              ${bind(`${axis.bins}`)}
+              @input=${(event: Event) => {
+                const bins = Number((event.target as HTMLInputElement).value);
+                if (Number.isInteger(bins) && bins > 0) {
+                  this.editAxis(type, name, { bins });
+                }
+                this.requestUpdate();
+              }} />`
+          : html`<input
+              type="text"
+              placeholder="10, 0D00:05"
+              aria-label=${`${title} bin width`}
+              title="Each bin's width, in the column's units: a number, or a q literal such as 0D00:05 for timestamps; in decades on a log scale"
+              ${bind(axis.width ?? "")}
+              @input=${(event: Event) => {
+                this.editAxis(type, name, {
+                  width: (event.target as HTMLInputElement).value,
+                });
+                this.requestUpdate();
+              }} />`
+      }
+    </fieldset>`;
+  }
+
+  // The heatmap's settings: both axes binned, and how counts map to colour
+  private renderHeatmapForm() {
+    const form = this.formOf("heatmap");
+    return html`${this.renderAxis("heatmap", "x", "X")}
+      ${this.renderAxis("heatmap", "y", "Y")}
+      <fieldset>
+        <span class="axis-name">Gradient</span>
+        ${this.renderScale(
+          "Gradient",
+          "How a cell's row count maps to its colour",
+          form.gradient,
+          (gradient) => this.editForm("heatmap", { gradient }),
+        )}
+      </fieldset>`;
+  }
+
+  private renderPlotView(type: DrawnType) {
+    const result = this.explorer.plot?.result ?? { kind: "idle" };
+    const label = plotLabel(type).toLowerCase();
+    switch (result.kind) {
+      case "running":
+        return html`<div class="plot-view">
+          <span class="plot-caption">Drawing the ${label}…</span>
+        </div>`;
+      case "error":
+        return html`<pre class="notice error" role="alert">
+${result.message}</pre>`;
+      case "image": {
+        const { data, layout } = result;
+        // A plot of another type, drawn before the type changed
+        if (data.type !== type) break;
+        const hit = this.hoverHit;
+        const drillable = !!hit && this.drillable(data, hit);
+        const alt = `Heatmap of ${data.y.column} against ${data.x.column}`;
+        return html`<div class="plot-view">
+          <img
+            class=${classes(drillable && "drillable")}
+            style=${`max-width: ${layout.cssWidth}px; max-height: ${layout.cssHeight}px`}
+            src=${result.image}
+            alt=${alt}
+            @mousemove=${(event: MouseEvent) =>
+              (this.hoverHit = this.plotHit(event, data, layout))}
+            @mouseleave=${() => (this.hoverHit = undefined)}
+            @click=${(event: MouseEvent) => {
+              const at = this.plotHit(event, data, layout);
+              if (at && this.drillable(data, at)) {
+                this.post({ command: "plotDrill", x: at.x, y: at.y });
+              }
+            }} />
+          <span class="plot-caption">${this.plotCaption(data, hit)}</span>
+        </div>`;
+      }
+    }
+    return html`<div class="plot-view">
+      <span class="plot-caption"
+        >Pick the X and Y columns, then click Plot.</span
+      >
+    </div>`;
+  }
+
+  // A drawn plot: its settings above, the image below
+  private renderPlot(type: DrawnType) {
+    return html`<div class="plot-pane">
+      <form
+        class="plot-form"
+        @submit=${(event: Event) => this.submitPlot(event, type)}>
+        ${this.renderHeatmapForm()}
+        <button
+          type="submit"
+          ?disabled=${this.explorer.plot?.result.kind === "running"}>
+          Plot
+        </button>
+      </form>
+      ${this.renderPlotView(type)}
+    </div>`;
   }
 
   // Where the table is in the query's result: the result itself, then each
@@ -1365,24 +1907,28 @@ export class KdbDataExplorerView extends LitElement {
   private renderCrumbs() {
     const path = this.explorer.path;
     if (!this.explorer.query) return nothing;
-    const crumbs = [
-      "All rows",
-      ...path.map((step) => `row ${step.row} · ${step.field}`),
-    ];
+    const crumbs = ["All rows", ...path.map(crumbLabel)];
     return html`
-      <nav class="crumbs" aria-label="Drilldown">
-        ${crumbs.map((label, depth) =>
-          depth < crumbs.length - 1
-            ? html`<button
-                  class="crumb"
-                  @click=${() => this.drill(path.slice(0, depth))}>
-                  ${label}</button
-                ><span class="separator" aria-hidden="true">›</span>`
-            : html`<span class="crumb current" aria-current="location"
-                >${label}</span
-              >`,
-        )}
-      </nav>
+      <div class="crumb-row">
+        <nav class="crumbs" aria-label="Drilldown">
+          ${crumbs.map((label, depth) =>
+            depth < crumbs.length - 1
+              ? html`<button
+                    class="crumb"
+                    title=${ifDefined(crumbTitle(path[depth - 1]))}
+                    @click=${() => this.drill(path.slice(0, depth))}>
+                    ${label}</button
+                  ><span class="separator" aria-hidden="true">›</span>`
+              : html`<span
+                  class="crumb current"
+                  aria-current="location"
+                  title=${ifDefined(crumbTitle(path[depth - 1]))}
+                  >${label}</span
+                >`,
+          )}
+        </nav>
+        ${this.renderPlotType()}
+      </div>
     `;
   }
 
@@ -1634,10 +2180,17 @@ export class KdbDataExplorerView extends LitElement {
         const notes = [...warnings];
         const why = truncatedBy ? ` ${truncatedBy}` : "";
         if (page) {
-          // Every row q holds can be paged to; only a cut leaves some out
-          if (truncated && total > page.count) {
+          // Every row q holds can be paged to; only a cut leaves some out.
+          // A value drilled into is whole; bounds, as a plot drill's, keep
+          // rows of the part kept, so it can't say which of all rows they are.
+          const path = this.explorer.path;
+          const drilled = path.some((step) => "row" in step);
+          const bounded = path.some((step) => "bounds" in step);
+          if (truncated && !drilled && total > page.count) {
             notes.push(
-              `Showing the first ${page.count.toLocaleString()} of ${total.toLocaleString()} rows.`,
+              bounded
+                ? `The query's ${total.toLocaleString()} rows were cut to fit the cache, so these are the rows in range among the part kept.`
+                : `Showing the first ${page.count.toLocaleString()} of ${total.toLocaleString()} rows.`,
             );
           }
         } else if (truncated && total <= rows.length) {
@@ -1677,15 +2230,62 @@ export class KdbDataExplorerView extends LitElement {
 
   protected render() {
     const table = this.table;
+    const type = this.plotType;
+    const drawn =
+      isDrawnType(type) && this.explorer.result.kind === "table"
+        ? type
+        : undefined;
     return html`
       ${this.renderBar()} ${this.renderCrumbs()}
-      ${table ? this.renderPager(table) : nothing} ${this.renderNotice()}
-      <div
-        class=${classes("grid", this.loadingPage !== undefined && "loading")}>
-        ${this.renderBody()}
-      </div>
+      ${table && !drawn ? this.renderPager(table) : nothing}
+      ${this.renderNotice()}
+      ${
+        drawn
+          ? this.renderPlot(drawn)
+          : html`<div
+              class=${classes(
+                "grid",
+                this.loadingPage !== undefined && "loading",
+              )}>
+              ${this.renderBody()}
+            </div>`
+      }
     `;
   }
+}
+
+// What of a plot is under the mouse: a heatmap's cell
+interface PlotHit {
+  x: number;
+  y?: number;
+}
+
+// What a breadcrumb says of a step: the cell drilled into, the plot type, or
+// the bounds of a plot drill, short
+function crumbLabel(step: PathStep) {
+  if ("plotType" in step) {
+    return PLOT_TYPES.find((plot) => plot.type === step.plotType)?.label ?? "";
+  }
+  if ("bounds" in step) {
+    return step.bounds
+      .map(
+        (bound) =>
+          `${bound.column} ${rangeLabel(bound.minimum, bound.maximum)}`,
+      )
+      .join(" · ");
+  }
+  return `row ${step.row} · ${step.field}`;
+}
+
+// A breadcrumb's tooltip: a plot drill's bounds in full
+function crumbTitle(step?: PathStep) {
+  if (!step || !("bounds" in step)) return undefined;
+  return step.bounds
+    .map(
+      (bound) =>
+        `${bound.column} ${binLabel(bound.minimum)} to ${binLabel(bound.maximum)}`,
+    )
+    .join("\n");
 }
 
 const IS_MAC = navigator.userAgent.includes("Mac");

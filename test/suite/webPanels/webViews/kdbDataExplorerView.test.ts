@@ -22,6 +22,9 @@ import {
   ExplorerColumn,
   ExplorerState,
   ExplorerTable,
+  HeatmapGrid,
+  HeatmapSettings,
+  PlotLayout,
 } from "../../../../src/models/dataExplorer";
 import { KdbDataExplorerView } from "../../../../src/webview/components/kdbDataExplorerView";
 
@@ -1189,6 +1192,297 @@ describe("KdbDataExplorerView", () => {
     it("runs blank q when the bar is not drawn yet", () => {
       view.runBar();
       assert.deepStrictEqual(posted("run"), [{ command: "run", query: "" }]);
+    });
+  });
+
+  describe("plots", () => {
+    // a and b can be binned, s can't
+    const PLOT_TABLE = tableOf(
+      [
+        column("a", { numeric: true, binnable: true }),
+        column("s"),
+        column("b", { numeric: true, binnable: true }),
+      ],
+      [{ a: "1", s: "x", b: "2" }],
+    );
+
+    // counts[y][x]: 8 rows, none at x 1, y 0
+    function grid(more: Partial<HeatmapGrid> = {}): HeatmapGrid {
+      return {
+        type: "heatmap",
+        x: { column: "a", scale: "linear", low: [0, 10], high: [9, 19] },
+        y: { column: "b", scale: "linear", low: [0, 5], high: [4, 9] },
+        counts: [
+          [1, 0],
+          [3, 4],
+        ],
+        rows: 8,
+        skipped: 0,
+        ...more,
+      };
+    }
+
+    const SETTINGS: HeatmapSettings = {
+      x: { column: "b", scale: "log", bins: 20, width: "0.5" },
+      y: { column: "a", scale: "linear", bins: 30 },
+      gradient: "log",
+    };
+
+    function showPlot(more: Partial<ExplorerState> = {}) {
+      show(
+        state({
+          path: [{ plotType: "heatmap" }],
+          result: { kind: "table", table: PLOT_TABLE },
+          ...more,
+        }),
+      );
+    }
+
+    it("takes the plot type from the path", () => {
+      show(state());
+      assert.strictEqual(view.plotType, "table");
+      showPlot();
+      assert.strictEqual(view.plotType, "heatmap");
+      showPlot({
+        path: [{ plotType: "heatmap" }, { plotType: "table" }],
+      });
+      assert.strictEqual(view.plotType, "table");
+    });
+
+    it("asks the extension for another plot type", () => {
+      show(state());
+      view.choosePlotType("heatmap");
+      assert.deepStrictEqual(posted("plotType"), [
+        { command: "plotType", plotType: "heatmap" },
+      ]);
+    });
+
+    describe("the form", () => {
+      it("starts with the first two columns it can bin", () => {
+        showPlot();
+        assert.deepStrictEqual(view.binnable, ["a", "b"]);
+        const form = view.formOf("heatmap");
+        assert.strictEqual(form.x.column, "a");
+        assert.strictEqual(form.y.column, "b");
+        assert.strictEqual(form.gradient, "linear");
+      });
+
+      it("shows the settings the extension keeps, binned by width or count", () => {
+        showPlot({
+          plot: { settings: { heatmap: SETTINGS }, result: { kind: "idle" } },
+        });
+        assert.deepStrictEqual(view.formOf("heatmap"), SETTINGS);
+        assert.deepStrictEqual(view.binBy, {
+          "heatmap.x": "width",
+          "heatmap.y": "bins",
+        });
+      });
+
+      it("sends a blank width for an axis binned by count", () => {
+        showPlot({
+          plot: { settings: { heatmap: SETTINGS }, result: { kind: "idle" } },
+        });
+        assert.deepStrictEqual(view.formSettings("heatmap"), {
+          ...SETTINGS,
+          y: { ...SETTINGS.y, width: "" },
+        });
+      });
+
+      it("tells the extension of each change, without drawing", () => {
+        showPlot({
+          plot: { settings: { heatmap: SETTINGS }, result: { kind: "idle" } },
+        });
+        view.editAxis("heatmap", "x", { column: "a" });
+        view.editForm("heatmap", { gradient: "linear" });
+        const sent = posted("plotSettings");
+        assert.strictEqual(sent.length, 2);
+        assert.deepStrictEqual(sent[0].settings.x, {
+          ...SETTINGS.x,
+          column: "a",
+        });
+        assert.strictEqual(sent[1].settings.gradient, "linear");
+        // Each change keeps the ones before it
+        assert.strictEqual(sent[1].settings.x.column, "a");
+        assert.deepStrictEqual(posted("plot"), []);
+      });
+
+      it("draws the form's settings on Plot, not submitting the page", () => {
+        showPlot({
+          plot: { settings: { heatmap: SETTINGS }, result: { kind: "idle" } },
+        });
+        const event = { preventDefault: sinon.stub() };
+        view.submitPlot(event, "heatmap");
+        sinon.assert.calledOnce(event.preventDefault);
+        assert.deepStrictEqual(posted("plot"), [
+          {
+            command: "plot",
+            plotType: "heatmap",
+            settings: view.formSettings("heatmap"),
+          },
+        ]);
+      });
+
+      it("takes the settings again with each state the extension sends", () => {
+        showPlot({
+          plot: { settings: { heatmap: SETTINGS }, result: { kind: "idle" } },
+        });
+        assert.strictEqual(view.formOf("heatmap").x.column, "b");
+        showPlot();
+        // None kept: the defaults again
+        assert.strictEqual(view.formOf("heatmap").x.column, "a");
+        assert.deepStrictEqual(view.binBy, {
+          "heatmap.x": "bins",
+          "heatmap.y": "bins",
+        });
+      });
+    });
+
+    describe("the image", () => {
+      const layout: PlotLayout = {
+        left: 0.1,
+        bottom: 0.2,
+        width: 0.8,
+        height: 0.6,
+        cssWidth: 1000,
+        cssHeight: 500,
+        scale: 1,
+      };
+
+      // A mouse event at x, y in the page over an image drawn in box
+      function over(
+        clientX: number,
+        clientY: number,
+        box = { left: 0, top: 0, width: 1000, height: 500 },
+      ) {
+        return {
+          clientX,
+          clientY,
+          currentTarget: { getBoundingClientRect: () => box },
+        };
+      }
+
+      it("maps a point to the cell under it, from the bottom left", () => {
+        // 25% across the axes and 75% up them
+        assert.deepStrictEqual(view.plotHit(over(300, 175), grid(), layout), {
+          x: 0,
+          y: 1,
+        });
+        assert.deepStrictEqual(view.plotHit(over(899, 349), grid(), layout), {
+          x: 1,
+          y: 0,
+        });
+      });
+
+      it("finds the picture inside a box it was shrunk to fit", () => {
+        // Twice as high as the picture: it's centred, 250 pixels down
+        const tall = { left: 0, top: 0, width: 1000, height: 1000 };
+        assert.deepStrictEqual(
+          view.plotHit(over(300, 425, tall), grid(), layout),
+          { x: 0, y: 1 },
+        );
+        // Half the picture's size, from 10, 20 in the page
+        const small = { left: 10, top: 20, width: 500, height: 250 };
+        assert.deepStrictEqual(
+          view.plotHit(over(160, 107.5, small), grid(), layout),
+          { x: 0, y: 1 },
+        );
+      });
+
+      it("finds no cell outside the axes, or on an image not laid out", () => {
+        assert.strictEqual(
+          view.plotHit(over(50, 175), grid(), layout),
+          undefined,
+        );
+        assert.strictEqual(
+          view.plotHit(over(300, 480), grid(), layout),
+          undefined,
+        );
+        assert.strictEqual(
+          view.plotHit(over(950, 175), grid(), layout),
+          undefined,
+        );
+        assert.strictEqual(
+          view.plotHit(
+            over(1, 1, { left: 0, top: 0, width: 0, height: 0 }),
+            grid(),
+            layout,
+          ),
+          undefined,
+        );
+      });
+
+      it("drills into a cell with some, but not all, of the rows", () => {
+        assert.ok(view.drillable(grid(), { x: 0, y: 1 }));
+        assert.ok(!view.drillable(grid(), { x: 1, y: 0 }));
+        assert.ok(!view.drillable(grid(), { x: 5, y: 0 }));
+        const one = grid({
+          counts: [
+            [8, 0],
+            [0, 0],
+          ],
+        });
+        assert.ok(!view.drillable(one, { x: 0, y: 0 }));
+      });
+
+      describe("caption", () => {
+        it("counts the rows, and says a cell can be clicked", () => {
+          assert.strictEqual(
+            view.plotCaption(grid()),
+            "8 rows. Click a cell to drill into its rows.",
+          );
+        });
+
+        it("says how many rows were left out", () => {
+          assert.strictEqual(
+            view.plotCaption(grid({ skipped: 1200 })),
+            `8 rows, ${(1200).toLocaleString()} left out (null, infinite, or not positive on a log scale). Click a cell to drill into its rows.`,
+          );
+        });
+
+        it("doesn't offer a click when no cell can be drilled into", () => {
+          const one = grid({
+            counts: [
+              [1, 0],
+              [0, 0],
+            ],
+            rows: 1,
+          });
+          assert.strictEqual(view.plotCaption(one), "1 row.");
+        });
+
+        it("names the cell under the pointer, its bins and rows", () => {
+          assert.strictEqual(
+            view.plotCaption(grid(), { x: 0, y: 1 }),
+            "a 0 to 9 · b 5 to 9 · 3 rows: click to drill in",
+          );
+          assert.strictEqual(
+            view.plotCaption(grid(), { x: 1, y: 0 }),
+            "a 10 to 19 · b 0 to 4 · 0 rows",
+          );
+        });
+
+        it("labels temporal bins without their zero fraction", () => {
+          const times = grid({
+            x: {
+              column: "t",
+              scale: "linear",
+              low: ["10:00:00.000", "11:00:00.000"],
+              high: ["10:59:59.999", "11:59:59.999"],
+            },
+          });
+          assert.strictEqual(
+            view.plotCaption(times, { x: 0, y: 1 }),
+            "t 10:00:00 to 10:59:59.999 · b 5 to 9 · 3 rows: click to drill in",
+          );
+        });
+
+        it("gives the whole plot's count off the cells", () => {
+          assert.strictEqual(
+            view.plotCaption(grid(), { x: 4, y: 1 }),
+            "8 rows. Click a cell to drill into its rows.",
+          );
+        });
+      });
     });
   });
 });

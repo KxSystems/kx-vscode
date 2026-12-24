@@ -54,6 +54,43 @@ its small q module, `kxda`, on that host. See
 
 Long values are cut at 40 characters; hover over a cell to see all of it.
 
+## Plots
+
+**Plot Type**, at the right of the breadcrumb, shows the result as a **Table**
+(the default) or a **Heatmap**. Each plot is drawn at once from the first
+columns it can use. Change its settings on the line above it, then click
+**Plot**. Hover over a control to see what it sets.
+
+Hover over a plot to see what's under the mouse. Click to drill into those rows:
+the plot is drawn again over just them, and the breadcrumb shows their ranges in
+short, for example `All rows › Heatmap › price 190–192 · size 100–400`. Hover
+over the crumb to see the full ranges. Switch **Plot Type** to **Table** to see
+those rows, and click a crumb to go back up. Each plot type keeps its own
+settings while you drill, go back and switch between them.
+
+### Heatmap
+
+A heatmap counts the rows in each cell of a grid over two numeric or temporal
+columns. Brighter cells hold more rows.
+
+- For **X** and **Y**, pick the column, a **Linear** or **Log** scale, and the
+  bins: a number of **Bins**, or a **Width** in the column's units, such as
+  `10`, or `0D00:05` for five minutes of a timestamp.
+- Pick a **Linear** or **Log** **Gradient** for the colours.
+
+Click a cell to drill into its rows.
+
+### What plots need
+
+Plots are drawn by matplotlib on your q process, so the process needs:
+
+- **PyKX loaded** (`\l pykx.q`). Python runs inside q through PyKX.
+- **matplotlib installed** in the Python environment PyKX uses
+  (`pip install matplotlib`).
+
+If either is missing, the plot area says so. The binning runs in q, over the
+result kept there, so only the counts reach Python.
+
 ## The kxda module
 
 The Data Explorer keeps results on your q process with a small q module called
@@ -64,7 +101,9 @@ The Data Explorer keeps results on your q process with a small q module called
   folder on the process's module search path. Choose **Install and load**, and
   the answer is remembered for that connection.
 - After an extension update, a process still running an older copy shows a
-  notice offering to reload it. Reloading clears the results kept there.
+  notice offering to reload it, when you connect to it or first use the explorer
+  there. It shows again if something fails because the copy is old, and an agent
+  is told, so it can tell you. Reloading clears the results kept there.
 
 Results are freed when you close the tab, or after 30 minutes unused. An open
 tab keeps its result. If a result has gone, the tab offers **Run again**.
@@ -73,8 +112,9 @@ tab keeps its result. If a result has gone, the tab offers **Run again**.
 
 AI agents connected through the [MCP Server](mcp-server.md) can open the Data
 Explorer, sort, page and drill in it, and read what it shows, including the
-cells you selected. They can only do this on connections you have allowed for
-MCP.
+cells you selected. When you ask for a plot, they show the result as a heatmap,
+change its settings, drill into it, and can look at the image. They can only do
+this on connections you have allowed for MCP.
 
 ## What it can't do yet
 
@@ -84,6 +124,8 @@ MCP.
   10,000 rows, and each drill runs the query again.
 - **Select or copy across pages.** Selecting, copying and fitting columns cover
   the page you see.
+- **Other plots.** Heatmap is the only plot type so far, and it bins numeric and
+  temporal columns, not symbols.
 
 ## Commands
 

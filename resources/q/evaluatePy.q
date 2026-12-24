@@ -457,14 +457,28 @@
     // (type[result[`data]`]=4h) and 0x89504e470d0a1a0a ~ 8#result[`data]`;
     // because there are side-effects and overhead to casting some values to q, and some values will error when cast to q.
     // The default value of None is required so that passing in :: isn't treated as a missing parameter.
+    // Python bytes (what matplotlib's savefig writes to a BytesIO) count too.
     .pykx.pyexec "def is_png_bytevector(x=None):
         import pykx as kx
 
+        png = bytes.fromhex('89504e470d0a1a0a')
+        if isinstance(x, (bytes, bytearray)):
+            return len(x) >= 8 and bytes(x[:8]) == png
         return (
             isinstance(x, kx.ByteVector)
             and len(x) >= 8
-            and bytes(x[:8].py()) == bytes.fromhex('89504e470d0a1a0a')
+            and bytes(x[:8].py()) == png
         )";
+
+    // PyKX turns Python bytes into a q string, not bytes, so a PNG returned as
+    // bytes is made a byte vector before it's serialized.
+    .pykx.pyexec "def png_as_bytevector(x=None):
+        import numpy as np
+        import pykx as kx
+
+        if isinstance(x, (bytes, bytearray)):
+            return kx.toq(np.frombuffer(x, dtype=np.uint8))
+        return x";
     
     code:removeExtraIndents code;
     defaultConv:.pykx.util.defaultConv;
@@ -478,7 +492,8 @@
             // regardless of what the expected return type is.
             // It should be replaced by PNGs coming back over websocket.
             if [.pykx.qeval["is_png_bytevector"]result `data;
-                returnFormat: "serialized"];
+                returnFormat: "serialized";
+                result[`data]: .pykx.eval["png_as_bytevector"]result `data];
             
             $[  result`error;
                 result;

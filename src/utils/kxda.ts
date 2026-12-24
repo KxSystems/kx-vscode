@@ -164,6 +164,14 @@ export function kxdaLoaderCall(
   return `${KXDA_LOADER}[${qString(stamp)};${qString(source)};${mode}]`;
 }
 
+// Asks a process that has kxda loaded already which copy it is, as q text:
+// "found <version>" or "stale <version>", as the loader says, or "none"
+// where there is no .kxda. Only then is the loader sent, in Look mode, which
+// for a loaded .kxda only reads its stamp: nothing is written or loaded.
+export function kxdaPeekCall(stamp: string): string {
+  return `$[99h=type @[value;\`.kxda;()]; ${KXDA_LOADER}[${qString(stamp)};"";${KxdaMode.Look}]; "none"]`;
+}
+
 // Where the loader would write kxda, from its "missing <path>" or "outdated
 // <path>" reply, and whether that replaces an older copy of the extension's;
 // undefined for any other reply
@@ -309,11 +317,28 @@ export function kxdaPageCall(
 }
 
 // One breadcrumb of a tab's trail, as .kxda.steps takes it: a sort of the
-// step before it, or a drill into one of its cells. A drill's row is its
-// position in the step's object, as .kxda.rowIds gives it.
+// step before it, a drill into one of its cells, the plot type it's shown as,
+// or bounds that keep the rows whose values lie within them. A drill's row is
+// its position in the step's object, as .kxda.rowIds gives it. A bound's
+// minimum and maximum are q text in the column's type, as .kxda.bins gives
+// them, or numbers.
 export type KxdaCrumb =
   | { sort: { column: string; direction: "ascending" | "descending" } }
-  | { drill: { row: number; column: string } };
+  | { drill: { row: number; column: string } }
+  | { plotType: string }
+  | { bounds: KxdaBound[] };
+
+export interface KxdaBound {
+  column: string;
+  minimum: string | number;
+  maximum: string | number;
+}
+
+// A bound's value as q: text, which kxda casts to the column's type, so a
+// timestamp keeps its nanoseconds and a float its every digit
+function qBoundValue(value: string | number) {
+  return qString(typeof value === "number" ? `${value}` : value);
+}
 
 // A name as a q symbol, whatever characters it has
 function qSymbol(name: string) {
@@ -325,7 +350,56 @@ function qCrumb(crumb: KxdaCrumb) {
     const direction = crumb.sort.direction === "descending" ? "desc" : "asc";
     return `(enlist\`sort)!enlist \`column\`direction!(${qSymbol(crumb.sort.column)};\`${direction})`;
   }
+  if ("plotType" in crumb) {
+    return `(enlist\`plotType)!enlist ${qSymbol(crumb.plotType)}`;
+  }
+  if ("bounds" in crumb) {
+    // A list of dictionaries with the same keys is a table, whose rows kxda
+    // takes one by one
+    const bounds = crumb.bounds.map(
+      (bound) =>
+        `\`column\`minimum\`maximum!(${qSymbol(bound.column)};${qBoundValue(bound.minimum)};${qBoundValue(bound.maximum)})`,
+    );
+    return `(enlist\`bounds)!enlist ${bounds.length === 1 ? `enlist ${bounds[0]}` : `(${bounds.join(";")})`}`;
+  }
   return `(enlist\`drill)!enlist \`row\`column!(${Math.trunc(crumb.drill.row)};${qSymbol(crumb.drill.column)})`;
+}
+
+// How .kxda.bins bins one axis of a plot
+export interface KxdaAxisSpec {
+  column: string;
+  scale: "linear" | "log";
+  bins?: number;
+  /** A number, or q text in the column's units, such as 0D00:05 */
+  width?: string;
+}
+
+function qAxisSpec(axis: KxdaAxisSpec) {
+  const keys = ["column", "scale"];
+  const values = [qSymbol(axis.column), `\`${axis.scale}`];
+  if (axis.width !== undefined) {
+    keys.push("width");
+    values.push(qString(axis.width));
+  } else {
+    keys.push("bins");
+    values.push(`${Math.max(1, Math.trunc(axis.bins ?? 50))}`);
+  }
+  return `${keys.map((key) => `\`${key}`).join("")}!(${values.join(";")})`;
+}
+
+// Bins step `step` of a tab for a heatmap, as q text: its reply is the grid
+export function kxdaBinsCall(
+  id: string,
+  step: number,
+  x: KxdaAxisSpec,
+  y: KxdaAxisSpec,
+): string {
+  return `.kxda.bins[${qString(id)};${step};\`x\`y!(${qAxisSpec(x)};${qAxisSpec(y)})]`;
+}
+
+// The data of the plot last made for a tab, as q text
+export function kxdaPlottedCall(id: string): string {
+  return `.kxda.plotted[${qString(id)}]`;
 }
 
 // Sets a tab's breadcrumb trail, as q text: its reply is the last step's info
@@ -426,7 +500,10 @@ export function explainKxdaNotLoaded(
   found?: KxdaLoaded,
 ): string {
   const first = firstErrorLine(error);
-  if (found?.how === "found" || found?.how === "stale") {
+  if (found?.how === "stale") {
+    return `The kxda module on this process is an older copy than this extension ships, without .kxda.${fn}, which this needs. Restart the q process, or choose Reload kxda in the notice, to load the new one. Either way, every cached Data Explorer result on the process is dropped.${qErrorLine(first)}`;
+  }
+  if (found?.how === "found") {
     return `The .kxda on this process (version ${found.version}) isn't the one this extension ships: it has no .kxda.${fn}. Restart the q process to load the extension's version, or reload it without a restart with .kxda:.Q.m.reuse\`kxda where this q has .Q.m.reuse. Either way, every cached Data Explorer result on the process is dropped.${qErrorLine(first)}`;
   }
   return `${KXDA_NOT_LOADED} Run the query again to load it.${qErrorLine(first)}`;

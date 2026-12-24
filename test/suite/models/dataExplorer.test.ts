@@ -13,7 +13,18 @@
 
 import * as assert from "assert";
 
-import { isDrillPath, isDrillStep } from "../../../src/models/dataExplorer";
+import {
+  isDrawnType,
+  isDrillPath,
+  isDrillStep,
+  isPath,
+  isPathStep,
+  isPlotType,
+  PathStep,
+  plotLabel,
+  PLOT_TYPES,
+  plotTypeOf,
+} from "../../../src/models/dataExplorer";
 
 describe("dataExplorer model", () => {
   describe("isDrillStep", () => {
@@ -75,6 +86,115 @@ describe("dataExplorer model", () => {
     it("refuses what is not an array", () => {
       assert.strictEqual(isDrillPath(undefined), false);
       assert.strictEqual(isDrillPath({ row: 0, field: "a" }), false);
+    });
+  });
+
+  describe("plot types", () => {
+    it("are the table and the heatmap, each with its label", () => {
+      assert.deepStrictEqual(PLOT_TYPES, [
+        { type: "table", label: "Table" },
+        { type: "heatmap", label: "Heatmap" },
+      ]);
+      assert.strictEqual(plotLabel("heatmap"), "Heatmap");
+      assert.strictEqual(plotLabel("table"), "Table");
+    });
+
+    it("know their own names", () => {
+      assert.ok(isPlotType("table"));
+      assert.ok(isPlotType("heatmap"));
+      assert.ok(!isPlotType("Heatmap"));
+      assert.ok(!isPlotType("scatter"));
+      assert.ok(!isPlotType(undefined));
+    });
+
+    it("are drawn for all but the table", () => {
+      assert.ok(isDrawnType("heatmap"));
+      assert.ok(!isDrawnType("table"));
+      assert.ok(!isDrawnType("scatter"));
+      assert.ok(!isDrawnType(1));
+    });
+  });
+
+  describe("isPathStep", () => {
+    it("accepts a drill, a plot type and bounds", () => {
+      assert.ok(isPathStep({ row: 1, field: "a" }));
+      assert.ok(isPathStep({ plotType: "heatmap" }));
+      assert.ok(isPathStep({ plotType: "table" }));
+      assert.ok(
+        isPathStep({
+          bounds: [
+            { column: "a", minimum: 0, maximum: 1.5 },
+            { column: "t", minimum: "2026.01.01", maximum: "2026.01.02" },
+          ],
+        }),
+      );
+    });
+
+    it("refuses a plot type it hasn't", () => {
+      assert.ok(!isPathStep({ plotType: "scatter" }));
+      assert.ok(!isPathStep({ plotType: undefined }));
+    });
+
+    it("refuses bounds that are empty, or have a bad bound", () => {
+      const bound = { column: "a", minimum: 0, maximum: 1 };
+      assert.ok(!isPathStep({ bounds: [] }));
+      assert.ok(!isPathStep({ bounds: bound }));
+      for (const bad of [
+        { ...bound, column: 1 },
+        { ...bound, minimum: NaN },
+        { ...bound, maximum: Infinity },
+        { ...bound, minimum: null },
+        { ...bound, maximum: [1] },
+        { column: "a", minimum: 0 },
+      ]) {
+        assert.ok(!isPathStep({ bounds: [bound, bad] }), JSON.stringify(bad));
+      }
+    });
+
+    it("refuses anything else, without throwing", () => {
+      for (const bad of [undefined, null, {}, "heatmap", "plotType", 1, true]) {
+        assert.ok(!isPathStep(bad), String(bad));
+      }
+    });
+  });
+
+  describe("isPath", () => {
+    it("accepts a path of any steps", () => {
+      assert.ok(isPath([]));
+      assert.ok(
+        isPath([
+          { row: 0, field: "a" },
+          { plotType: "heatmap" },
+          { bounds: [{ column: "x", minimum: 1, maximum: 2 }] },
+        ]),
+      );
+    });
+
+    it("refuses a path with one bad step, or what isn't a list", () => {
+      assert.ok(!isPath([{ plotType: "heatmap" }, { row: -1, field: "a" }]));
+      assert.ok(!isPath({ plotType: "heatmap" }));
+      assert.ok(!isPath(["heatmap"]));
+      assert.ok(!isPath([null]));
+    });
+  });
+
+  describe("plotTypeOf", () => {
+    it("is the table with no change of plot type", () => {
+      assert.strictEqual(plotTypeOf([]), "table");
+      assert.strictEqual(plotTypeOf([{ row: 0, field: "a" }]), "table");
+    });
+
+    it("is the last plot type the path changed to, whatever follows it", () => {
+      const path: PathStep[] = [
+        { plotType: "heatmap" },
+        { bounds: [{ column: "x", minimum: 1, maximum: 2 }] },
+      ];
+      assert.strictEqual(plotTypeOf(path), "heatmap");
+      assert.strictEqual(plotTypeOf([...path, { plotType: "table" }]), "table");
+      assert.strictEqual(
+        plotTypeOf([...path, { plotType: "table" }, { row: 3, field: "n" }]),
+        "table",
+      );
     });
   });
 });

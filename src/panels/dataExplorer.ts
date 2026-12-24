@@ -15,14 +15,20 @@ import { randomUUID } from "crypto";
 import * as vscode from "vscode";
 
 import {
+  DrawnType,
   DrillStep,
   ExplorerHostMessage,
+  ExplorerPlot,
   ExplorerResult,
   ExplorerRun,
   ExplorerState,
   ExplorerViewMessage,
   ExplorerViewState,
-  isDrillPath,
+  isDrawnType,
+  isPath,
+  isPlotType,
+  PathStep,
+  PlotType,
   SortDirection,
 } from "../models/dataExplorer";
 import { getNonce } from "../utils/getNonce";
@@ -38,7 +44,17 @@ const VIEW_WAIT_MS = 2000;
 /** How the tab acts on what it shows, set by whoever shows it */
 export interface ExplorerHandlers {
   /** Shows the value at the end of `path` into the query's result */
-  drill?: (path: DrillStep[]) => void;
+  drill?: (path: PathStep[]) => void;
+  /** Shows the value as another plot type */
+  plotType?: (type: PlotType) => void;
+  /** Keeps a plot form's settings, as the user changes them */
+  plotSettings?: (type: DrawnType, settings: unknown) => void;
+  /** Draws a plot with the form's settings */
+  plot?: (type: DrawnType, settings: unknown) => void;
+  /** Drills into the plot's rows at x, y: a heatmap's cell */
+  plotDrill?: (x: number, y?: number) => void;
+  /** The space there is for a plot */
+  plotSize?: (size: unknown) => void;
   /** Runs the query bar's text */
   run?: (query: string) => void;
   /** Shows page `page` (from 0) of a result kept on q */
@@ -70,7 +86,13 @@ export class DataExplorerPanel {
   // was opened is dropped instead of replacing it.
   private run = 0;
   // Runs the query the tab shows again, drilled down `path`
-  private drill?: (path: DrillStep[]) => void;
+  private drill?: (path: PathStep[]) => void;
+  // The plot type, the plot forms and drills
+  private plotType?: (type: PlotType) => void;
+  private plotSettings?: (type: DrawnType, settings: unknown) => void;
+  private plotNow?: (type: DrawnType, settings: unknown) => void;
+  private plotDrill?: (x: number, y?: number) => void;
+  private plotSize?: (size: unknown) => void;
   // Runs the query bar's text in place of the query the tab shows
   private runQuery?: (query: string) => void;
   // Shows another page of a result kept on q
@@ -108,6 +130,11 @@ export class DataExplorerPanel {
       DataExplorerPanel.current = current;
     }
     current.drill = handlers.drill;
+    current.plotType = handlers.plotType;
+    current.plotSettings = handlers.plotSettings;
+    current.plotNow = handlers.plot;
+    current.plotDrill = handlers.plotDrill;
+    current.plotSize = handlers.plotSize;
     current.runQuery = handlers.run;
     current.showPage = handlers.page;
     current.sortKept = handlers.sort;
@@ -120,6 +147,26 @@ export class DataExplorerPanel {
   static tabId(): string | undefined {
     const current = DataExplorerPanel.current;
     return current && !current.disposed ? current.id : undefined;
+  }
+
+  /** Shows the plots' settings and what was drawn in the open tab */
+  static setPlot(plot: ExplorerPlot) {
+    const current = DataExplorerPanel.current;
+    if (current && !current.disposed) {
+      current.state = { ...current.state, plot };
+      current.post();
+    }
+  }
+
+  /**
+   * Keeps the plots' settings as the form shows them, without sending
+   * them back to the form, which has them already
+   */
+  static keepPlot(plot: ExplorerPlot) {
+    const current = DataExplorerPanel.current;
+    if (current && !current.disposed) {
+      current.state = { ...current.state, plot };
+    }
   }
 
   /** Context menu: drills into a cell of the table the tab shows. */
@@ -162,7 +209,26 @@ export class DataExplorerPanel {
           this.ready = true;
           this.post();
         } else if (message.command === "drill") {
-          if (isDrillPath(message.path)) this.drill?.(message.path);
+          if (isPath(message.path)) this.drill?.(message.path);
+        } else if (message.command === "plotType") {
+          if (isPlotType(message.plotType)) this.plotType?.(message.plotType);
+        } else if (message.command === "plotSettings") {
+          if (isDrawnType(message.plotType)) {
+            this.plotSettings?.(message.plotType, message.settings);
+          }
+        } else if (message.command === "plot") {
+          if (isDrawnType(message.plotType)) {
+            this.plotNow?.(message.plotType, message.settings);
+          }
+        } else if (message.command === "plotSize") {
+          this.plotSize?.(message.size);
+        } else if (message.command === "plotDrill") {
+          if (
+            Number.isInteger(message.x) &&
+            (message.y === undefined || Number.isInteger(message.y))
+          ) {
+            this.plotDrill?.(message.x, message.y);
+          }
         } else if (message.command === "run") {
           if (typeof message.query === "string") {
             this.runQuery?.(message.query);
@@ -331,6 +397,8 @@ export class DataExplorerPanel {
       `script-src 'nonce-${nonce}'`,
       `style-src ${webview.cspSource} 'unsafe-inline'`,
       `font-src ${webview.cspSource}`,
+      // A plot, a PNG sent as a data URL
+      "img-src data:",
     ].join("; ");
 
     return /* html */ `

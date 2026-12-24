@@ -55,15 +55,30 @@ The server gives agents these tools:
 | `show_in_data_explorer`   | Runs q and shows you the result as a table in the Data Explorer.                              |
 | `get_data_explorer_state` | Reads what a Data Explorer tab shows, including the cells you selected.                       |
 | `update_data_explorer`    | Changes what a Data Explorer tab shows: a new query, drill in or back, sort, or another page. |
+| `get_plot_image`          | Gets the image of the plot the Data Explorer shows, for the agent to look at.                 |
 
 You don't call these yourself: the agent picks them when your question needs
 your data. If you want to be sure it uses them, mention it, for example "use
 `run_q` on my `tick` connection".
 
-The last three work with the [Data Explorer](data-explorer.md). On an allowed
-connection, agents can also read a Data Explorer tab you opened yourself with
-`ctrl`+`alt`+`d`, including its query and the cells you selected. Keep
+The Data Explorer tools work with the [Data Explorer](data-explorer.md). On an
+allowed connection, agents can also read a Data Explorer tab you opened yourself
+with `ctrl`+`alt`+`d`, including its query and the cells you selected. Keep
 credentials out of queries you open there, as you would out of the agent's chat.
+
+### Plots
+
+Ask for a plot, for example "show a heatmap of price against size from `trade`
+on my `tick` connection", and the agent opens the data in the Data Explorer as a
+[heatmap](data-explorer.md#heatmap), drawn by matplotlib on that q process. It
+can change the heatmap's columns, scales and bins, and drill into a cell, as you
+can, or into a band of cells, such as "drill into the $70 band". The image goes
+to you, not to the agent, unless it asks for it with `get_plot_image`, so it
+doesn't use up the agent's context.
+
+The q process needs **PyKX loaded** (`\l pykx.q`) and **matplotlib installed**
+in the Python environment PyKX uses. If either is missing, the agent is told,
+and tells you how to fix it.
 
 ## What the agent can't do
 
@@ -72,7 +87,8 @@ credentials out of queries you open there, as you would out of the agent's chat.
 - **Work across several VS Code windows.** The MCP server runs in one window at
   a time, so agents only reach the connections in that window. To move it,
   choose **Serve from this window** in the window you want.
-- **Run Python or SQL.** `run_q` takes q only.
+- **Run Python or SQL.** `run_q` takes q only. Heatmaps are drawn in Python, but
+  by the extension, not from the agent's code.
 
 ## Set up your agent
 

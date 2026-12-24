@@ -34,6 +34,8 @@ export interface ExplorerColumn {
    * a column of lists, dictionaries or tables `general`.
    */
   drillable: boolean;
+  /** Whether a plot can bin the column: numbers and temporals */
+  binnable?: boolean;
 }
 
 /**
@@ -63,6 +65,187 @@ export function isDrillStep(step: unknown): step is DrillStep {
 /** Whether `path` is a list of drill steps */
 export function isDrillPath(path: unknown): path is DrillStep[] {
   return Array.isArray(path) && path.every(isDrillStep);
+}
+
+/** The plot types drawn as an image, each with its own settings */
+export type DrawnType = "heatmap";
+
+/** How the tab shows the value at the end of its path */
+export type PlotType = "table" | DrawnType;
+
+export const PLOT_TYPES: { type: PlotType; label: string }[] = [
+  { type: "table", label: "Table" },
+  { type: "heatmap", label: "Heatmap" },
+];
+
+export function isDrawnType(type: unknown): type is DrawnType {
+  return type !== "table" && isPlotType(type);
+}
+
+/** A plot type's name as the tab shows it, such as Heatmap */
+export function plotLabel(type: PlotType): string {
+  return PLOT_TYPES.find((plot) => plot.type === type)?.label ?? type;
+}
+
+export function isPlotType(type: unknown): type is PlotType {
+  return PLOT_TYPES.some((plot) => plot.type === type);
+}
+
+/**
+ * Keeps the rows whose `column` lies within minimum and maximum, both
+ * included: q text in the column's type, or numbers
+ */
+export interface Bound {
+  column: string;
+  minimum: string | number;
+  maximum: string | number;
+}
+
+/**
+ * One step from the query's result to what the tab shows: a drill into a
+ * cell, a change of plot type, or bounds, as a drill into a plot's cell or bin
+ * gives
+ */
+export type PathStep = DrillStep | { plotType: PlotType } | { bounds: Bound[] };
+
+function isBound(bound: unknown): bound is Bound {
+  const { column, minimum, maximum } = (bound ?? {}) as Partial<Bound>;
+  const value = (v: unknown) =>
+    typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
+  return typeof column === "string" && value(minimum) && value(maximum);
+}
+
+export function isPathStep(step: unknown): step is PathStep {
+  if (isDrillStep(step)) return true;
+  if (typeof step !== "object" || step === null) return false;
+  const value = step as Record<string, unknown>;
+  if ("plotType" in value) return isPlotType(value.plotType);
+  return (
+    Array.isArray(value.bounds) &&
+    value.bounds.length > 0 &&
+    value.bounds.every(isBound)
+  );
+}
+
+export function isPath(path: unknown): path is PathStep[] {
+  return Array.isArray(path) && path.every(isPathStep);
+}
+
+/** The plot type the path leaves the tab showing: its last change, or table */
+export function plotTypeOf(path: PathStep[]): PlotType {
+  for (let at = path.length - 1; at >= 0; at--) {
+    const step = path[at];
+    if ("plotType" in step) return step.plotType;
+  }
+  return "table";
+}
+
+export type AxisScale = "linear" | "log";
+
+/** How a plot bins one axis: `width`, when set, in place of `bins` */
+export interface BinAxis {
+  column?: string;
+  scale: AxisScale;
+  bins: number;
+  /** A number, or q text in the column's units, such as 0D00:05 */
+  width?: string;
+}
+
+export interface HeatmapSettings {
+  x: BinAxis;
+  y: BinAxis;
+  /** How counts map to colour */
+  gradient: AxisScale;
+}
+
+/** Each drawn plot type's settings */
+export interface PlotSettingsByType {
+  heatmap: HeatmapSettings;
+}
+
+/** One drawn plot type's settings */
+export type DrawnSettings = PlotSettingsByType[DrawnType];
+
+/** The settings a query's plots have, by type, once each has some */
+export type PlotSettings = Partial<PlotSettingsByType>;
+
+export const DEFAULT_BINS = 50;
+
+/** One binned axis of a plot: each bin's lowest and highest value */
+export interface AxisBins {
+  column: string;
+  scale: AxisScale;
+  low: (string | number)[];
+  high: (string | number)[];
+}
+
+/**
+ * Bins along one axis of a plot to drill into: one bin, or the first and last
+ * of a run of them, both included, numbered from 0
+ */
+export type BinRange = number | [number, number];
+
+/** What a drill takes on one axis of a plot: bins, or a range of its values */
+export type DrillRange =
+  BinRange | { from: string | number; to: string | number };
+
+/** A binned heatmap: counts[y][x], with how many rows it was made from */
+export interface HeatmapGrid {
+  type: "heatmap";
+  x: AxisBins;
+  y: AxisBins;
+  counts: number[][];
+  rows: number;
+  skipped: number;
+}
+
+/** What a plot was drawn from, as q made it (.kxda.plotted) */
+export type PlotData = HeatmapGrid;
+
+export type PlotResult =
+  | { kind: "idle" }
+  | { kind: "running" }
+  | {
+      kind: "image";
+      /** A PNG, as a data URL */
+      image: string;
+      data: PlotData;
+      /** What it was drawn with, which the form may since have changed */
+      settings: DrawnSettings;
+      /** Where its axes are, to map a point on it to a bin or cell */
+      layout: PlotLayout;
+    }
+  | { kind: "error"; message: string };
+
+export interface ExplorerPlot {
+  settings: PlotSettings;
+  result: PlotResult;
+}
+
+/** The space the webview has for a plot, in CSS pixels */
+export interface PlotSize {
+  width: number;
+  height: number;
+  /** Device pixels per CSS pixel, so the image is drawn sharp */
+  scale: number;
+}
+
+/**
+ * Where a plot's axes sit in its image, as fractions of its width and height
+ * from the bottom left, and the image's size in CSS pixels. The Python that
+ * draws it says where it put them, and the webview maps a point on the image
+ * to a bin or cell with them.
+ */
+export interface PlotLayout {
+  left: number;
+  bottom: number;
+  width: number;
+  height: number;
+  /** The Y axis's limits as drawn, for a plot whose Y is a count */
+  yLimits?: [number, number];
+  cssWidth: number;
+  cssHeight: number;
+  scale: number;
 }
 
 /**
@@ -148,10 +331,15 @@ export interface ExplorerState {
   query: string;
   language: ExplorerLanguage;
   connLabel?: string;
-  /** The cells drilled through from the query's result to what is shown */
-  path: DrillStep[];
+  /**
+   * The steps from the query's result to what is shown: drills into cells,
+   * plot types and the bounds of plot drills
+   */
+  path: PathStep[];
   result: ExplorerResult;
   ran?: ExplorerRun;
+  /** Each plot type's settings, and what was last drawn */
+  plot?: ExplorerPlot;
 }
 
 export type SortDirection = "ascending" | "descending";
@@ -205,7 +393,17 @@ export interface ExplorerColumnContext {
 export type ExplorerViewMessage =
   | { command: "ready" }
   /** Show the value at the end of `path`, a step down or back up */
-  | { command: "drill"; path: DrillStep[] }
+  | { command: "drill"; path: PathStep[] }
+  /** Show the value as another plot type, a step on the path */
+  | { command: "plotType"; plotType: PlotType }
+  /** A plot's form changed, without drawing it */
+  | { command: "plotSettings"; plotType: DrawnType; settings: unknown }
+  /** Draw a plot with these settings */
+  | { command: "plot"; plotType: DrawnType; settings: unknown }
+  /** Drill into the plot's rows at x, y: a heatmap's cell at bin x, y from the bottom left */
+  | { command: "plotDrill"; x: number; y?: number }
+  /** The space there is for a plot, for the next one drawn */
+  | { command: "plotSize"; size: PlotSize }
   /** Run the query bar's text, as the user, in place of what is shown */
   | { command: "run"; query: string }
   /** Show another page of a result kept on q, from 0 */
